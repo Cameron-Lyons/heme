@@ -17,14 +17,19 @@
 #endif
 #endif
 
+#include "../common/dlpack_util.hpp"
 #include "../common/engine.hpp"
 #include "../common/patterns.hpp"
+#include "v41_kernels.hpp"
+#include "v41_hipblaslt.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -40,11 +45,6 @@ constexpr uint64_t kMaxReduceRows = 32u;
 constexpr uint64_t kMaxReduceParts = 256u;
 constexpr unsigned kMaxAdamBatch = 16u;
 constexpr unsigned kMaxSgdBatch = 16u;
-
-struct HostValidation {
-    int32_t failed;
-    float loss;
-};
 
 inline unsigned grid_size(uint64_t blocks) {
     return static_cast<unsigned>(blocks < 65535ULL ? blocks : 65535ULL);
@@ -5194,9 +5194,17 @@ __global__ void finite_kernel(const float * __restrict__ x, uint64_t count,
 __global__ void finite_typed_kernel(uint32_t dtype, const void * __restrict__ x,
                                     uint64_t count, int32_t * __restrict__ invalid) {
     bool bad = false;
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        if (!isfinite(load_scalar_as_f32(x, dtype, i))) bad = true;
+    if (dtype == HE_DTYPE_F64) {
+        const auto *pd = static_cast<const double *>(x);
+        for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+             i += uint64_t(gridDim.x) * blockDim.x) {
+            if (!isfinite(pd[i])) bad = true;
+        }
+    } else {
+        for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+             i += uint64_t(gridDim.x) * blockDim.x) {
+            if (!isfinite(load_scalar_as_f32(x, dtype, i))) bad = true;
+        }
     }
     if (bad) atomicExch(invalid, 1);
 }
@@ -5206,9 +5214,16 @@ __global__ void pack_validation_kernel(const int32_t * __restrict__ invalid,
                                        const void * __restrict__ objective,
                                        HostValidation * __restrict__ dst) {
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
-        const float loss = load_scalar_as_f32(objective, obj_dtype, 0ULL);
-        dst->failed = (*invalid != 0 || !isfinite(loss)) ? 1 : 0;
-        dst->loss = loss;
+        if (obj_dtype == HE_DTYPE_F64) {
+            const double dloss = static_cast<const double *>(objective)[0];
+            const float loss = static_cast<float>(dloss);
+            dst->failed = (*invalid != 0 || !isfinite(dloss)) ? 1 : 0;
+            dst->loss = loss;
+        } else {
+            const float loss = load_scalar_as_f32(objective, obj_dtype, 0ULL);
+            dst->failed = (*invalid != 0 || !isfinite(loss)) ? 1 : 0;
+            dst->loss = loss;
+        }
     }
 }
 
@@ -5439,6 +5454,34 @@ inline int launch_implicit_gemm_conv2d(
     return hip_status(hipGetLastError());
 }
 
+inline int launch_flash_attn_fwd_typed(
+    hipStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
+    uint32_t Dh, bool interleaved, uint32_t q_dtype, uint32_t mask_dtype,
+    const void *Q, const void *K, const void *V,
+    const float *scale_ptr, const void *mask, uint32_t mask_rows,
+    void *O, float *LSE = nullptr, int32_t window_size = 0, bool causal = false) {
+    const dim3 block(64u);
+    const dim3 grid(grid_size((Tq + 15u) / 16u), grid_size(Hq), grid_size(B));
+    auto run = [&](auto dh_tag) {
+        constexpr unsigned D = decltype(dh_tag)::value;
+        if (interleaved) {
+            flash_attn_fwd_mcore_kernel<D, true><<<grid, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, scale_ptr, mask, mask_rows,
+                O, LSE, window_size, causal);
+        } else {
+            flash_attn_fwd_mcore_kernel<D, false><<<grid, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, scale_ptr, mask, mask_rows,
+                O, LSE, window_size, causal);
+        }
+    };
+    if (Dh == 32u) run(std::integral_constant<unsigned, 32u>{});
+    else if (Dh == 64u) run(std::integral_constant<unsigned, 64u>{});
+    else if (Dh == 128u) run(std::integral_constant<unsigned, 128u>{});
+    else if (Dh == 256u) run(std::integral_constant<unsigned, 256u>{});
+    else return HE_INVALID;
+    return hip_status(hipGetLastError());
+}
+
 inline int launch_flash_attn_fwd(
     hipStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     uint32_t Dh, bool interleaved, const float *Q, const float *K, const float *V,
@@ -5461,6 +5504,43 @@ inline int launch_flash_attn_fwd(
     else if (Dh == 64u) run(std::integral_constant<unsigned, 64u>{});
     else if (Dh == 128u) run(std::integral_constant<unsigned, 128u>{});
     else if (Dh == 256u) run(std::integral_constant<unsigned, 256u>{});
+    else return HE_INVALID;
+    return hip_status(hipGetLastError());
+}
+
+inline int launch_flash_attn_bwd_typed(
+    hipStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
+    uint32_t Dh, bool interleaved, uint32_t q_dtype, uint32_t mask_dtype,
+    const void *Q, const void *K, const void *V, const void *O, const void *dO,
+    const float *scale_ptr, const void *mask, uint32_t mask_rows,
+    const float *lse_in, float *lse_scratch, float *D_scratch,
+    void *dQ, void *dK, void *dV) {
+    const dim3 block(64u);
+    const dim3 grid_dq(grid_size((Tq + 15u) / 16u), grid_size(Hq), grid_size(B));
+    const dim3 grid_dkv(grid_size((Tk + 15u) / 16u), grid_size(Hkv), grid_size(B));
+    const float *lse_for_dkv = lse_in ? lse_in : lse_scratch;
+    auto run_pair = [&](auto dh_tag) {
+        constexpr unsigned D = decltype(dh_tag)::value;
+        if (interleaved) {
+            flash_attn_bwd_dq_mcore_kernel<D, true><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, O, dO,
+                scale_ptr, mask, mask_rows, lse_in, dQ, lse_scratch, D_scratch);
+            flash_attn_bwd_dkv_mcore_kernel<D, true><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV);
+        } else {
+            flash_attn_bwd_dq_mcore_kernel<D, false><<<grid_dq, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, O, dO,
+                scale_ptr, mask, mask_rows, lse_in, dQ, lse_scratch, D_scratch);
+            flash_attn_bwd_dkv_mcore_kernel<D, false><<<grid_dkv, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, dO, lse_for_dkv, D_scratch,
+                scale_ptr, mask, mask_rows, dK, dV);
+        }
+    };
+    if (Dh == 32u) run_pair(std::integral_constant<unsigned, 32u>{});
+    else if (Dh == 64u) run_pair(std::integral_constant<unsigned, 64u>{});
+    else if (Dh == 128u) run_pair(std::integral_constant<unsigned, 128u>{});
+    else if (Dh == 256u) run_pair(std::integral_constant<unsigned, 256u>{});
     else return HE_INVALID;
     return hip_status(hipGetLastError());
 }
@@ -5868,11 +5948,45 @@ struct RocmScheduleState {
     uint64_t count;
     bool training;
     bool elide_dead;
+    bool pool_active;
     uint64_t objective;
     hipStream_t stream;
     int32_t *invalid;
     double *reduce_scratch;
     int error = HE_OK;
+
+    static bool ranges_overlap(const Slot &a, const Slot &b) {
+        const auto a_lo = reinterpret_cast<uintptr_t>(a.raw());
+        const auto b_lo = reinterpret_cast<uintptr_t>(b.raw());
+        const uint64_t a_sz = a.byte_size ? a.byte_size : a.spec.count * sizeof(float);
+        const uint64_t b_sz = b.byte_size ? b.byte_size : b.spec.count * sizeof(float);
+        if (a_sz == 0 || b_sz == 0) return false;
+        return a_lo < b_lo + b_sz && b_lo < a_lo + a_sz;
+    }
+
+    bool pool_slots_safe(const std::vector<uint64_t> &reads,
+                         const std::vector<uint64_t> &writes) const {
+        if (!pool_active) return true;
+        for (size_t wi = 0; wi < writes.size(); ++wi) {
+            const uint64_t w = writes[wi];
+            if (w >= count) continue;
+            for (uint64_t r : reads) {
+                if (r < count && r != w && ranges_overlap(slots[w], slots[r])) return false;
+            }
+            for (size_t wj = wi + 1; wj < writes.size(); ++wj) {
+                const uint64_t w2 = writes[wj];
+                if (w2 < count && w2 != w && ranges_overlap(slots[w], slots[w2])) return false;
+            }
+        }
+        return true;
+    }
+
+    bool slots_all_f32(uint64_t lo, uint64_t hi) const {
+        for (uint64_t k = lo; k <= hi && k < count; ++k) {
+            if (slots[k].dtype != HE_DTYPE_F32) return false;
+        }
+        return true;
+    }
 
     std::vector<uint64_t> eff_a;
     std::vector<uint64_t> eff_b;
@@ -5898,9 +6012,9 @@ struct RocmScheduleState {
     RocmScheduleState(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                       const Update *updates, size_t changes, uint64_t objective,
                       hipStream_t stream, int32_t *invalid, double *reduce_scratch,
-                      bool full_fusion = true)
+                      bool full_fusion = true, bool pool_active_ = false)
         : slots(slots), count(count), training(training), elide_dead(elide_dead),
-          objective(objective), stream(stream), invalid(invalid),
+          pool_active(pool_active_), objective(objective), stream(stream), invalid(invalid),
           reduce_scratch(reduce_scratch) {
         eff_a.resize(count, 0);
         eff_b.resize(count, 0);
@@ -6462,14 +6576,31 @@ inline bool try_fuse_flash_attn_fwd(RocmScheduleState &st, uint64_t &i) {
     const int idx = st.flash_match_idx[i];
     if (idx < 0) return false;
     const FlashAttnMatch &fm = st.flash_matches[static_cast<size_t>(idx)];
+    std::vector<uint64_t> reads = {fm.q_in, fm.k_in, fm.v_in, fm.scale_slot};
+    if (fm.has_mask) reads.push_back(fm.mask_slot);
+    std::vector<uint64_t> writes = {fm.out_slot};
+    if (fm.save_lse) writes.push_back(fm.lse_slot);
+    if (!st.pool_slots_safe(reads, writes)) return false;
     for (uint64_t e : fm.elided) st.elided_slots[e] = 1;
-    st.error = rocm_dev::launch_flash_attn_fwd(
-        st.stream, fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.interleaved,
-        st.slots[fm.q_in].data, st.slots[fm.k_in].data, st.slots[fm.v_in].data,
-        st.slots[fm.scale_slot].data,
-        fm.has_mask ? st.slots[fm.mask_slot].data : nullptr, fm.mask_rows,
-        st.slots[fm.out_slot].data,
-        fm.save_lse ? st.slots[fm.lse_slot].data : nullptr);
+    const uint32_t q_dt = st.slots[fm.q_in].dtype;
+    if (q_dt == HE_DTYPE_F16 || q_dt == HE_DTYPE_BF16) {
+        st.error = rocm_dev::launch_flash_attn_fwd_typed(
+            st.stream, fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.interleaved,
+            q_dt, fm.has_mask ? st.slots[fm.mask_slot].dtype : static_cast<uint32_t>(HE_DTYPE_F32),
+            st.slots[fm.q_in].raw(), st.slots[fm.k_in].raw(), st.slots[fm.v_in].raw(),
+            st.slots[fm.scale_slot].data,
+            fm.has_mask ? st.slots[fm.mask_slot].raw() : nullptr, fm.mask_rows,
+            st.slots[fm.out_slot].raw(),
+            fm.save_lse ? st.slots[fm.lse_slot].data : nullptr);
+    } else {
+        st.error = rocm_dev::launch_flash_attn_fwd(
+            st.stream, fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.interleaved,
+            st.slots[fm.q_in].data, st.slots[fm.k_in].data, st.slots[fm.v_in].data,
+            st.slots[fm.scale_slot].data,
+            fm.has_mask ? st.slots[fm.mask_slot].data : nullptr, fm.mask_rows,
+            st.slots[fm.out_slot].data,
+            fm.save_lse ? st.slots[fm.lse_slot].data : nullptr);
+    }
     i = fm.end_slot + 1;
     return true;
 }
@@ -6479,14 +6610,27 @@ inline bool try_fuse_flash_attn_bwd(RocmScheduleState &st, uint64_t &i) {
     if (idx < 0) return false;
     const FlashAttnBwdMatch &bm = st.flash_bwd_matches[static_cast<size_t>(idx)];
     for (uint64_t e : bm.elided) st.elided_slots[e] = 1;
-    st.error = rocm_dev::launch_flash_attn_bwd(
-        st.stream, bm.B, bm.Hq, bm.Hkv, bm.Tq, bm.Tk, bm.Dh, false,
-        st.slots[bm.q_in].data, st.slots[bm.k_in].data, st.slots[bm.v_in].data,
-        st.slots[bm.o_slot].data, st.slots[bm.do_slot].data,
-        st.slots[bm.scale_slot].data,
-        bm.has_mask ? st.slots[bm.mask_slot].data : nullptr, bm.mask_rows,
-        st.slots[bm.lse_slot].data, nullptr, st.slots[bm.d_scratch_slot].data,
-        st.slots[bm.dq_slot].data, st.slots[bm.dk_slot].data, st.slots[bm.dv_slot].data);
+    const uint32_t q_dt = st.slots[bm.q_in].dtype;
+    const uint32_t m_dt = bm.has_mask ? st.slots[bm.mask_slot].dtype : HE_DTYPE_F32;
+    if (q_dt == HE_DTYPE_F16 || q_dt == HE_DTYPE_BF16) {
+        st.error = rocm_dev::launch_flash_attn_bwd_typed(
+            st.stream, bm.B, bm.Hq, bm.Hkv, bm.Tq, bm.Tk, bm.Dh, false, q_dt, m_dt,
+            st.slots[bm.q_in].raw(), st.slots[bm.k_in].raw(), st.slots[bm.v_in].raw(),
+            st.slots[bm.o_slot].raw(), st.slots[bm.do_slot].raw(),
+            st.slots[bm.scale_slot].data,
+            bm.has_mask ? st.slots[bm.mask_slot].raw() : nullptr, bm.mask_rows,
+            st.slots[bm.lse_slot].data, nullptr, st.slots[bm.d_scratch_slot].data,
+            st.slots[bm.dq_slot].raw(), st.slots[bm.dk_slot].raw(), st.slots[bm.dv_slot].raw());
+    } else {
+        st.error = rocm_dev::launch_flash_attn_bwd(
+            st.stream, bm.B, bm.Hq, bm.Hkv, bm.Tq, bm.Tk, bm.Dh, false,
+            st.slots[bm.q_in].data, st.slots[bm.k_in].data, st.slots[bm.v_in].data,
+            st.slots[bm.o_slot].data, st.slots[bm.do_slot].data,
+            st.slots[bm.scale_slot].data,
+            bm.has_mask ? st.slots[bm.mask_slot].data : nullptr, bm.mask_rows,
+            st.slots[bm.lse_slot].data, nullptr, st.slots[bm.d_scratch_slot].data,
+            st.slots[bm.dq_slot].data, st.slots[bm.dk_slot].data, st.slots[bm.dv_slot].data);
+    }
     i = bm.end_slot + 1;
     return true;
 }
@@ -8443,10 +8587,221 @@ inline bool try_fuse_sgd_multi(RocmScheduleState &st, uint64_t &i) {
     return true;
 }
 
+// --- New ABI v4.1 Fused Matchers (`cross_entropy_rows`, `bias_permute_0213`, `mse_fwd_bwd`) ---
+
+inline bool try_fuse_cross_entropy_rows(RocmScheduleState &st, uint64_t &i) {
+    const auto &s0 = st.slots[i].spec;
+    if (s0.op != HE_LOG_SOFTMAX || s0.inner != 1 || s0.cols == 0) return false;
+    const uint64_t n1 = st.next_op(i + 1);
+    const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
+    const uint64_t n3 = n2 < st.count ? st.next_op(n2 + 1) : st.count;
+    if (n3 >= st.count) return false;
+    const auto &s1 = st.slots[n1].spec;
+    const auto &s2 = st.slots[n2].spec;
+    const auto &s3 = st.slots[n3].spec;
+    const uint64_t rows = s0.count / s0.cols;
+    if (!is_flat_op(s1, HE_MUL, s0.count)) return false;
+    uint64_t tgt_slot = 0;
+    if (st.eff_a[n1] == i) tgt_slot = st.eff_b[n1];
+    else if (st.eff_b[n1] == i) tgt_slot = st.eff_a[n1];
+    else return false;
+    if (s2.op != HE_SUM || st.eff_a[n2] != n1 || s2.cols != s0.cols || s2.inner != 1 || s2.count != rows) return false;
+    if (!is_flat_op(s3, HE_NEG, rows) || st.eff_a[n3] != n2) return false;
+    if (!st.dead_after(n1, n3) || !st.dead_after(n2, n3)) return false;
+    const uint64_t x_slot = st.eff_a[i];
+    if (st.slots[x_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n3].dtype != HE_DTYPE_F32) return false;
+    const bool keep_lp = !st.dead_after(i, n3);
+    std::vector<uint64_t> writes = {n3};
+    if (keep_lp) writes.push_back(i);
+    if (!st.pool_slots_safe({x_slot, tgt_slot}, writes)) return false;
+    st.elide_if_dead(n1, n3);
+    st.elide_if_dead(n2, n3);
+    if (!keep_lp) st.elide_if_dead(i, n3);
+    rocm_dev::cross_entropy_rows_kernel<<<static_cast<unsigned>(rows), rocm_dev::kBlockSize, 0, st.stream>>>(
+        rows, s0.cols, st.slots[x_slot].data, st.slots[tgt_slot].data,
+        st.slots[i].data, st.slots[n3].data, keep_lp);
+    st.error = rocm_dev::hip_status(hipGetLastError());
+    i = n3 + 1;
+    return true;
+}
+
+inline bool try_fuse_bias_permute_0213(RocmScheduleState &st, uint64_t &i) {
+    const auto &s0 = st.slots[i].spec;
+    const uint64_t n1 = st.next_op(i + 1);
+    if (n1 >= st.count) return false;
+    const auto &s1 = st.slots[n1].spec;
+    uint64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    if (!match_permute_0213_spec(s1, d0, d1, d2, d3) || st.eff_a[n1] != i) return false;
+    const uint64_t c_dim = d1 * d3;
+    if (c_dim == 0 || !is_row_bcast_2d(s0, HE_ADD, s1.count / c_dim, c_dim)) return false;
+    if (!st.dead_after(i, n1)) return false;
+    const uint64_t x_slot = st.eff_a[i], b_slot = st.eff_b[i];
+    if (st.slots[x_slot].dtype != HE_DTYPE_F32 || st.slots[b_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[n1].dtype != HE_DTYPE_F32) return false;
+    if (!st.pool_slots_safe({x_slot, b_slot}, {n1})) return false;
+    st.elide_if_dead(i, n1);
+    const unsigned blocks = rocm_dev::grid_size((s1.count + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
+    rocm_dev::bias_permute_0213_kernel<<<blocks, rocm_dev::kBlockSize, 0, st.stream>>>(
+        d0, d1, d2, d3, st.slots[x_slot].data, st.slots[b_slot].data, st.slots[n1].data);
+    st.error = rocm_dev::hip_status(hipGetLastError());
+    i = n1 + 1;
+    return true;
+}
+
+inline bool try_fuse_mse_fwd_bwd(RocmScheduleState &st, uint64_t &i) {
+    const auto &s0 = st.slots[i].spec;
+    if (!is_flat_op(s0, HE_SUB, s0.count) || s0.count == 0) return false;
+    const uint64_t n1 = st.next_op(i + 1);
+    const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
+    if (n2 >= st.count) return false;
+    const auto &s1 = st.slots[n1].spec;
+    const auto &s2 = st.slots[n2].spec;
+    if (!is_flat_op(s1, HE_SQUARE, s0.count) || st.eff_a[n1] != i) return false;
+    if (s2.op != HE_MEAN || st.eff_a[n2] != n1 || s2.cols != s0.count || s2.inner != 1 || s2.count != 1) return false;
+    if (!st.dead_after(i, n2) || !st.dead_after(n1, n2)) return false;
+    const uint64_t p_slot = st.eff_a[i], t_slot = st.eff_b[i];
+    if (st.slots[p_slot].dtype != HE_DTYPE_F32 || st.slots[t_slot].dtype != HE_DTYPE_F32 ||
+        st.slots[n2].dtype != HE_DTYPE_F32) return false;
+    if (!st.pool_slots_safe({p_slot, t_slot}, {n2})) return false;
+    st.elide_if_dead(i, n2);
+    st.elide_if_dead(n1, n2);
+    rocm_dev::mse_fwd_bwd_kernel<<<1u, rocm_dev::kBlockSize, 0, st.stream>>>(
+        s0.count, st.slots[p_slot].data, st.slots[t_slot].data,
+        st.slots[n2].data, nullptr, false);
+    st.error = rocm_dev::hip_status(hipGetLastError());
+    i = n2 + 1;
+    return true;
+}
+
+inline bool try_match_mlp2_train(const RocmScheduleState &st, size_t changes,
+                                 rocm_dev::Mlp2TrainParams &out_p) {
+    if (!st.training || changes != 14) return false;
+    uint64_t ops[19];
+    uint64_t cur = st.next_op(0);
+    for (unsigned k = 0; k < 19; ++k) {
+        if (cur >= st.count || st.slots[cur].dtype != HE_DTYPE_F32) return false;
+        ops[k] = cur;
+        cur = st.next_op(cur + 1);
+    }
+    const auto &mm1 = st.slots[ops[0]].spec;
+    if (mm1.op != HE_MATMUL || mm1.rank != 0 || mm1.count != mm1.rows * mm1.cols) return false;
+    const uint64_t B = mm1.rows, In = mm1.inner, Hid = mm1.cols;
+    if (B == 0 || B > 64 || In == 0 || In > 128 || Hid == 0 || Hid > 128) return false;
+    const uint64_t x_slot = st.eff_a[ops[0]], W1_slot = st.eff_b[ops[0]];
+    if (st.elide_transpose[x_slot] || st.elide_transpose[W1_slot]) return false;
+    if (!is_row_bcast_2d(st.slots[ops[1]].spec, HE_ADD, B, Hid) || st.eff_a[ops[1]] != ops[0]) return false;
+    const uint64_t b1_slot = st.eff_b[ops[1]];
+    if (!is_flat_op(st.slots[ops[2]].spec, HE_RELU, B * Hid) || st.eff_a[ops[2]] != ops[1]) return false;
+    const auto &mm2 = st.slots[ops[3]].spec;
+    if (mm2.op != HE_MATMUL || mm2.rank != 0 || st.eff_a[ops[3]] != ops[2] ||
+        mm2.rows != B || mm2.inner != Hid || mm2.count != mm2.rows * mm2.cols) return false;
+    const uint64_t Out = mm2.cols;
+    if (Out == 0 || Out > 64) return false;
+    const uint64_t W2_slot = st.eff_b[ops[3]];
+    if (st.elide_transpose[W2_slot]) return false;
+    if (!is_row_bcast_2d(st.slots[ops[4]].spec, HE_ADD, B, Out) || st.eff_a[ops[4]] != ops[3]) return false;
+    const uint64_t b2_slot = st.eff_b[ops[4]];
+    const uint64_t bo = B * Out;
+    if (ops[7] != st.objective || bo < 2) return false;
+    if (!is_flat_op(st.slots[ops[5]].spec, HE_SUB, bo) || st.eff_a[ops[5]] != ops[4]) return false;
+    const uint64_t tgt_slot = st.eff_b[ops[5]];
+    if (!is_flat_op(st.slots[ops[6]].spec, HE_SQUARE, bo) || st.eff_a[ops[6]] != ops[5]) return false;
+    const auto &loss = st.slots[ops[7]].spec;
+    if (loss.op != HE_MEAN || st.eff_a[ops[7]] != ops[6] || loss.count != 1 || loss.cols != bo || loss.inner != 1) return false;
+    if (!is_flat_op(st.slots[ops[8]].spec, HE_MUL, 1)) return false;
+    const auto &d_sq = st.slots[ops[9]].spec;
+    if (d_sq.op != HE_GATHER || d_sq.rank != 1 || d_sq.left[0] != 0 || st.eff_a[ops[9]] != ops[8] || d_sq.count != bo) return false;
+    if (!is_flat_op(st.slots[ops[10]].spec, HE_ADD, bo) || st.eff_a[ops[10]] != ops[5] || st.eff_b[ops[10]] != ops[5]) return false;
+    if (!is_flat_op(st.slots[ops[11]].spec, HE_MUL, bo) ||
+        !((st.eff_a[ops[11]] == ops[9] && st.eff_b[ops[11]] == ops[10]) ||
+          (st.eff_a[ops[11]] == ops[10] && st.eff_b[ops[11]] == ops[9]))) return false;
+    const auto &db2 = st.slots[ops[12]].spec;
+    if (db2.op != HE_SUM || st.eff_a[ops[12]] != ops[11] || db2.count != Out || db2.cols != B || db2.inner != Out) return false;
+    const auto &dh1 = st.slots[ops[13]].spec;
+    if (dh1.op != HE_MATMUL || dh1.rank != 0 || st.eff_a[ops[13]] != ops[11] ||
+        !st.elide_transpose[st.eff_b[ops[13]]] || st.eff_a[st.eff_b[ops[13]]] != W2_slot ||
+        dh1.rows != B || dh1.inner != Out || dh1.cols != Hid) return false;
+    const auto &dW2 = st.slots[ops[14]].spec;
+    if (dW2.op != HE_MATMUL || dW2.rank != 0 ||
+        !st.elide_transpose[st.eff_a[ops[14]]] || st.eff_a[st.eff_a[ops[14]]] != ops[2] ||
+        st.eff_b[ops[14]] != ops[11] || dW2.rows != Hid || dW2.inner != B || dW2.cols != Out) return false;
+    if (!is_flat_op(st.slots[ops[15]].spec, HE_POSITIVE, B * Hid) || st.eff_a[ops[15]] != ops[2]) return false;
+    if (!is_flat_op(st.slots[ops[16]].spec, HE_MUL, B * Hid) ||
+        !((st.eff_a[ops[16]] == ops[13] && st.eff_b[ops[16]] == ops[15]) ||
+          (st.eff_a[ops[16]] == ops[15] && st.eff_b[ops[16]] == ops[13]))) return false;
+    const auto &db1 = st.slots[ops[17]].spec;
+    if (db1.op != HE_SUM || st.eff_a[ops[17]] != ops[16] || db1.count != Hid || db1.cols != B || db1.inner != Hid) return false;
+    const auto &dW1 = st.slots[ops[18]].spec;
+    if (dW1.op != HE_MATMUL || dW1.rank != 0 ||
+        !st.elide_transpose[st.eff_a[ops[18]]] || st.eff_a[st.eff_a[ops[18]]] != x_slot ||
+        st.eff_b[ops[18]] != ops[16] || dW1.rows != In || dW1.inner != B || dW1.cols != Hid) return false;
+
+    uint64_t p_idx[4]{};
+    if (!match_adam_powers(st, cur, p_idx)) return false;
+    cur = st.next_op(p_idx[3] + 1);
+    AdamMatch ms[4];
+    int idx_W1 = -1, idx_b1 = -1, idx_W2 = -1, idx_b2 = -1;
+    for (int k = 0; k < 4; ++k) {
+        if (cur >= st.count || !match_adam_step_at(st, cur, ms[k])) return false;
+        if (ms[k].b1 != st.eff_b[p_idx[0]] || ms[k].b2 != st.eff_b[p_idx[2]] ||
+            ms[k].c1 != p_idx[1] || ms[k].c2 != p_idx[3]) return false;
+        if (k > 0 && (ms[k].a1 != ms[0].a1 || ms[k].a2 != ms[0].a2 || ms[k].eps != ms[0].eps ||
+                      ms[k].lr != ms[0].lr || ms[k].has_wd != ms[0].has_wd ||
+                      (ms[k].has_wd && ms[k].wd != ms[0].wd))) return false;
+        if (ms[k].w_in == W1_slot && ms[k].grad == ops[18]) idx_W1 = k;
+        else if (ms[k].w_in == b1_slot && ms[k].grad == ops[17]) idx_b1 = k;
+        else if (ms[k].w_in == W2_slot && ms[k].grad == ops[14]) idx_W2 = k;
+        else if (ms[k].w_in == b2_slot && ms[k].grad == ops[12]) idx_b2 = k;
+        else return false;
+        cur = st.next_op(ms[k].end_pos + 1);
+    }
+    if (idx_W1 < 0 || idx_b1 < 0 || idx_W2 < 0 || idx_b2 < 0 || cur < st.count) return false;
+    const auto &mW1 = ms[idx_W1], &mb1 = ms[idx_b1], &mW2 = ms[idx_W2], &mb2 = ms[idx_b2];
+    if (!st.is_update_src[p_idx[0]] || !st.is_update_src[p_idx[2]] ||
+        !st.is_update_src[mW1.m_out] || !st.is_update_src[mW1.v_out] || !st.is_update_src[mW1.w_out] ||
+        !st.is_update_src[mb1.m_out] || !st.is_update_src[mb1.v_out] || !st.is_update_src[mb1.w_out] ||
+        !st.is_update_src[mW2.m_out] || !st.is_update_src[mW2.v_out] || !st.is_update_src[mW2.w_out] ||
+        !st.is_update_src[mb2.m_out] || !st.is_update_src[mb2.v_out] || !st.is_update_src[mb2.w_out]) return false;
+
+    const uint64_t need_smem = B * (In + 1) + B * (Hid + 1) + Hid * (Out + 1) + B * (Out + 1);
+    if (need_smem > rocm_dev::kMlp2SmemFloats) return false;
+
+    out_p = rocm_dev::Mlp2TrainParams{};
+    out_p.B = static_cast<uint32_t>(B); out_p.In = static_cast<uint32_t>(In);
+    out_p.Hid = static_cast<uint32_t>(Hid); out_p.Out = static_cast<uint32_t>(Out);
+    out_p.x = st.slots[x_slot].data; out_p.target = st.slots[tgt_slot].data;
+    out_p.W1 = st.slots[W1_slot].data; out_p.b1 = st.slots[b1_slot].data;
+    out_p.W2 = st.slots[W2_slot].data; out_p.b2 = st.slots[b2_slot].data;
+    out_p.mW1 = st.slots[mW1.m_in].data; out_p.vW1 = st.slots[mW1.v_in].data;
+    out_p.mb1 = st.slots[mb1.m_in].data; out_p.vb1 = st.slots[mb1.v_in].data;
+    out_p.mW2 = st.slots[mW2.m_in].data; out_p.vW2 = st.slots[mW2.v_in].data;
+    out_p.mb2 = st.slots[mb2.m_in].data; out_p.vb2 = st.slots[mb2.v_in].data;
+    out_p.W1_out = st.slots[mW1.w_out].data; out_p.b1_out = st.slots[mb1.w_out].data;
+    out_p.W2_out = st.slots[mW2.w_out].data; out_p.b2_out = st.slots[mb2.w_out].data;
+    out_p.mW1_out = st.slots[mW1.m_out].data; out_p.vW1_out = st.slots[mW1.v_out].data;
+    out_p.mb1_out = st.slots[mb1.m_out].data; out_p.vb1_out = st.slots[mb1.v_out].data;
+    out_p.mW2_out = st.slots[mW2.m_out].data; out_p.vW2_out = st.slots[mW2.v_out].data;
+    out_p.mb2_out = st.slots[mb2.m_out].data; out_p.vb2_out = st.slots[mb2.v_out].data;
+    out_p.p1 = st.slots[st.eff_a[p_idx[0]]].data; out_p.b1c = st.slots[st.eff_b[p_idx[0]]].data;
+    out_p.one = st.slots[st.eff_a[p_idx[1]]].data;
+    out_p.p2 = st.slots[st.eff_a[p_idx[2]]].data; out_p.b2c = st.slots[st.eff_b[p_idx[2]]].data;
+    out_p.p1_out = st.slots[p_idx[0]].data; out_p.c1_out = st.slots[p_idx[1]].data;
+    out_p.p2_out = st.slots[p_idx[2]].data; out_p.c2_out = st.slots[p_idx[3]].data;
+    out_p.a1 = st.slots[ms[0].a1].data; out_p.a2 = st.slots[ms[0].a2].data;
+    out_p.eps = st.slots[ms[0].eps].data; out_p.lr = st.slots[ms[0].lr].data;
+    out_p.wd = ms[0].has_wd ? st.slots[ms[0].wd].data : nullptr;
+    out_p.seed = st.slots[st.eff_a[ops[8]]].data; out_p.inv_n = st.slots[st.eff_b[ops[8]]].data;
+    out_p.loss_out = st.slots[ops[7]].data;
+    out_p.check_flags = 0x3FFFu;
+    return true;
+}
+
 inline bool try_fuse_next(RocmScheduleState &st, uint64_t &i) {
-    return try_fuse_flash_attn_fwd(st, i) ||
-           try_fuse_flash_attn_bwd(st, i) ||
-           try_fuse_swiglu_prematched(st, i) ||
+    if (try_fuse_flash_attn_fwd(st, i)) return true;
+    if (try_fuse_flash_attn_bwd(st, i)) return true;
+    if (st.slots[i].dtype != HE_DTYPE_F32) return false;
+    return try_fuse_swiglu_prematched(st, i) ||
            try_fuse_implicit_gemm_conv2d(st, i) ||
            try_fuse_residual_layernorm(st, i) ||
            try_fuse_residual_rmsnorm(st, i) ||
@@ -8454,10 +8809,13 @@ inline bool try_fuse_next(RocmScheduleState &st, uint64_t &i) {
            try_fuse_layernorm_bwd(st, i) ||
            try_fuse_rmsnorm_full(st, i) ||
            try_fuse_rmsnorm_bwd(st, i) ||
+           try_fuse_cross_entropy_rows(st, i) ||
            try_fuse_scale_mask_softmax(st, i) ||
            try_fuse_softmax(st, i) ||
            try_fuse_softmax_bwd(st, i) ||
            try_fuse_swiglu(st, i) ||
+           try_fuse_bias_permute_0213(st, i) ||
+           try_fuse_mse_fwd_bwd(st, i) ||
            try_fuse_adam_multi(st, i) ||
            try_fuse_amsgrad_step(st, i) ||
            try_fuse_rmsprop_step(st, i) ||
@@ -8517,8 +8875,21 @@ struct RcclCommCache {
         Entry entry;
         entry.devices = devs;
         entry.comms.assign(devs.size(), nullptr);
-        const ncclResult_t rc =
-            ncclCommInitAll(entry.comms.data(), static_cast<int>(devs.size()), entry.devices.data());
+        ncclUniqueId uid{};
+        if (ncclGetUniqueId(&uid) != ncclSuccess) return HE_DEVICE;
+        const int nranks = static_cast<int>(devs.size());
+        ncclResult_t rc = ncclGroupStart();
+        if (rc == ncclSuccess) {
+            for (int r = 0; r < nranks && rc == ncclSuccess; ++r) {
+                if (hipSetDevice(entry.devices[static_cast<size_t>(r)]) != hipSuccess) {
+                    rc = ncclSystemError;
+                    break;
+                }
+                rc = ncclCommInitRank(&entry.comms[static_cast<size_t>(r)], nranks, uid, r);
+            }
+            const ncclResult_t ge = ncclGroupEnd();
+            if (rc == ncclSuccess) rc = ge;
+        }
         if (rc != ncclSuccess) {
             for (ncclComm_t c : entry.comms) {
                 if (c) (void)ncclCommDestroy(c);
@@ -8539,12 +8910,15 @@ inline RcclCommCache &rccl_cache() {
 inline bool rccl_dtype_for(uint32_t dtype, ncclDataType_t &out) {
     switch (dtype) {
     case HE_DTYPE_F32: out = ncclFloat32; return true;
+    case HE_DTYPE_F64: out = ncclFloat64; return true;
     case HE_DTYPE_F16: out = ncclFloat16; return true;
 #if defined(NCCL_VERSION_CODE) && NCCL_VERSION_CODE >= 21000
     case HE_DTYPE_BF16: out = ncclBfloat16; return true;
 #endif
     case HE_DTYPE_I32: out = ncclInt32; return true;
+    case HE_DTYPE_U32: out = ncclUint32; return true;
     case HE_DTYPE_I64: out = ncclInt64; return true;
+    case HE_DTYPE_U64: out = ncclUint64; return true;
     case HE_DTYPE_I8: out = ncclInt8; return true;
     case HE_DTYPE_U8:
     case HE_DTYPE_BOOL: out = ncclUint8; return true;
@@ -9093,9 +9467,51 @@ inline int rccl_p2p_recv(RocmRuntime *, void *, void *, uint64_t, uint32_t, int3
 
 using namespace rocm_detail;
 
-// --- ROCm Runtime Engine implementing `Program<Runtime>` ABI v4 protocol ---
+// --- Persistent Device Buffers & DLPack v1.0 Interop for ROCm ---
+
+struct RocmDeviceBufStorage {
+    int device = 0;
+    void *ptr = nullptr;
+    uint64_t count = 0;
+    uint32_t dtype = HE_DTYPE_F32;
+    size_t bytes = 0;
+    bool owns_mem = true;
+    bool is_ipc = false;
+
+    ~RocmDeviceBufStorage() {
+        if (!ptr) return;
+        (void)hipSetDevice(device);
+        if (is_ipc) {
+            (void)hipIpcCloseMemHandle(ptr);
+        } else if (owns_mem) {
+            (void)hipFree(ptr);
+        }
+        ptr = nullptr;
+    }
+};
+
+struct RocmDeviceBufHandle {
+    std::shared_ptr<RocmDeviceBufStorage> storage;
+};
+
+struct RocmDlpackMgr {
+    std::shared_ptr<RocmDeviceBufStorage> storage;
+    int64_t shape[HEME_RANK]{};
+    int64_t strides[HEME_RANK]{};
+};
+
+inline void rocm_dlpack_deleter(DLManagedTensor *self) {
+    if (!self) return;
+    delete static_cast<RocmDlpackMgr *>(self->manager_ctx);
+    delete self;
+}
+
+// --- ROCm Runtime Engine implementing `Program<Runtime>` ABI v4.1 protocol ---
 
 struct Rocm {
+    static constexpr bool supports_typed_objective = true;
+    static constexpr size_t kDagStreams = 4;
+
     struct ForwardMask {
         uint64_t count = 0;
         uint8_t phase = 0;
@@ -9112,14 +9528,19 @@ struct Rocm {
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
     uint32_t storage_dtype = HE_DTYPE_F32;
     bool pool_active = false;
+    bool comm_pending = false;
 
     hipStream_t stream = nullptr;
     hipStream_t comm_stream = nullptr;
+    hipStream_t dag_streams[kDagStreams]{};
+    hipEvent_t dag_ready_ev = nullptr;
+    hipEvent_t dag_done_ev[kDagStreams]{};
     hipEvent_t comm_ready_ev = nullptr;
     hipEvent_t comm_done_ev = nullptr;
     hipEvent_t prof_ev0 = nullptr;
     hipEvent_t prof_ev1 = nullptr;
     rocblas_handle blas = nullptr;
+    rocm_dev::HipblasLtHelper blas_lt{};
 
     int32_t *invalid = nullptr;
     double *reduce_scratch = nullptr;
@@ -9198,7 +9619,8 @@ struct Rocm {
         HE_TRY(activate());
         HE_TRY(rocm_dev::hip_status(hipEventRecord(comm_done_ev, comm_stream)));
         HE_TRY(rocm_dev::hip_status(hipStreamWaitEvent(stream, comm_done_ev, 0)));
-        return rocm_dev::hip_status(hipStreamSynchronize(comm_stream));
+        comm_pending = true;
+        return HE_OK;
     }
 
     bool is_capturing() const {
@@ -9241,6 +9663,11 @@ struct Rocm {
         HE_TRY(activate());
         HE_TRY(rocm_dev::hip_status(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking)));
         HE_TRY(rocm_dev::hip_status(hipStreamCreateWithFlags(&comm_stream, hipStreamNonBlocking)));
+        HE_TRY(rocm_dev::hip_status(hipEventCreateWithFlags(&dag_ready_ev, hipEventDisableTiming)));
+        for (size_t s = 0; s < kDagStreams; ++s) {
+            HE_TRY(rocm_dev::hip_status(hipStreamCreateWithFlags(&dag_streams[s], hipStreamNonBlocking)));
+            HE_TRY(rocm_dev::hip_status(hipEventCreateWithFlags(&dag_done_ev[s], hipEventDisableTiming)));
+        }
         HE_TRY(rocm_dev::hip_status(hipEventCreateWithFlags(&comm_ready_ev, hipEventDisableTiming)));
         HE_TRY(rocm_dev::hip_status(hipEventCreateWithFlags(&comm_done_ev, hipEventDisableTiming)));
         if (rocblas_create_handle(&blas) != rocblas_status_success ||
@@ -9248,6 +9675,7 @@ struct Rocm {
             rocblas_set_pointer_mode(blas, rocblas_pointer_mode_host) != rocblas_status_success) {
             return HE_BLAS;
         }
+        (void)blas_lt.init();
         HE_TRY(rocm_dev::hip_status(
             hipMalloc(reinterpret_cast<void **>(&invalid), sizeof(*invalid))));
         HE_TRY(rocm_dev::hip_status(
@@ -9266,11 +9694,20 @@ struct Rocm {
         if (device >= 0) (void)activate();
         if (comm_stream) (void)hipStreamSynchronize(comm_stream);
         if (stream) (void)hipStreamSynchronize(stream);
+        for (size_t s = 0; s < kDagStreams; ++s) {
+            if (dag_streams[s]) (void)hipStreamSynchronize(dag_streams[s]);
+        }
         graph_cache.destroy();
+        blas_lt.destroy();
         if (prof_ev1) (void)hipEventDestroy(prof_ev1);
         if (prof_ev0) (void)hipEventDestroy(prof_ev0);
         if (comm_done_ev) (void)hipEventDestroy(comm_done_ev);
         if (comm_ready_ev) (void)hipEventDestroy(comm_ready_ev);
+        for (size_t s = 0; s < kDagStreams; ++s) {
+            if (dag_done_ev[s]) (void)hipEventDestroy(dag_done_ev[s]);
+            if (dag_streams[s]) (void)hipStreamDestroy(dag_streams[s]);
+        }
+        if (dag_ready_ev) (void)hipEventDestroy(dag_ready_ev);
         if (f32_tmp_out) (void)hipFree(f32_tmp_out);
         if (f32_tmp_c) (void)hipFree(f32_tmp_c);
         if (f32_tmp_b) (void)hipFree(f32_tmp_b);
@@ -9514,7 +9951,18 @@ struct Rocm {
 
     int launch_matmul_typed(const HemeSpec &s, uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
                             const void *a, const void *b, void *out,
-                            bool trans_a = false, bool trans_b = false) {
+                            bool trans_a = false, bool trans_b = false,
+                            const void *bias = nullptr,
+                            rocm_dev::RocmGemmEpilogue epi = rocm_dev::kRocmEpiNone) {
+        // Exact native integer matmul (I8/U8/I16/U16/I32/U32/I64/U64/BOOL) without F32 truncation.
+        if (rocm_dev::d_is_int_dtype(a_dt) && rocm_dev::d_is_int_dtype(b_dt) &&
+            rocm_dev::d_is_int_dtype(out_dt) && epi == rocm_dev::kRocmEpiNone) {
+            const unsigned blocks = rocm_dev::grid_size((s.count + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
+            rocm_dev::typed_int_matmul_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
+                s, a_dt, b_dt, out_dt, a, b, out, trans_a, trans_b);
+            return rocm_dev::hip_status(hipGetLastError());
+        }
+
         const rocblas_int n = static_cast<rocblas_int>(s.cols);
         const rocblas_int k = static_cast<rocblas_int>(s.inner);
         const uint64_t lhs_elems = s.rows * s.inner;
@@ -9527,6 +9975,48 @@ struct Rocm {
         const float alpha = 1.0f;
         const float beta = 0.0f;
 
+        // Native IEEE-754 double GEMM via rocblas_dgemm / rocblas_dgemm_strided_batched.
+        if (a_dt == HE_DTYPE_F64 && b_dt == HE_DTYPE_F64 && out_dt == HE_DTYPE_F64 &&
+            epi == rocm_dev::kRocmEpiNone) {
+            const double dalpha = 1.0, dbeta = 0.0;
+            const rocblas_int rm = static_cast<rocblas_int>(s.rows);
+            const rocblas_int lda = trans_a ? rm : k;
+            if (batches == 1) {
+                return rocblas_dgemm(blas, op_b, op_a, n, rm, k, &dalpha,
+                                     static_cast<const double *>(b), ldb,
+                                     static_cast<const double *>(a), lda,
+                                     &dbeta, static_cast<double *>(out), n) == rocblas_status_success
+                           ? HE_OK : HE_BLAS;
+            }
+            const BatchLayout layout = batch_layout(s);
+            if (layout == BatchLayout::Paired && batches <= static_cast<uint64_t>(INT_MAX)) {
+                return rocblas_dgemm_strided_batched(
+                           blas, op_b, op_a, n, rm, k, &dalpha,
+                           static_cast<const double *>(b), ldb, static_cast<rocblas_stride>(rhs_elems),
+                           static_cast<const double *>(a), lda, static_cast<rocblas_stride>(lhs_elems),
+                           &dbeta, static_cast<double *>(out), n, static_cast<rocblas_stride>(dst_elems),
+                           static_cast<rocblas_int>(batches)) == rocblas_status_success
+                           ? HE_OK : HE_BLAS;
+            }
+            const auto *ad = static_cast<const double *>(a);
+            const auto *bd = static_cast<const double *>(b);
+            auto *od = static_cast<double *>(out);
+            for (uint64_t bi = 0; bi < batches; ++bi) {
+                if (rocblas_dgemm(blas, op_b, op_a, n, rm, k, &dalpha,
+                                  bd + offset(s, bi, s.right) * rhs_elems, ldb,
+                                  ad + offset(s, bi, s.left) * lhs_elems, lda,
+                                  &dbeta, od + bi * dst_elems, n) != rocblas_status_success) {
+                    return HE_BLAS;
+                }
+            }
+            return HE_OK;
+        }
+
+        // Configure native TF32 mode when supported by rocBLAS 4+.
+        rocm_dev::rocm_configure_tf32(blas, math_mode);
+
+        const bool native_fp8 = (a_dt == HE_DTYPE_F8_E4M3 || a_dt == HE_DTYPE_F8_E5M2) &&
+                                (b_dt == HE_DTYPE_F8_E4M3 || b_dt == HE_DTYPE_F8_E5M2);
         const bool native_half = (a_dt == HE_DTYPE_F16 && b_dt == HE_DTYPE_F16) ||
                                  (a_dt == HE_DTYPE_BF16 && b_dt == HE_DTYPE_BF16);
         const bool f32_to_half = (a_dt == HE_DTYPE_F32 && b_dt == HE_DTYPE_F32) &&
@@ -9536,6 +10026,20 @@ struct Rocm {
         // becomes col-major C^T[n, rows] = op(B)^T[n, k] * op(A)^T[k, rows].
         auto run_gemm = [&](const void *lhs, const void *rhs, void *dst,
                             uint64_t eff_rows, uint64_t bc_u64, bool batched) -> int {
+            // Fast path: native hipBLASLt FP8 / FP16 / BF16 / F32 GEMM with fused BIAS/RELU/GELU epilogue.
+            if ((native_fp8 || epi != rocm_dev::kRocmEpiNone) &&
+                blas_lt.try_gemm(stream, a_dt, b_dt, out_dt,
+                                 static_cast<int64_t>(eff_rows), static_cast<int64_t>(s.cols),
+                                 static_cast<int64_t>(s.inner), trans_a, trans_b,
+                                 lhs, rhs, dst, bias, epi,
+                                 batched ? static_cast<int64_t>(bc_u64) : 1LL,
+                                 batched ? static_cast<int64_t>(lhs_elems) : 0LL,
+                                 batched ? static_cast<int64_t>(rhs_elems) : 0LL,
+                                 batched ? static_cast<int64_t>(dst_elems) : 0LL)) {
+                return HE_OK;
+            }
+            if (epi != rocm_dev::kRocmEpiNone) return HE_UNSUPPORTED;
+
             const rocblas_int rm = static_cast<rocblas_int>(eff_rows);
             const rocblas_int lda = trans_a ? rm : k;
             const rocblas_int bc = static_cast<rocblas_int>(bc_u64);
@@ -9990,6 +10494,29 @@ struct Rocm {
                 stream, pp, slots[a_slot].raw(), slots[b_slot].raw(),
                 slots[c_slot].raw(), dst.raw());
         }
+        if (s.op == HE_OP_FLASH_ATTN_VARLEN) {
+            rocm_dev::FlashVarlenParams vp{};
+            vp.num_seqs = static_cast<uint32_t>(s.dims[0]);
+            vp.max_seqlen_q = static_cast<uint32_t>(s.dims[1]);
+            vp.Hq = static_cast<uint32_t>(s.dims[2]);
+            vp.Hkv = static_cast<uint32_t>(s.dims[3]);
+            vp.Dh = static_cast<uint32_t>(s.dims[4]);
+            vp.total_q = static_cast<uint32_t>(s.dims[5]);
+            vp.total_k = static_cast<uint32_t>(s.dims[6]);
+            vp.window_size = static_cast<uint32_t>(s.dims[7]);
+            vp.causal = static_cast<uint32_t>(s.left[0] != 0ULL ? 1u : 0u);
+            vp.scale = s.flags ? bits_to_float(static_cast<uint32_t>(s.flags))
+                               : (1.0f / std::sqrt(static_cast<float>(vp.Dh)));
+            vp.q_dtype = slots[a_slot].dtype;
+            vp.kv_dtype = slots[b_slot].dtype;
+            vp.cu_dtype = slots[c_slot].dtype;
+            vp.out_dtype = dst.dtype;
+            const uint64_t rows = uint64_t(vp.total_q) * vp.Hq;
+            const unsigned blocks = rocm_dev::grid_size((rows + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
+            rocm_dev::flash_attn_varlen_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
+                vp, slots[a_slot].raw(), slots[b_slot].raw(), slots[c_slot].raw(), dst.raw());
+            return rocm_dev::hip_status(hipGetLastError());
+        }
         if (s.op == HE_CUSTOM) {
             if (s.flags == 0 || s.flags > custom_ops.size()) return HE_INVALID;
             const auto &entry = custom_ops[static_cast<size_t>(s.flags - 1)];
@@ -10033,7 +10560,38 @@ struct Rocm {
                            has_c ? slots[c_slot].data : nullptr, dst.data);
         }
 
-        // Non-F32 general ops fallback via reusable FP32 staging buffers.
+        // Native non-F32 general kernels (F64, I64, U64, I32, U32, I16, U16, I8, U8, BOOL, F16, BF16, FP8)
+        // executing directly on typed device buffers without f32_tmp truncation!
+        const unsigned blocks_1d = rocm_dev::grid_size((s.count + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
+        if (s.op == HE_COPY || is_unary_op(s.op)) {
+            rocm_dev::typed_unary_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
+                s, slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+            return rocm_dev::hip_status(hipGetLastError());
+        }
+        if (is_binary_op(s.op)) {
+            rocm_dev::typed_binary_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
+                s, slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype,
+                slots[a_slot].raw(), slots[b_slot].raw(), dst.raw());
+            return rocm_dev::hip_status(hipGetLastError());
+        }
+        if (s.op == HE_SELECT) {
+            rocm_dev::typed_select_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
+                s, slots[a_slot].dtype, slots[b_slot].dtype, slots[c_slot].dtype, dst.dtype,
+                slots[a_slot].raw(), slots[b_slot].raw(), slots[c_slot].raw(), dst.raw());
+            return rocm_dev::hip_status(hipGetLastError());
+        }
+        if (is_reduce_op(s.op)) {
+            rocm_dev::typed_reduce_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
+                s, slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+            return rocm_dev::hip_status(hipGetLastError());
+        }
+        if (s.op == HE_GATHER) {
+            rocm_dev::typed_gather_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
+                s, slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+            return rocm_dev::hip_status(hipGetLastError());
+        }
+
+        // Remaining spatial/indexing non-F32 ops fallback via reusable FP32 staging buffers.
         size_t need = static_cast<size_t>(s.count);
         if (has_a && slots[a_slot].spec.count > need) need = static_cast<size_t>(slots[a_slot].spec.count);
         if (has_b && slots[b_slot].spec.count > need) need = static_cast<size_t>(slots[b_slot].spec.count);
@@ -10108,21 +10666,125 @@ struct Rocm {
         return rocm_dev::hip_status(hipGetLastError());
     }
 
+    // Try hipBLASLt fused GEMM + BIAS + RELU/GELU epilogue (single kernel!).
+    bool try_fuse_gemm_epilogue(RocmScheduleState &state, uint64_t &i, int &err) {
+        if (!state.elide_dead) return false;
+        const Slot *slots = state.slots;
+        const auto &sm = slots[i].spec;
+        if (sm.op != HE_MATMUL) return false;
+        const uint64_t n1 = state.next_op(i + 1);
+        if (n1 >= state.count) return false;
+        const auto &s1 = slots[n1].spec;
+        uint64_t bias_slot = UINT64_MAX;
+        uint64_t end_slot = i;
+        rocm_dev::RocmGemmEpilogue epi = rocm_dev::kRocmEpiNone;
+
+        if (sm.cols > 0 && is_row_bcast_2d(s1, HE_ADD, sm.count / sm.cols, sm.cols) &&
+            state.eff_a[n1] == i && state.dead_after(i, n1)) {
+            bias_slot = state.eff_b[n1];
+            end_slot = n1;
+            epi = rocm_dev::kRocmEpiBias;
+            const uint64_t n2 = state.next_op(n1 + 1);
+            if (n2 < state.count && state.eff_a[n2] == n1 && state.dead_after(n1, n2)) {
+                if (is_flat_op(slots[n2].spec, HE_RELU, sm.count)) {
+                    epi = rocm_dev::kRocmEpiReluBias;
+                    end_slot = n2;
+                } else if (is_flat_op(slots[n2].spec, HE_GELU, sm.count)) {
+                    epi = rocm_dev::kRocmEpiGeluBias;
+                    end_slot = n2;
+                }
+            }
+        } else if (state.eff_a[n1] == i && state.dead_after(i, n1)) {
+            if (is_flat_op(s1, HE_RELU, sm.count)) {
+                epi = rocm_dev::kRocmEpiRelu;
+                end_slot = n1;
+            } else if (is_flat_op(s1, HE_GELU, sm.count)) {
+                epi = rocm_dev::kRocmEpiGelu;
+                end_slot = n1;
+            }
+        }
+        if (epi == rocm_dev::kRocmEpiNone) return false;
+
+        uint64_t a_slot = state.eff_a[i], b_slot = state.eff_b[i];
+        bool trans_a = false, trans_b = false;
+        if (state.elide_transpose[a_slot]) { trans_a = true; a_slot = state.eff_a[a_slot]; }
+        if (state.elide_transpose[b_slot]) { trans_b = true; b_slot = state.eff_a[b_slot]; }
+        std::vector<uint64_t> reads = {a_slot, b_slot};
+        if (bias_slot != UINT64_MAX) reads.push_back(bias_slot);
+        if (!state.pool_slots_safe(reads, {end_slot})) return false;
+
+        const int rc = launch_matmul_typed(
+            sm, slots[a_slot].dtype, slots[b_slot].dtype, slots[end_slot].dtype,
+            slots[a_slot].raw(), slots[b_slot].raw(), slots[end_slot].raw(),
+            trans_a, trans_b,
+            bias_slot != UINT64_MAX ? slots[bias_slot].raw() : nullptr, epi);
+        if (rc == HE_UNSUPPORTED) return false;
+        state.elide_if_dead(i, end_slot);
+        if (end_slot != n1) state.elide_if_dead(n1, end_slot);
+        err = rc;
+        i = end_slot + 1;
+        return true;
+    }
+
     int execute_schedule(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                          const Update *updates, size_t changes, uint64_t objective,
                          uint8_t fwd_phase) {
         bool has_typed = false;
         HE_TRY(ensure_scratch_for(slots, count, has_typed));
 
-        const bool allow_full_fusion = !pool_active && !has_typed;
-        const bool eff_elide = allow_full_fusion && elide_dead;
+        // Fix pool_active & has_typed fusion cliff: keep fusion & dead-slot elision active under
+        // both buffer pooling (verified via pool_slots_safe) and mixed/typed storage!
+        const bool allow_full_fusion = elide_dead;
+        const bool eff_elide = elide_dead;
+        (void)has_typed;
 
         RocmScheduleState state(slots, count, training, eff_elide, updates, changes, objective,
-                                stream, invalid, reduce_scratch, allow_full_fusion);
+                                stream, invalid, reduce_scratch, allow_full_fusion, pool_active);
 
         if (training) {
             HE_TRY(rocm_dev::hip_status(hipMemsetAsync(invalid, 0, sizeof(*invalid), stream)));
+            rocm_dev::Mlp2TrainParams mp{};
+            if (allow_full_fusion && !pool_active && try_match_mlp2_train(state, changes, mp)) {
+                rocm_dev::mlp2_train_small_kernel<<<1u, rocm_dev::kBlockSize, 0, stream>>>(
+                    mp, invalid, dev_val);
+                HE_TRY(rocm_dev::hip_status(hipGetLastError()));
+                return rocm_dev::hip_status(
+                    hipMemcpyAsync(host_val, dev_val, sizeof(rocm_dev::HostValidation),
+                                   hipMemcpyDeviceToHost, stream));
+            }
         }
+
+        // Pool-safe rollback helper matching CUDA's try_pooled_fuse semantics.
+        auto try_pooled_fuse = [&](uint64_t &idx) -> bool {
+            const uint64_t saved_i = idx;
+            if (!pool_active) return try_fuse_next(state, idx);
+            // Verify non-overlapping active slot ranges around idx before allowing multi-slot fusion.
+            if (idx + 1 < count && RocmScheduleState::ranges_overlap(slots[idx], slots[idx + 1])) {
+                return false;
+            }
+            if (!try_fuse_next(state, idx)) {
+                idx = saved_i;
+                return false;
+            }
+            return true;
+        };
+
+        // Multi-stream DAG concurrency for independent non-overlapping elementwise/reduce ops
+        // when not pooled and not capturing a single-stream HIP graph.
+        const bool use_dag = !pool_active && !is_capturing() && count >= 8;
+        bool dag_active = false;
+        size_t dag_rr = 0;
+        std::vector<uint8_t> dag_written(count, 0);
+        auto flush_dag = [&]() -> int {
+            if (!dag_active) return HE_OK;
+            for (size_t s = 0; s < kDagStreams; ++s) {
+                HE_TRY(rocm_dev::hip_status(hipEventRecord(dag_done_ev[s], dag_streams[s])));
+                HE_TRY(rocm_dev::hip_status(hipStreamWaitEvent(stream, dag_done_ev[s], 0)));
+            }
+            dag_active = false;
+            std::fill(dag_written.begin(), dag_written.end(), 0);
+            return HE_OK;
+        };
 
         uint64_t i = 0;
         while (i < count) {
@@ -10131,9 +10793,17 @@ struct Rocm {
                 ++i;
                 continue;
             }
-            if (allow_full_fusion && try_fuse_next(state, i)) {
-                if (state.error != HE_OK) return state.error;
-                continue;
+            if (allow_full_fusion) {
+                HE_TRY(flush_dag());
+                int gerr = HE_OK;
+                if (try_fuse_gemm_epilogue(state, i, gerr)) {
+                    HE_TRY(gerr);
+                    continue;
+                }
+                if (try_pooled_fuse(i)) {
+                    if (state.error != HE_OK) return state.error;
+                    continue;
+                }
             }
 
             const bool has_a = has_a_operand(s);
@@ -10154,9 +10824,33 @@ struct Rocm {
                     b_slot = state.eff_a[b_slot];
                 }
             }
-            HE_TRY(compute_slot(slots, i, a_slot, b_slot, c_slot, trans_a, trans_b));
+            const bool dag_eligible =
+                use_dag && (is_unary_op(s.op) || is_binary_op(s.op)) &&
+                slots[i].dtype == HE_DTYPE_F32 &&
+                (!has_a || (slots[a_slot].dtype == HE_DTYPE_F32 && !dag_written[a_slot])) &&
+                (!has_b || (slots[b_slot].dtype == HE_DTYPE_F32 && !dag_written[b_slot])) &&
+                (!has_c || (slots[c_slot].dtype == HE_DTYPE_F32 && !dag_written[c_slot]));
+            if (dag_eligible) {
+                if (!dag_active) {
+                    HE_TRY(rocm_dev::hip_status(hipEventRecord(dag_ready_ev, stream)));
+                    for (size_t ds = 0; ds < kDagStreams; ++ds) {
+                        HE_TRY(rocm_dev::hip_status(hipStreamWaitEvent(dag_streams[ds], dag_ready_ev, 0)));
+                    }
+                    dag_active = true;
+                }
+                hipStream_t saved_st = stream;
+                stream = dag_streams[dag_rr++ % kDagStreams];
+                const int rc = compute_slot(slots, i, a_slot, b_slot, c_slot, trans_a, trans_b);
+                stream = saved_st;
+                HE_TRY(rc);
+                dag_written[i] = 1;
+            } else {
+                HE_TRY(flush_dag());
+                HE_TRY(compute_slot(slots, i, a_slot, b_slot, c_slot, trans_a, trans_b));
+            }
             ++i;
         }
+        HE_TRY(flush_dag());
 
         if (!training && eff_elide) {
             record_forward_mask(count, fwd_phase, state.elided_slots);
@@ -10280,10 +10974,416 @@ struct Rocm {
                             uint32_t dtype, int32_t peer_rank) {
         return rccl_p2p_recv(this, comm, buf, count, dtype, peer_rank);
     }
+
+    // --- ABI v4.1 Streams, Events, Async Execution & Non-Blocking Collective Sync ---
+
+    int stream_create(void **stream_out) {
+        if (!stream_out) return HE_INVALID;
+        HE_TRY(activate());
+        hipStream_t s = nullptr;
+        HE_TRY(rocm_dev::hip_status(hipStreamCreateWithFlags(&s, hipStreamNonBlocking)));
+        *stream_out = static_cast<void *>(s);
+        return HE_OK;
+    }
+
+    int stream_destroy(void *s) {
+        if (!s) return HE_OK;
+        HE_TRY(activate());
+        return rocm_dev::hip_status(hipStreamDestroy(static_cast<hipStream_t>(s)));
+    }
+
+    int stream_sync(void *s) {
+        HE_TRY(activate());
+        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        return rocm_dev::hip_status(hipStreamSynchronize(hs));
+    }
+
+    int event_create(void **event_out) {
+        if (!event_out) return HE_INVALID;
+        HE_TRY(activate());
+        hipEvent_t ev = nullptr;
+        HE_TRY(rocm_dev::hip_status(hipEventCreateWithFlags(&ev, hipEventDisableTiming)));
+        *event_out = static_cast<void *>(ev);
+        return HE_OK;
+    }
+
+    int event_destroy(void *ev) {
+        if (!ev) return HE_OK;
+        HE_TRY(activate());
+        return rocm_dev::hip_status(hipEventDestroy(static_cast<hipEvent_t>(ev)));
+    }
+
+    int event_record(void *ev, void *s) {
+        if (!ev) return HE_INVALID;
+        HE_TRY(activate());
+        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        return rocm_dev::hip_status(hipEventRecord(static_cast<hipEvent_t>(ev), hs));
+    }
+
+    int event_wait(void *s, void *ev) {
+        if (!ev) return HE_INVALID;
+        HE_TRY(activate());
+        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        return rocm_dev::hip_status(hipStreamWaitEvent(hs, static_cast<hipEvent_t>(ev), 0));
+    }
+
+    int execute_forward_async(const Slot *slots, uint64_t count, uint8_t phase, void *s) {
+        HE_TRY(activate());
+        hipStream_t target = s ? static_cast<hipStream_t>(s) : stream;
+        hipStream_t saved = stream;
+        if (target != saved) {
+            stream = target;
+            (void)rocblas_set_stream(blas, target);
+        }
+        const int rc = execute_schedule(slots, count, false, true, nullptr, 0, 0, phase);
+        if (target != saved) {
+            stream = saved;
+            (void)rocblas_set_stream(blas, saved);
+        }
+        return rc;
+    }
+
+    int execute_train_async(const Slot *slots, uint64_t size,
+                            const Update *updates, size_t changes, uint64_t objective,
+                            void *s, float *loss_out) {
+        HE_TRY(activate());
+        hipStream_t target = s ? static_cast<hipStream_t>(s) : stream;
+        hipStream_t saved = stream;
+        if (target != saved) {
+            stream = target;
+            (void)rocblas_set_stream(blas, target);
+        }
+        const int rc = execute_schedule(slots, size, true, true, updates, changes, objective, 0);
+        if (target != saved) {
+            stream = saved;
+            (void)rocblas_set_stream(blas, saved);
+        }
+        HE_TRY(rc);
+        HE_TRY(rocm_dev::hip_status(hipStreamSynchronize(target)));
+        if (loss_out) *loss_out = host_val->loss;
+        return host_val->failed ? HE_NONFINITE : HE_OK;
+    }
+
+    int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *s) {
+        if (bytes == 0) return HE_OK;
+        HE_TRY(activate());
+        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        return rocm_dev::hip_status(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, hs));
+    }
+
+    int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *s) {
+        if (bytes == 0) return HE_OK;
+        HE_TRY(activate());
+        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        return rocm_dev::hip_status(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, hs));
+    }
+
+    int collective_wait(void *, void *s) {
+        HE_TRY(activate());
+        if (!comm_pending) return HE_OK;
+        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        return rocm_dev::hip_status(hipStreamWaitEvent(hs, comm_done_ev, 0));
+    }
+
+    int collective_poll(void *, int32_t *done_out) {
+        if (!done_out) return HE_INVALID;
+        HE_TRY(activate());
+        if (!comm_pending) {
+            *done_out = 1;
+            return HE_OK;
+        }
+        const hipError_t st = hipEventQuery(comm_done_ev);
+        if (st == hipSuccess) {
+            comm_pending = false;
+            *done_out = 1;
+            return HE_OK;
+        }
+        if (st == hipErrorNotReady) {
+            *done_out = 0;
+            return HE_OK;
+        }
+        return rocm_dev::hip_status(st);
+    }
+
+    // --- ABI v4.1 Persistent Device Buffers, D2D Slot Copy/Alias & Eager Op ---
+
+    static int buf_alloc(int32_t dev, uint64_t count, uint32_t dtype, void **buf_out) {
+        if (!buf_out || !count || !is_valid_dtype(dtype)) return HE_INVALID;
+        uint64_t bytes64 = 0;
+        if (!dtype_byte_size(dtype, count, bytes64) || bytes64 > SIZE_MAX) return HE_INVALID;
+        HE_TRY(rocm_dev::hip_status(hipSetDevice(dev)));
+        void *ptr = nullptr;
+        HE_TRY(rocm_dev::hip_status(hipMalloc(&ptr, bytes64 > 0 ? static_cast<size_t>(bytes64) : 16u)));
+        auto st = std::make_shared<RocmDeviceBufStorage>();
+        st->device = dev;
+        st->ptr = ptr;
+        st->count = count;
+        st->dtype = dtype;
+        st->bytes = static_cast<size_t>(bytes64);
+        st->owns_mem = true;
+        auto *h = new (std::nothrow) RocmDeviceBufHandle{std::move(st)};
+        if (!h) return HE_ALLOC;
+        *buf_out = h;
+        return HE_OK;
+    }
+
+    static void buf_free(void *buf) {
+        delete static_cast<RocmDeviceBufHandle *>(buf);
+    }
+
+    static int buf_write(void *buf, const uint8_t *data, size_t byte_len) {
+        auto *h = static_cast<RocmDeviceBufHandle *>(buf);
+        if (!h || !h->storage || (!data && byte_len) || byte_len > h->storage->bytes) return HE_INVALID;
+        if (!byte_len) return HE_OK;
+        HE_TRY(rocm_dev::hip_status(hipSetDevice(h->storage->device)));
+        return rocm_dev::hip_status(hipMemcpy(h->storage->ptr, data, byte_len, hipMemcpyHostToDevice));
+    }
+
+    static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
+        auto *h = static_cast<RocmDeviceBufHandle *>(buf);
+        if (!h || !h->storage || (!data && byte_len) || byte_len > h->storage->bytes) return HE_INVALID;
+        if (!byte_len) return HE_OK;
+        HE_TRY(rocm_dev::hip_status(hipSetDevice(h->storage->device)));
+        return rocm_dev::hip_status(hipMemcpy(data, h->storage->ptr, byte_len, hipMemcpyDeviceToHost));
+    }
+
+    static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
+                            void *src_buf, uint64_t src_off, size_t byte_len) {
+        auto *dh = static_cast<RocmDeviceBufHandle *>(dst_buf);
+        auto *sh = static_cast<RocmDeviceBufHandle *>(src_buf);
+        if (!dh || !dh->storage || !sh || !sh->storage) return HE_INVALID;
+        if (dst_off + byte_len > dh->storage->bytes || src_off + byte_len > sh->storage->bytes) return HE_INVALID;
+        if (!byte_len) return HE_OK;
+        auto *dst_p = static_cast<uint8_t *>(dh->storage->ptr) + dst_off;
+        const auto *src_p = static_cast<const uint8_t *>(sh->storage->ptr) + src_off;
+        if (dh->storage->device == sh->storage->device) {
+            HE_TRY(rocm_dev::hip_status(hipSetDevice(dh->storage->device)));
+            return rocm_dev::hip_status(hipMemcpy(dst_p, src_p, byte_len, hipMemcpyDeviceToDevice));
+        }
+        return rocm_dev::hip_status(hipMemcpyPeer(dst_p, dh->storage->device,
+                                                  src_p, sh->storage->device, byte_len));
+    }
+
+    static void *buf_raw_ptr(void *buf) {
+        auto *h = static_cast<RocmDeviceBufHandle *>(buf);
+        return (h && h->storage) ? h->storage->ptr : nullptr;
+    }
+
+    static bool buf_meta(void *buf, int32_t &dev, uint64_t &count,
+                         uint32_t &dtype, size_t &bytes) {
+        auto *h = static_cast<RocmDeviceBufHandle *>(buf);
+        if (!h || !h->storage) return false;
+        dev = h->storage->device;
+        count = h->storage->count;
+        dtype = h->storage->dtype;
+        bytes = h->storage->bytes;
+        return true;
+    }
+
+    static int copy_slot_d2d(Rocm *dst_rt, void *dst, Rocm *src_rt, const void *src, size_t bytes) {
+        if (!dst_rt || !src_rt || (!bytes)) return (!dst_rt || !src_rt) ? HE_INVALID : HE_OK;
+        if (dst_rt->device == src_rt->device) {
+            HE_TRY(dst_rt->activate());
+            HE_TRY(rocm_dev::hip_status(
+                hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, dst_rt->stream)));
+            return dst_rt->sync();
+        }
+        HE_TRY(src_rt->sync());
+        HE_TRY(dst_rt->sync());
+        return rocm_dev::hip_status(hipMemcpyPeer(dst, dst_rt->device, src, src_rt->device, bytes));
+    }
+
+    static int exec_eager_op(int32_t dev, const HemeSpec *spec,
+                             void *const *in_bufs, size_t in_count,
+                             void *out_buf, uint32_t math_mode) {
+        if (!spec || !out_buf) return HE_INVALID;
+        auto *oh = static_cast<RocmDeviceBufHandle *>(out_buf);
+        if (!oh->storage) return HE_INVALID;
+        static std::mutex eager_mu;
+        static std::vector<std::unique_ptr<Rocm>> eager_rts;
+        std::lock_guard<std::mutex> lock(eager_mu);
+        if (dev < 0) return HE_DEVICE;
+        if (static_cast<size_t>(dev) >= eager_rts.size()) eager_rts.resize(static_cast<size_t>(dev) + 1);
+        if (!eager_rts[static_cast<size_t>(dev)]) {
+            auto rt = std::make_unique<Rocm>();
+            HE_TRY(rt->init(dev));
+            eager_rts[static_cast<size_t>(dev)] = std::move(rt);
+        }
+        Rocm &rt = *eager_rts[static_cast<size_t>(dev)];
+        HE_TRY(rt.activate());
+        rt.math_mode = math_mode;
+
+        Slot slots[4]{};
+        HemeSpec sp = *spec;
+        auto fill_in = [&](size_t idx, uint64_t &slot_ref) -> int {
+            if (idx >= in_count || !in_bufs || !in_bufs[idx]) return HE_INVALID;
+            auto *ih = static_cast<RocmDeviceBufHandle *>(in_bufs[idx]);
+            if (!ih->storage) return HE_INVALID;
+            slots[idx].spec.op = HE_LEAF;
+            slots[idx].spec.count = ih->storage->count;
+            slots[idx].spec.dtype = ih->storage->dtype;
+            slots[idx].dtype = ih->storage->dtype;
+            slots[idx].byte_size = ih->storage->bytes;
+            slots[idx].data = static_cast<float *>(ih->storage->ptr);
+            slot_ref = static_cast<uint64_t>(idx);
+            return HE_OK;
+        };
+        if (has_a_operand(sp)) HE_TRY(fill_in(0, sp.a));
+        if (has_b_operand(sp)) HE_TRY(fill_in(1, sp.b));
+        if (has_c_operand(sp)) HE_TRY(fill_in(2, sp.c));
+        slots[3].spec = sp;
+        slots[3].dtype = oh->storage->dtype;
+        slots[3].byte_size = oh->storage->bytes;
+        slots[3].data = static_cast<float *>(oh->storage->ptr);
+
+        HE_TRY(rt.compute_slot(slots, 3, sp.a, sp.b, sp.c));
+        return rt.sync();
+    }
+
+    // --- ABI v4.1 Pinned Host Memory, DLPack kDLROCM & HIP IPC Memory Handles ---
+
+    static int host_alloc_pinned(int32_t dev, size_t byte_len, void **ptr_out) {
+        if (!ptr_out || !byte_len) return HE_INVALID;
+        HE_TRY(rocm_dev::hip_status(hipSetDevice(dev)));
+        return rocm_dev::hip_status(hipHostMalloc(ptr_out, byte_len, hipHostMallocDefault));
+    }
+
+    static int host_free_pinned(void *ptr) {
+        if (!ptr) return HE_OK;
+        return rocm_dev::hip_status(hipHostFree(ptr));
+    }
+
+    static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim, void **dl_managed_out) {
+        auto *h = static_cast<RocmDeviceBufHandle *>(buf);
+        if (!h || !h->storage || !shape || ndim <= 0 || ndim > HEME_RANK || !dl_managed_out) {
+            return HE_INVALID;
+        }
+        DLDataType dldt{};
+        if (!heme_dtype_to_dlpack(h->storage->dtype, dldt)) return HE_UNSUPPORTED;
+        uint64_t prod = 1;
+        for (int32_t d = 0; d < ndim; ++d) {
+            if (shape[d] <= 0 || !mul_checked(prod, static_cast<uint64_t>(shape[d]), prod)) return HE_INVALID;
+        }
+        if (prod != h->storage->count) return HE_INVALID;
+
+        auto *mgr = new (std::nothrow) RocmDlpackMgr{};
+        auto *dlm = new (std::nothrow) DLManagedTensor{};
+        if (!mgr || !dlm) { delete mgr; delete dlm; return HE_ALLOC; }
+        mgr->storage = h->storage;
+        int64_t st = 1;
+        for (int32_t d = ndim - 1; d >= 0; --d) {
+            mgr->shape[d] = shape[d];
+            mgr->strides[d] = st;
+            st *= shape[d];
+        }
+        dlm->dl_tensor.data = h->storage->ptr;
+        dlm->dl_tensor.device = DLDevice{kDLROCM, h->storage->device};
+        dlm->dl_tensor.ndim = ndim;
+        dlm->dl_tensor.dtype = dldt;
+        dlm->dl_tensor.shape = mgr->shape;
+        dlm->dl_tensor.strides = mgr->strides;
+        dlm->dl_tensor.byte_offset = 0;
+        dlm->manager_ctx = mgr;
+        dlm->deleter = rocm_dlpack_deleter;
+        *dl_managed_out = dlm;
+        return HE_OK;
+    }
+
+    static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
+                             uint64_t *count_out, uint32_t *dtype_out) {
+        if (!dl_managed || !buf_out || !count_out || !dtype_out) return HE_INVALID;
+        auto *dlm = static_cast<DLManagedTensor *>(dl_managed);
+        const DLTensor &t = dlm->dl_tensor;
+        if (!t.data || t.ndim <= 0 || t.ndim > HEME_RANK || !t.shape) return HE_INVALID;
+        uint32_t dt = HE_DTYPE_F32;
+        if (!dlpack_to_heme_dtype(t.dtype, dt)) return HE_UNSUPPORTED;
+        uint64_t cnt = 1;
+        for (int32_t d = 0; d < t.ndim; ++d) {
+            if (t.shape[d] <= 0 || !mul_checked(cnt, static_cast<uint64_t>(t.shape[d]), cnt)) return HE_INVALID;
+        }
+        uint64_t bytes64 = 0;
+        if (!dtype_byte_size(dt, cnt, bytes64) || bytes64 > SIZE_MAX) return HE_INVALID;
+
+        if (t.device.device_type == kDLROCM || t.device.device_type == kDLROCMHost) {
+            if (t.device.device_type == kDLROCM && t.device.device_id != dev) return HE_DEVICE;
+            void *nb = nullptr;
+            HE_TRY(buf_alloc(dev, cnt, dt, &nb));
+            auto *nh = static_cast<RocmDeviceBufHandle *>(nb);
+            const auto *src = static_cast<const uint8_t *>(t.data) + t.byte_offset;
+            const hipMemcpyKind kind = (t.device.device_type == kDLROCM)
+                                           ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
+            HE_TRY(rocm_dev::hip_status(hipSetDevice(dev)));
+            const int rc = rocm_dev::hip_status(
+                hipMemcpy(nh->storage->ptr, src, static_cast<size_t>(bytes64), kind));
+            if (dlm->deleter) dlm->deleter(dlm);
+            if (rc != HE_OK) { buf_free(nb); return rc; }
+            *buf_out = nb;
+            *count_out = cnt;
+            *dtype_out = dt;
+            return HE_OK;
+        }
+        if (t.device.device_type == kDLCPU) {
+            void *nb = nullptr;
+            HE_TRY(buf_alloc(dev, cnt, dt, &nb));
+            const auto *src = static_cast<const uint8_t *>(t.data) + t.byte_offset;
+            const int rc = buf_write(nb, src, static_cast<size_t>(bytes64));
+            if (dlm->deleter) dlm->deleter(dlm);
+            if (rc != HE_OK) { buf_free(nb); return rc; }
+            *buf_out = nb;
+            *count_out = cnt;
+            *dtype_out = dt;
+            return HE_OK;
+        }
+        return HE_UNSUPPORTED;
+    }
+
+    static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
+        auto *h = static_cast<RocmDeviceBufHandle *>(buf);
+        if (!h || !h->storage || !len_inout) return HE_INVALID;
+        constexpr size_t kHandleSz = sizeof(hipIpcMemHandle_t);
+        if (!handle_out || *len_inout < kHandleSz) {
+            *len_inout = kHandleSz;
+            return handle_out ? HE_INVALID : HE_OK;
+        }
+        HE_TRY(rocm_dev::hip_status(hipSetDevice(h->storage->device)));
+        hipIpcMemHandle_t ipc_h{};
+        HE_TRY(rocm_dev::hip_status(hipIpcGetMemHandle(&ipc_h, h->storage->ptr)));
+        std::memcpy(handle_out, &ipc_h, kHandleSz);
+        *len_inout = kHandleSz;
+        return HE_OK;
+    }
+
+    static int ipc_import_handle(int32_t dev, const uint8_t *handle, size_t len,
+                                 uint64_t count, uint32_t dtype, void **buf_out) {
+        constexpr size_t kHandleSz = sizeof(hipIpcMemHandle_t);
+        if (!handle || len < kHandleSz || !buf_out || !count || !is_valid_dtype(dtype)) {
+            return HE_INVALID;
+        }
+        uint64_t bytes64 = 0;
+        if (!dtype_byte_size(dtype, count, bytes64) || bytes64 > SIZE_MAX) return HE_INVALID;
+        HE_TRY(rocm_dev::hip_status(hipSetDevice(dev)));
+        hipIpcMemHandle_t ipc_h{};
+        std::memcpy(&ipc_h, handle, kHandleSz);
+        void *ptr = nullptr;
+        HE_TRY(rocm_dev::hip_status(
+            hipIpcOpenMemHandle(&ptr, ipc_h, hipIpcMemLazyEnablePeerAccess)));
+        auto st = std::make_shared<RocmDeviceBufStorage>();
+        st->device = dev;
+        st->ptr = ptr;
+        st->count = count;
+        st->dtype = dtype;
+        st->bytes = static_cast<size_t>(bytes64);
+        st->owns_mem = false;
+        st->is_ipc = true;
+        auto *h = new (std::nothrow) RocmDeviceBufHandle{std::move(st)};
+        if (!h) return HE_ALLOC;
+        *buf_out = h;
+        return HE_OK;
+    }
 };
 
 } // namespace heme
 
-extern "C" const HemeApi *heme_backend_v1() {
+extern "C" HEME_API_EXPORT const HemeApi *heme_backend_v1() {
     return heme::Program<heme::Rocm>::api();
 }

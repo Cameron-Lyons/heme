@@ -1,0 +1,156 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+// Hardware-accelerated FP16 Cooperative Matrix GEMM (`VK_KHR_cooperative_matrix` +
+// `VK_KHR_16bit_storage` + `VK_KHR_shader_float16_int8`).
+// Uses specialization constants (CM_M, CM_N, CM_K, WG_X) queried dynamically from
+// `vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR` so one SPIR-V binary targets
+// Intel Xe (8x16x16), NVIDIA (16x16x16), and AMD RDNA3/4 (16x16x16).
+// Supports trans_a, trans_b, optional bias, activation epilogue, and native 16-bit F16 output
+// (zero `atomicCompSwap` spin-loops!).
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint CM_M = 8u;
+layout(constant_id = 1) const uint CM_N = 16u;
+layout(constant_id = 2) const uint CM_K = 16u;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA16 { float16_t buf_a[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufB16 { float16_t buf_b[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufC32 { float buf_c[]; };
+layout(std430, set = 0, binding = 3) buffer BufOut32 { uint buf_out_u[]; };
+
+#include "common.glsl"
+
+shared float16_t sA[16u * 16u];
+shared float16_t sB[16u * 16u];
+shared float sC[16u * 16u];
+
+float apply_cm_act(uint act, float x) {
+    if (act == GEMM_ACT_RELU) return x < 0.0 ? 0.0 : x;
+    if (act == GEMM_ACT_GELU) return 0.5 * x * (1.0 + erff_approx(x * 0.70710678118654752440));
+    if (act == GEMM_ACT_SILU) return x * heme_sigmoid(x);
+    if (act == GEMM_ACT_TANH) return heme_tanh(x);
+    if (act == GEMM_ACT_SIGMOID) return heme_sigmoid(x);
+    return x;
+}
+
+void main() {
+    VkOpSpec sp = specs[pc.spec_idx];
+    uint M = sp.rows.x;
+    uint N = sp.cols.x;
+    uint K = sp.inner.x;
+    uint dst_elems = M * N;
+    uint batches = sp.count.x / dst_elems;
+    bool trans_a = (sp.aux & 1u) != 0u;
+    bool trans_b = (sp.aux & 2u) != 0u;
+    bool has_bias = (sp.aux & 4u) != 0u;
+    uint act_kind = (sp.aux >> 4u) & 15u;
+    uint o_dt = sp.out_dtype;
+
+    uint a_base_elem = sp.a_off.x >> 1u;
+    uint b_base_elem = sp.b_off.x >> 1u;
+    uint c_base_w = sp.c_off.x >> 2u;
+    uint o_base_b = sp.out_off.x;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint wg_sz = gl_WorkGroupSize.x;
+
+    for (uint batch = gl_WorkGroupID.z; batch < batches; batch += gl_NumWorkGroups.z) {
+        uint a_batch, b_batch;
+        strided_offsets(sp, uvec2(batch, 0u), a_batch, b_batch);
+        uint ab = a_base_elem + a_batch * M * K;
+        uint bb = b_base_elem + b_batch * K * N;
+        uint ob_elems = batch * dst_elems;
+
+        for (uint r0 = gl_WorkGroupID.y * CM_M; r0 < M; r0 += gl_NumWorkGroups.y * CM_M) {
+            for (uint c0 = gl_WorkGroupID.x * CM_N; c0 < N; c0 += gl_NumWorkGroups.x * CM_N) {
+                coopmat<float, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator> acc =
+                    coopmat<float, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator>(0.0);
+
+                for (uint k0 = 0u; k0 < K; k0 += CM_K) {
+                    // Load A tile [CM_M, CM_K] into shared memory (handles boundaries & trans_a).
+                    for (uint idx = tid; idx < CM_M * CM_K; idx += wg_sz) {
+                        uint r = idx / CM_K;
+                        uint k = idx - r * CM_K;
+                        uint gr = r0 + r;
+                        uint gk = k0 + k;
+                        float16_t v = float16_t(0.0);
+                        if (gr < M && gk < K) {
+                            v = trans_a ? buf_a[ab + gk * M + gr] : buf_a[ab + gr * K + gk];
+                        }
+                        sA[idx] = v;
+                    }
+                    // Load B tile [CM_K, CM_N] into shared memory (handles boundaries & trans_b).
+                    for (uint idx = tid; idx < CM_K * CM_N; idx += wg_sz) {
+                        uint k = idx / CM_N;
+                        uint c = idx - k * CM_N;
+                        uint gk = k0 + k;
+                        uint gc = c0 + c;
+                        float16_t v = float16_t(0.0);
+                        if (gk < K && gc < N) {
+                            v = trans_b ? buf_b[bb + gc * K + gk] : buf_b[bb + gk * N + gc];
+                        }
+                        sB[idx] = v;
+                    }
+                    barrier();
+
+                    coopmat<float16_t, gl_ScopeSubgroup, CM_M, CM_K, gl_MatrixUseA> matA;
+                    coopmat<float16_t, gl_ScopeSubgroup, CM_K, CM_N, gl_MatrixUseB> matB;
+                    coopMatLoad(matA, sA, 0u, CM_K, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(matB, sB, 0u, CM_N, gl_CooperativeMatrixLayoutRowMajor);
+                    acc = coopMatMulAdd(matA, matB, acc);
+                    barrier();
+                }
+
+                coopMatStore(acc, sC, 0u, CM_N, gl_CooperativeMatrixLayoutRowMajor);
+                barrier();
+
+                // Epilogue & coalesced store (packed u32 for aligned F16/BF16, direct u32 for F32).
+                if (o_dt == DTYPE_F32) {
+                    uint ow = (o_base_b >> 2u) + ob_elems;
+                    for (uint idx = tid; idx < CM_M * CM_N; idx += wg_sz) {
+                        uint r = idx / CM_N;
+                        uint c = idx - r * CM_N;
+                        uint gr = r0 + r;
+                        uint gc = c0 + c;
+                        if (gr < M && gc < N) {
+                            float v = sC[idx];
+                            if (has_bias) v += buf_c[c_base_w + gc];
+                            v = apply_cm_act(act_kind, v);
+                            buf_out_u[ow + gr * N + gc] = floatBitsToUint(v);
+                        }
+                    }
+                } else if ((o_dt == DTYPE_F16 || o_dt == DTYPE_BF16) && ((o_base_b & 3u) == 0u) && ((N & 1u) == 0u)) {
+                    uint ow = (o_base_b >> 2u) + (ob_elems >> 1u);
+                    uint n2 = N >> 1u;
+                    uint pairs = (CM_M * CM_N) >> 1u;
+                    for (uint pidx = tid; pidx < pairs; pidx += wg_sz) {
+                        uint e0 = pidx << 1u;
+                        uint r = e0 / CM_N;
+                        uint c = e0 - r * CM_N;
+                        uint gr = r0 + r;
+                        uint gc = c0 + c;
+                        if (gr < M && gc + 1u < N) {
+                            float v0 = sC[e0];
+                            float v1 = sC[e0 + 1u];
+                            if (has_bias) {
+                                v0 += buf_c[c_base_w + gc];
+                                v1 += buf_c[c_base_w + gc + 1u];
+                            }
+                            v0 = apply_cm_act(act_kind, v0);
+                            v1 = apply_cm_act(act_kind, v1);
+                            uint h0 = encode_u16_from_f32(o_dt, v0);
+                            uint h1 = encode_u16_from_f32(o_dt, v1);
+                            buf_out_u[ow + gr * n2 + (gc >> 1u)] = h0 | (h1 << 16u);
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+    }
+}

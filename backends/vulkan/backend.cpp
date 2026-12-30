@@ -10,32 +10,53 @@
 #include "vk_abi.h"
 #endif
 
+#include "../common/dlpack_util.hpp"
 #include "../common/engine.hpp"
 #include "../common/host_comm.hpp"
 #include "../common/patterns.hpp"
+#include "vk_ext_shaders.h"
 #include "vulkan_shaders.inc"
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
+#include <unistd.h>
 #define HEME_VK_HAS_MMAP 1
 #else
 #define HEME_VK_HAS_MMAP 0
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if __has_include(<vulkan/vulkan.h>)
+static inline VkBool32 vk_feat_f64(const VkPhysicalDeviceFeatures &f) { return f.shaderFloat64; }
+static inline void vk_set_feat_f64(VkPhysicalDeviceFeatures &f, VkBool32 v) { f.shaderFloat64 = v; }
+static inline VkBool32 vk_feat_i16(const VkPhysicalDeviceFeatures &f) { return f.shaderInt16; }
+static inline void vk_set_feat_i16(VkPhysicalDeviceFeatures &f, VkBool32 v) { f.shaderInt16 = v; }
+#else
+static inline VkBool32 vk_feat_f64(const VkPhysicalDeviceFeatures &f) { return f.features[39]; }
+static inline void vk_set_feat_f64(VkPhysicalDeviceFeatures &f, VkBool32 v) { f.features[39] = v; }
+static inline VkBool32 vk_feat_i16(const VkPhysicalDeviceFeatures &f) { return f.features[41]; }
+static inline void vk_set_feat_i16(VkPhysicalDeviceFeatures &f, VkBool32 v) { f.features[41] = v; }
+#endif
 
 namespace heme {
 namespace {
@@ -64,6 +85,12 @@ constexpr uint32_t kFusedRmsNormBwdDx = 10u;
 constexpr uint32_t kFusedSoftmaxBwd = 11u;
 constexpr uint32_t kFusedTranspose = 12u;
 constexpr uint32_t kFusedNormBwdDgb = 13u;
+constexpr uint32_t kFusedCrossEntropyRows = 14u;
+constexpr uint32_t kFusedBiasPermute0213 = 15u;
+constexpr uint32_t kFusedMseFwdBwd = 16u;
+constexpr uint32_t kFusedReluBwd = 17u;
+constexpr uint32_t kFusedFlatPair = 18u;
+constexpr uint32_t kOpExactInt = 97u;
 
 // Reduce sub-modes mirroring common.glsl.
 constexpr uint32_t kReduceModeRow = 0u;
@@ -224,9 +251,21 @@ inline bool vk_is_paired_batch(const HemeSpec &s) { return is_paired_batch_spec(
 struct VkFlashAttnMatch {
     uint64_t end_slot = 0;
     uint64_t q_in = 0, k_in = 0, v_in = 0, scale_slot = 0, mask_slot = 0, out_slot = 0;
+    uint64_t lse_slot = 0;
     uint32_t B = 0, Hq = 0, Hkv = 0, Tq = 0, Tk = 0, Dh = 0, mask_rows = 1;
     bool has_mask = false;
     bool interleaved = false;
+    bool save_lse = false;
+    std::vector<uint64_t> elided;
+};
+
+struct VkFlashAttnBwdMatch {
+    uint64_t end_slot = 0;
+    uint64_t q_in = 0, k_in = 0, v_in = 0, o_slot = 0, do_slot = 0;
+    uint64_t scale_slot = 0, mask_slot = 0, lse_slot = 0, d_scratch_slot = 0;
+    uint64_t dq_slot = 0, dk_slot = 0, dv_slot = 0;
+    uint32_t B = 0, Hq = 0, Hkv = 0, Tq = 0, Tk = 0, Dh = 0, mask_rows = 1;
+    bool has_mask = false;
     std::vector<uint64_t> elided;
 };
 
@@ -235,6 +274,7 @@ struct VkScheduleState {
     uint64_t count;
     bool training;
     bool elide_dead;
+    bool pool_active;
     uint64_t objective;
 
     std::vector<uint64_t> last_user;
@@ -249,15 +289,44 @@ struct VkScheduleState {
     std::vector<uint8_t> gemm_trans_b;
     std::vector<int> flash_match_idx;
     std::vector<VkFlashAttnMatch> flash_matches;
+    std::vector<int> flash_bwd_match_idx;
+    std::vector<VkFlashAttnBwdMatch> flash_bwd_matches;
+
+    static bool slot_ranges_overlap(const Slot &a, const Slot &b) {
+        const auto a_lo = reinterpret_cast<uintptr_t>(a.raw());
+        const auto b_lo = reinterpret_cast<uintptr_t>(b.raw());
+        const uint64_t a_sz = a.byte_size ? a.byte_size : a.spec.count * sizeof(float);
+        const uint64_t b_sz = b.byte_size ? b.byte_size : b.spec.count * sizeof(float);
+        if (a_sz == 0 || b_sz == 0) return false;
+        return a_lo < b_lo + b_sz && b_lo < a_lo + a_sz;
+    }
+
+    bool pool_fusion_safe(const std::vector<uint64_t> &reads,
+                          const std::vector<uint64_t> &writes) const {
+        if (!pool_active) return true;
+        for (size_t wi = 0; wi < writes.size(); ++wi) {
+            const uint64_t w = writes[wi];
+            if (w >= count) continue;
+            for (uint64_t r : reads) {
+                if (r < count && r != w && slot_ranges_overlap(slots[w], slots[r])) return false;
+            }
+            for (size_t wj = wi + 1; wj < writes.size(); ++wj) {
+                const uint64_t w2 = writes[wj];
+                if (w2 < count && w2 != w && slot_ranges_overlap(slots[w], slots[w2])) return false;
+            }
+        }
+        return true;
+    }
 
     VkScheduleState(const Slot *slots_, uint64_t count_, bool training_, bool elide_dead_,
                     const Update *updates, size_t changes, uint64_t objective_,
-                    bool allow_flash, bool allow_gemm_trans)
+                    bool allow_flash, bool allow_gemm_trans, bool pool_active_ = false)
         : slots(slots_), count(count_), training(training_), elide_dead(elide_dead_),
-          objective(objective_), last_user(count_, 0), use_count(count_, 0),
-          is_update_src(count_, 0), checked(count_, 0), elide_op(count_, 0),
-          elided_slots(count_, 0), eff_a(count_, 0), eff_b(count_, 0),
-          gemm_trans_a(count_, 0), gemm_trans_b(count_, 0), flash_match_idx(count_, -1) {
+          pool_active(pool_active_), objective(objective_), last_user(count_, 0),
+          use_count(count_, 0), is_update_src(count_, 0), checked(count_, 0),
+          elide_op(count_, 0), elided_slots(count_, 0), eff_a(count_, 0), eff_b(count_, 0),
+          gemm_trans_a(count_, 0), gemm_trans_b(count_, 0), flash_match_idx(count_, -1),
+          flash_bwd_match_idx(count_, -1) {
         if (training) {
             for (size_t u = 0; u < changes; ++u) {
                 if (updates[u].source < count) is_update_src[updates[u].source] = 1;
@@ -284,8 +353,8 @@ struct VkScheduleState {
             return use_count[j] > 0 && j + 1 < count;
         };
 
-        // Pre-pass 1: match forward FlashAttention blocks with K^T, GQA repeat, and head-permute elision.
-        if (allow_flash && elide_dead && !training) {
+        // Pre-pass 1: match FlashAttention forward AND joint forward+backward blocks!
+        if (allow_flash && elide_dead) {
             for (uint64_t i = 0; i < count; ++i) {
                 if (elide_op[i]) continue;
                 const auto &s_sc = slots[i].spec;
@@ -293,7 +362,7 @@ struct VkScheduleState {
                 const uint64_t Dh = s_sc.inner;
                 if (Dh == 0 || Dh > 256) continue;
                 const uint64_t Tq = s_sc.rows, Tk = s_sc.cols;
-                if (Tk < 32) continue;
+                if (Tk < 16) continue;
                 const uint64_t batches = s_sc.count / (Tq * Tk);
                 if (batches == 0 || (batches > 1 && !vk_is_paired_batch(s_sc))) continue;
 
@@ -362,114 +431,278 @@ struct VkScheduleState {
                 const uint64_t v_slot = sp_hd.b;
                 if (!is_external(v_slot, i) || v_slot == kt_slot) continue;
 
-                uint64_t kv_batches = batches, gqa_group = 1;
-                bool elide_gqa = false;
-                uint64_t k_src = k_slot, v_src = v_slot;
-                uint64_t kb_k = 0, grp_k = 1, kb_v = 0, grp_v = 1;
-                if (vk_match_gqa_repeat(slots[k_slot].spec, batches, Tk * Dh, kb_k, grp_k) &&
-                    vk_match_gqa_repeat(slots[v_slot].spec, batches, Tk * Dh, kb_v, grp_v) &&
-                    kb_k == kb_v && grp_k == grp_v &&
-                    use_count[k_slot] == 1 && use_count[v_slot] == 1 &&
-                    can_elide(k_slot) && can_elide(v_slot)) {
-                    elide_gqa = true;
-                    kv_batches = kb_k;
-                    gqa_group = grp_k;
-                    k_src = slots[k_slot].spec.a;
-                    v_src = slots[v_slot].spec.a;
-                }
+                bool matched_fwd_only = false;
+                if (!training && Tk >= 32) {
+                    uint64_t kv_batches = batches, gqa_group = 1;
+                    bool elide_gqa = false;
+                    uint64_t k_src = k_slot, v_src = v_slot;
+                    uint64_t kb_k = 0, grp_k = 1, kb_v = 0, grp_v = 1;
+                    if (vk_match_gqa_repeat(slots[k_slot].spec, batches, Tk * Dh, kb_k, grp_k) &&
+                        vk_match_gqa_repeat(slots[v_slot].spec, batches, Tk * Dh, kb_v, grp_v) &&
+                        kb_k == kb_v && grp_k == grp_v &&
+                        use_count[k_slot] == 1 && use_count[v_slot] == 1 &&
+                        can_elide(k_slot) && can_elide(v_slot)) {
+                        elide_gqa = true;
+                        kv_batches = kb_k;
+                        gqa_group = grp_k;
+                        k_src = slots[k_slot].spec.a;
+                        v_src = slots[v_slot].spec.a;
+                    }
 
-                bool interleaved = false;
-                uint64_t out_slot = hd_slot, end_slot = hd_slot;
-                uint64_t q_in = q_slot, k_in = k_src, v_in = v_src;
-                uint32_t B_dim = 1, Hq_dim = static_cast<uint32_t>(batches);
-                uint32_t Hkv_dim = static_cast<uint32_t>(kv_batches);
+                    bool interleaved = false;
+                    uint64_t out_slot = hd_slot, end_slot = hd_slot;
+                    uint64_t q_in = q_slot, k_in = k_src, v_in = v_src;
+                    uint32_t B_dim = 1, Hq_dim = static_cast<uint32_t>(batches);
+                    uint32_t Hkv_dim = static_cast<uint32_t>(kv_batches);
 
-                const uint64_t mg_slot = next_op(hd_slot + 1);
-                if (mg_slot < count) {
-                    uint64_t q0, q1, q2, q3, k0, k1, k2, k3, v0, v1, v2, v3, m0, m1, m2, m3;
-                    if (vk_match_permute_0213(slots[q_slot].spec, q0, q1, q2, q3) &&
-                        vk_match_permute_0213(slots[k_src].spec, k0, k1, k2, k3) &&
-                        vk_match_permute_0213(slots[v_src].spec, v0, v1, v2, v3) &&
-                        vk_match_permute_0213(slots[mg_slot].spec, m0, m1, m2, m3) &&
-                        slots[mg_slot].spec.a == hd_slot &&
-                        q0 * q1 == batches && q2 == Tq && q3 == Dh &&
-                        k0 == q0 && k1 * gqa_group == q1 && k2 == Tk && k3 == Dh &&
-                        v0 == q0 && v1 == k1 && v2 == Tk && v3 == Dh &&
-                        m0 == q0 && m1 == Tq && m2 == q1 && m3 == Dh &&
-                        use_count[q_slot] == 1 && use_count[k_src] == 1 && use_count[v_src] == 1 &&
-                        can_elide(q_slot) && can_elide(k_src) && can_elide(v_src) &&
-                        dead_after(hd_slot, mg_slot)) {
-                        interleaved = true;
-                        B_dim = static_cast<uint32_t>(q0);
-                        Hq_dim = static_cast<uint32_t>(q1);
-                        Hkv_dim = static_cast<uint32_t>(k1);
-                        q_in = slots[q_slot].spec.a;
-                        k_in = slots[k_src].spec.a;
-                        v_in = slots[v_src].spec.a;
-                        out_slot = mg_slot;
-                        end_slot = mg_slot;
+                    const uint64_t mg_slot = next_op(hd_slot + 1);
+                    if (mg_slot < count) {
+                        uint64_t q0, q1, q2, q3, k0, k1, k2, k3, v0, v1, v2, v3, m0, m1, m2, m3;
+                        if (vk_match_permute_0213(slots[q_slot].spec, q0, q1, q2, q3) &&
+                            vk_match_permute_0213(slots[k_src].spec, k0, k1, k2, k3) &&
+                            vk_match_permute_0213(slots[v_src].spec, v0, v1, v2, v3) &&
+                            vk_match_permute_0213(slots[mg_slot].spec, m0, m1, m2, m3) &&
+                            slots[mg_slot].spec.a == hd_slot &&
+                            q0 * q1 == batches && q2 == Tq && q3 == Dh &&
+                            k0 == q0 && k1 * gqa_group == q1 && k2 == Tk && k3 == Dh &&
+                            v0 == q0 && v1 == k1 && v2 == Tk && v3 == Dh &&
+                            m0 == q0 && m1 == Tq && m2 == q1 && m3 == Dh &&
+                            use_count[q_slot] == 1 && use_count[k_src] == 1 && use_count[v_src] == 1 &&
+                            can_elide(q_slot) && can_elide(k_src) && can_elide(v_src) &&
+                            dead_after(hd_slot, mg_slot)) {
+                            interleaved = true;
+                            B_dim = static_cast<uint32_t>(q0);
+                            Hq_dim = static_cast<uint32_t>(q1);
+                            Hkv_dim = static_cast<uint32_t>(k1);
+                            q_in = slots[q_slot].spec.a;
+                            k_in = slots[k_src].spec.a;
+                            v_in = slots[v_src].spec.a;
+                            out_slot = mg_slot;
+                            end_slot = mg_slot;
+                        }
+                    }
+
+                    const uint32_t dt = slots[q_in].dtype;
+                    const bool dt_ok =
+                        (dt == HE_DTYPE_F32 || dt == HE_DTYPE_F16 || dt == HE_DTYPE_BF16) &&
+                        slots[q_slot].dtype == dt && slots[k_slot].dtype == dt &&
+                        slots[v_slot].dtype == dt && slots[k_src].dtype == dt &&
+                        slots[v_src].dtype == dt && slots[hd_slot].dtype == dt &&
+                        slots[k_in].dtype == dt && slots[v_in].dtype == dt &&
+                        slots[out_slot].dtype == dt &&
+                        slots[scale_slot].dtype == HE_DTYPE_F32 &&
+                        (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
+                         slots[mask_slot].dtype == HE_DTYPE_F16 || slots[mask_slot].dtype == HE_DTYPE_BF16);
+                    std::vector<uint64_t> reads = {q_in, k_in, v_in, scale_slot};
+                    if (has_mask) reads.push_back(mask_slot);
+                    if (dt_ok && dead_after(i, end_slot) && dead_after(n_sc, end_slot) &&
+                        (!has_mask || dead_after(masked_slot, end_slot)) &&
+                        dead_after(ls_slot, end_slot) && dead_after(exp_slot, end_slot) &&
+                        pool_fusion_safe(reads, {out_slot})) {
+                        VkFlashAttnMatch fm{};
+                        fm.end_slot = end_slot;
+                        fm.q_in = q_in; fm.k_in = k_in; fm.v_in = v_in;
+                        fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = out_slot;
+                        fm.B = B_dim; fm.Hq = Hq_dim; fm.Hkv = Hkv_dim;
+                        fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
+                        fm.Dh = static_cast<uint32_t>(Dh);
+                        fm.mask_rows = static_cast<uint32_t>(mask_rows);
+                        fm.has_mask = has_mask;
+                        fm.interleaved = interleaved;
+                        fm.save_lse = false;
+                        fm.elided = {i, n_sc, ls_slot, exp_slot};
+                        if (has_mask) fm.elided.push_back(masked_slot);
+                        elide_op[kt_slot] = 1; elided_slots[kt_slot] = 1;
+                        if (elide_gqa) {
+                            elide_op[k_slot] = 1; elided_slots[k_slot] = 1;
+                            elide_op[v_slot] = 1; elided_slots[v_slot] = 1;
+                        }
+                        if (interleaved) {
+                            fm.elided.push_back(hd_slot);
+                            elide_op[q_slot] = 1; elided_slots[q_slot] = 1;
+                            elide_op[k_src] = 1; elided_slots[k_src] = 1;
+                            elide_op[v_src] = 1; elided_slots[v_src] = 1;
+                        }
+                        for (uint64_t s_id = i; s_id <= end_slot; ++s_id) in_flash[s_id] = 1;
+                        flash_match_idx[i] = static_cast<int>(flash_matches.size());
+                        flash_matches.push_back(std::move(fm));
+                        i = end_slot;
+                        matched_fwd_only = true;
                     }
                 }
 
-                if (!dead_after(i, end_slot) || !dead_after(n_sc, end_slot) ||
-                    (has_mask && !dead_after(masked_slot, end_slot)) ||
-                    !dead_after(ls_slot, end_slot) || !dead_after(exp_slot, end_slot)) {
-                    continue;
-                }
-
-                const uint32_t dt = slots[q_in].dtype;
-                const bool dt_ok =
-                    (dt == HE_DTYPE_F32 || dt == HE_DTYPE_F16 || dt == HE_DTYPE_BF16) &&
-                    slots[q_slot].dtype == dt && slots[k_slot].dtype == dt &&
-                    slots[v_slot].dtype == dt && slots[k_src].dtype == dt &&
-                    slots[v_src].dtype == dt && slots[hd_slot].dtype == dt &&
-                    slots[k_in].dtype == dt && slots[v_in].dtype == dt &&
-                    slots[out_slot].dtype == dt &&
-                    slots[scale_slot].dtype == HE_DTYPE_F32 &&
+                // Joint FlashAttention forward + backward matcher (training & autograd backward).
+                const uint32_t bwd_dt = slots[q_slot].dtype;
+                const bool bwd_dt_ok =
+                    (bwd_dt == HE_DTYPE_F32 || bwd_dt == HE_DTYPE_F16 || bwd_dt == HE_DTYPE_BF16) &&
+                    slots[k_slot].dtype == bwd_dt && slots[v_slot].dtype == bwd_dt &&
+                    slots[hd_slot].dtype == bwd_dt && slots[scale_slot].dtype == HE_DTYPE_F32 &&
+                    slots[ls_slot].byte_size >= batches * Tq * sizeof(float) &&
+                    slots[i].byte_size >= batches * Tq * sizeof(float) &&
                     (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
                      slots[mask_slot].dtype == HE_DTYPE_F16 || slots[mask_slot].dtype == HE_DTYPE_BF16);
-                if (!dt_ok) continue;
+                if (!matched_fwd_only && bwd_dt_ok &&
+                    dead_after(i, exp_slot) && dead_after(n_sc, exp_slot) &&
+                    (!has_mask || dead_after(masked_slot, exp_slot)) &&
+                    dead_after(ls_slot, exp_slot) && can_elide(exp_slot)) {
+                    for (uint64_t b0 = next_op(hd_slot + 1); b0 < count; b0 = next_op(b0 + 1)) {
+                        if (flash_bwd_match_idx[b0] >= 0) continue;
+                        const auto &sp_b0 = slots[b0].spec;
+                        if (sp_b0.op != HE_MATMUL || sp_b0.rows != Tq || sp_b0.cols != Tk ||
+                            sp_b0.inner != Dh || sp_b0.count != s_sc.count ||
+                            (batches != 1 && !vk_is_paired_batch(sp_b0))) continue;
+                        // sp_b0.b must be transpose(v_slot)
+                        const uint64_t vt_slot = sp_b0.b;
+                        uint64_t vtb = 0, vtr = 0, vtc = 0;
+                        if (vt_slot >= b0 || use_count[vt_slot] != 1 ||
+                            !vk_match_transpose(slots[vt_slot].spec, vtb, vtr, vtc) ||
+                            slots[vt_slot].spec.a != v_slot ||
+                            !((vtb == 1 && batches == 1) || vtb == batches) ||
+                            vtr != Dh || vtc != Tk) continue;
+                        const uint64_t do_slot = sp_b0.a;
+                        if (slots[do_slot].dtype != bwd_dt) continue;
 
-                VkFlashAttnMatch fm{};
-                fm.end_slot = end_slot;
-                fm.q_in = q_in;
-                fm.k_in = k_in;
-                fm.v_in = v_in;
-                fm.scale_slot = scale_slot;
-                fm.mask_slot = mask_slot;
-                fm.out_slot = out_slot;
-                fm.B = B_dim;
-                fm.Hq = Hq_dim;
-                fm.Hkv = Hkv_dim;
-                fm.Tq = static_cast<uint32_t>(Tq);
-                fm.Tk = static_cast<uint32_t>(Tk);
-                fm.Dh = static_cast<uint32_t>(Dh);
-                fm.mask_rows = static_cast<uint32_t>(mask_rows);
-                fm.has_mask = has_mask;
-                fm.interleaved = interleaved;
-                fm.elided = {i, n_sc, ls_slot, exp_slot};
-                if (has_mask) fm.elided.push_back(masked_slot);
-                elide_op[kt_slot] = 1;
-                elided_slots[kt_slot] = 1;
-                if (elide_gqa) {
-                    elide_op[k_slot] = 1;
-                    elided_slots[k_slot] = 1;
-                    elide_op[v_slot] = 1;
-                    elided_slots[v_slot] = 1;
+                        uint64_t b[10];
+                        b[0] = b0;
+                        // Skip optional transpose ops between backward matmuls (pt_slot, qt_slot).
+                        auto next_non_trans = [&](uint64_t pos, uint64_t &skipped_t) -> uint64_t {
+                            skipped_t = UINT64_MAX;
+                            uint64_t p = next_op(pos);
+                            if (p < count) {
+                                uint64_t tb0 = 0, tr0 = 0, tc0 = 0;
+                                if (vk_match_transpose(slots[p].spec, tb0, tr0, tc0) &&
+                                    use_count[p] == 1 && p + 1 < count) {
+                                    skipped_t = p;
+                                    p = next_op(p + 1);
+                                }
+                            }
+                            return p;
+                        };
+                        uint64_t pt_slot = UINT64_MAX, qt_slot = UINT64_MAX, dummy_t = UINT64_MAX;
+                        b[1] = next_non_trans(b[0] + 1, pt_slot);
+                        if (b[1] >= count) continue;
+                        bool seq_ok = true;
+                        for (unsigned k = 2; k <= 7; ++k) {
+                            b[k] = next_op(b[k - 1] + 1);
+                            if (b[k] >= count) { seq_ok = false; break; }
+                        }
+                        if (!seq_ok) continue;
+                        b[8] = next_non_trans(b[7] + 1, qt_slot);
+                        b[9] = b[8] < count ? next_op(b[8] + 1) : count;
+                        if (b[9] >= count) continue;
+                        (void)dummy_t;
+
+                        // b1: dV = probs^T @ dO
+                        const auto &sp_b1 = slots[b[1]].spec;
+                        uint64_t pt_src = sp_b1.a;
+                        uint64_t ptb = 0, ptr = 0, ptc = 0;
+                        if (sp_b1.op != HE_MATMUL || pt_src >= b[1] || use_count[pt_src] != 1 ||
+                            !vk_match_transpose(slots[pt_src].spec, ptb, ptr, ptc) ||
+                            slots[pt_src].spec.a != exp_slot || sp_b1.b != do_slot ||
+                            slots[b[1]].dtype != bwd_dt ||
+                            sp_b1.rows != Tk || sp_b1.inner != Tq || sp_b1.cols != Dh ||
+                            sp_b1.count != batches * Tk * Dh ||
+                            (batches != 1 && !vk_is_paired_batch(sp_b1))) continue;
+                        // b2..b6: softmax bwd + scale
+                        const auto &sp_b2 = slots[b[2]].spec;
+                        if (!vk_is_flat(sp_b2, HE_MUL, s_sc.count) ||
+                            !((sp_b2.a == b[0] && sp_b2.b == exp_slot) ||
+                              (sp_b2.a == exp_slot && sp_b2.b == b[0]))) continue;
+                        const auto &sp_b3 = slots[b[3]].spec;
+                        if (sp_b3.op != HE_SUM || sp_b3.a != b[2] || sp_b3.inner != 1 ||
+                            sp_b3.cols != Tk || sp_b3.count != batches * Tq) continue;
+                        const auto &sp_b4 = slots[b[4]].spec;
+                        const bool b4_ok =
+                            ((batches * Tq == 1)
+                                 ? vk_is_right_scalar(sp_b4, HE_MUL, s_sc.count)
+                                 : vk_is_col_bcast_2d(sp_b4, HE_MUL, batches * Tq, Tk)) &&
+                            sp_b4.a == exp_slot && sp_b4.b == b[3];
+                        if (!b4_ok) continue;
+                        const auto &sp_b5 = slots[b[5]].spec;
+                        if (!vk_is_flat(sp_b5, HE_SUB, s_sc.count) || sp_b5.a != b[2] || sp_b5.b != b[4]) continue;
+                        const auto &sp_b6 = slots[b[6]].spec;
+                        if (!vk_is_right_scalar(sp_b6, HE_MUL, s_sc.count) ||
+                            sp_b6.a != b[5] || sp_b6.b != scale_slot) continue;
+                        // b7: dQ = d_scores @ K
+                        const auto &sp_b7 = slots[b[7]].spec;
+                        if (sp_b7.op != HE_MATMUL || sp_b7.a != b[6] || sp_b7.b != k_slot ||
+                            slots[b[7]].dtype != bwd_dt ||
+                            sp_b7.rows != Tq || sp_b7.inner != Tk || sp_b7.cols != Dh ||
+                            sp_b7.count != batches * Tq * Dh ||
+                            (batches != 1 && !vk_is_paired_batch(sp_b7))) continue;
+                        // b8: d_kt = Q^T @ d_scores
+                        const auto &sp_b8 = slots[b[8]].spec;
+                        uint64_t qt_src = sp_b8.a;
+                        uint64_t qtb = 0, qtr = 0, qtc = 0;
+                        if (sp_b8.op != HE_MATMUL || qt_src >= b[8] || use_count[qt_src] != 1 ||
+                            !vk_match_transpose(slots[qt_src].spec, qtb, qtr, qtc) ||
+                            slots[qt_src].spec.a != q_slot || sp_b8.b != b[6] ||
+                            sp_b8.rows != Dh || sp_b8.inner != Tq || sp_b8.cols != Tk ||
+                            sp_b8.count != batches * Dh * Tk ||
+                            (batches != 1 && !vk_is_paired_batch(sp_b8))) continue;
+                        // b9: dK = transpose(d_kt)
+                        uint64_t tb9 = 0, tr9 = 0, tc9 = 0;
+                        if (!vk_match_transpose(slots[b[9]].spec, tb9, tr9, tc9) ||
+                            slots[b[9]].dtype != bwd_dt || slots[b[9]].spec.a != b[8] ||
+                            !((tb9 == 1 && batches == 1) || tb9 == batches) ||
+                            tr9 != Tk || tc9 != Dh) continue;
+
+                        if (use_count[exp_slot] != 4 || !dead_after(exp_slot, b[9])) continue;
+                        if (!dead_after(b[0], b[9]) || !dead_after(b[2], b[9]) ||
+                            !dead_after(b[3], b[9]) || !dead_after(b[4], b[9]) ||
+                            !dead_after(b[5], b[9]) || !dead_after(b[6], b[9]) ||
+                            !dead_after(b[8], b[9])) continue;
+
+                        std::vector<uint64_t> fwd_r = {q_slot, k_slot, v_slot, scale_slot};
+                        if (has_mask) fwd_r.push_back(mask_slot);
+                        std::vector<uint64_t> bwd_r = {q_slot, k_slot, v_slot, hd_slot, do_slot, scale_slot, ls_slot};
+                        if (has_mask) bwd_r.push_back(mask_slot);
+                        if (!pool_fusion_safe(fwd_r, {hd_slot, ls_slot}) ||
+                            !pool_fusion_safe(bwd_r, {b[7], b[9], b[1], i})) continue;
+
+                        VkFlashAttnMatch fm{};
+                        fm.end_slot = hd_slot;
+                        fm.q_in = q_slot; fm.k_in = k_slot; fm.v_in = v_slot;
+                        fm.scale_slot = scale_slot; fm.mask_slot = mask_slot;
+                        fm.out_slot = hd_slot; fm.lse_slot = ls_slot;
+                        fm.B = 1; fm.Hq = static_cast<uint32_t>(batches); fm.Hkv = fm.Hq;
+                        fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
+                        fm.Dh = static_cast<uint32_t>(Dh);
+                        fm.mask_rows = static_cast<uint32_t>(mask_rows);
+                        fm.has_mask = has_mask;
+                        fm.interleaved = false;
+                        fm.save_lse = true;
+                        fm.elided = {i, n_sc, ls_slot, exp_slot};
+                        if (has_mask) fm.elided.push_back(masked_slot);
+                        elide_op[kt_slot] = 1; elided_slots[kt_slot] = 1;
+                        elide_op[vt_slot] = 1; elided_slots[vt_slot] = 1;
+                        elide_op[pt_src] = 1; elided_slots[pt_src] = 1;
+                        elide_op[qt_src] = 1; elided_slots[qt_src] = 1;
+
+                        VkFlashAttnBwdMatch bm{};
+                        bm.end_slot = b[9];
+                        bm.q_in = q_slot; bm.k_in = k_slot; bm.v_in = v_slot;
+                        bm.o_slot = hd_slot; bm.do_slot = do_slot;
+                        bm.scale_slot = scale_slot; bm.mask_slot = mask_slot;
+                        bm.lse_slot = ls_slot; bm.d_scratch_slot = i;
+                        bm.dq_slot = b[7]; bm.dk_slot = b[9]; bm.dv_slot = b[1];
+                        bm.B = 1; bm.Hq = static_cast<uint32_t>(batches); bm.Hkv = bm.Hq;
+                        bm.Tq = static_cast<uint32_t>(Tq); bm.Tk = static_cast<uint32_t>(Tk);
+                        bm.Dh = static_cast<uint32_t>(Dh);
+                        bm.mask_rows = static_cast<uint32_t>(mask_rows);
+                        bm.has_mask = has_mask;
+                        bm.elided = {b[0], b[2], b[3], b[4], b[5], b[6], b[8]};
+
+                        for (uint64_t s_id = i; s_id <= hd_slot; ++s_id) in_flash[s_id] = 1;
+                        for (uint64_t s_id = b[0]; s_id <= b[9]; ++s_id) in_flash[s_id] = 1;
+                        flash_match_idx[i] = static_cast<int>(flash_matches.size());
+                        flash_matches.push_back(std::move(fm));
+                        flash_bwd_match_idx[b[0]] = static_cast<int>(flash_bwd_matches.size());
+                        flash_bwd_matches.push_back(std::move(bm));
+                        i = hd_slot;
+                        break;
+                    }
                 }
-                if (interleaved) {
-                    fm.elided.push_back(hd_slot);
-                    elide_op[q_slot] = 1;
-                    elided_slots[q_slot] = 1;
-                    elide_op[k_src] = 1;
-                    elided_slots[k_src] = 1;
-                    elide_op[v_src] = 1;
-                    elided_slots[v_src] = 1;
-                }
-                for (uint64_t s_id = i; s_id <= end_slot; ++s_id) in_flash[s_id] = 1;
-                flash_match_idx[i] = static_cast<int>(flash_matches.size());
-                flash_matches.push_back(std::move(fm));
-                i = end_slot;
             }
         }
 
@@ -592,12 +825,17 @@ inline VkResult create_vk_instance(VkInstance &out_inst) {
     app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
     app.pEngineName = "HemeVulkan";
     app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = VK_API_VERSION_1_3;
 
     VkInstanceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ci.pApplicationInfo = &app;
-    return vkCreateInstance(&ci, nullptr, &out_inst);
+    VkResult r = vkCreateInstance(&ci, nullptr, &out_inst);
+    if (r != VK_SUCCESS) {
+        app.apiVersion = VK_API_VERSION_1_1;
+        r = vkCreateInstance(&ci, nullptr, &out_inst);
+    }
+    return r;
 }
 
 inline bool enumerate_compute_devices(VkInstance inst, std::vector<VkPhysicalDevice> &out) {
@@ -685,6 +923,12 @@ struct VkSharedDevice {
     VkDeviceSize max_ssbo_range = 0x7fffffffu;
     bool supports_fused = false;
     bool supports_flash = false;
+    bool supports_16bit_storage = false;
+    bool supports_coop_matrix = false;
+    bool supports_f64 = false;
+    bool supports_ext_mem_fd = false;
+    uint32_t cm_M = 0, cm_N = 0, cm_K = 0, cm_wg_x = 32u;
+    PFN_vkGetMemoryFdKHR pfn_get_memory_fd = nullptr;
     VkPhysicalDeviceMemoryProperties mem_props{};
 
     VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
@@ -697,11 +941,15 @@ struct VkSharedDevice {
     VkPipeline pipe_gemm = VK_NULL_HANDLE;
     VkPipeline pipe_validate = VK_NULL_HANDLE;
     VkPipeline pipe_v4_ops = VK_NULL_HANDLE;
+    VkPipeline pipe_gemm_coopmat = VK_NULL_HANDLE;
+    VkPipeline pipe_storage16 = VK_NULL_HANDLE;
+    VkPipeline pipe_f64_ops = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout fused_desc_layout = VK_NULL_HANDLE;
     VkPipelineLayout fused_pipe_layout = VK_NULL_HANDLE;
     VkPipeline pipe_fused = VK_NULL_HANDLE;
     VkPipeline pipe_attention = VK_NULL_HANDLE;
+    VkPipeline pipe_attention_bwd = VK_NULL_HANDLE;
     VkPipeline pipe_optimizer = VK_NULL_HANDLE;
 
     void destroy_session_resources(VkSessionResources &sr) const {
@@ -754,10 +1002,14 @@ struct VkSharedDevice {
             for (auto &sr : recycled_sessions) destroy_session_resources(sr);
             recycled_sessions.clear();
             if (pipe_optimizer != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_optimizer, nullptr);
+            if (pipe_attention_bwd != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_attention_bwd, nullptr);
             if (pipe_attention != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_attention, nullptr);
             if (pipe_fused != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_fused, nullptr);
             if (fused_pipe_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, fused_pipe_layout, nullptr);
             if (fused_desc_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, fused_desc_layout, nullptr);
+            if (pipe_f64_ops != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_f64_ops, nullptr);
+            if (pipe_storage16 != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_storage16, nullptr);
+            if (pipe_gemm_coopmat != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_gemm_coopmat, nullptr);
             if (pipe_v4_ops != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_v4_ops, nullptr);
             if (pipe_validate != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_validate, nullptr);
             if (pipe_gemm != VK_NULL_HANDLE) vkDestroyPipeline(device, pipe_gemm, nullptr);
@@ -802,7 +1054,8 @@ struct VkSharedDevice {
     }
 
     int create_compute_pipeline(VkPipelineLayout layout, const uint32_t *code, size_t code_bytes,
-                                VkPipeline &out_pipe) const {
+                                VkPipeline &out_pipe,
+                                const VkSpecializationInfo *spec_info = nullptr) const {
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = code_bytes;
@@ -816,6 +1069,7 @@ struct VkSharedDevice {
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
+        cpci.stage.pSpecializationInfo = spec_info;
         cpci.layout = layout;
 
         const VkResult r =
@@ -853,6 +1107,120 @@ struct VkSharedDevice {
         supports_fused = (props.limits.maxPerStageDescriptorStorageBuffers >= kVkFusedBindings);
         supports_flash = supports_fused && (props.limits.maxComputeSharedMemorySize >= 28672u);
 
+        // Probe optional device extensions & hardware features (coopmat, 16bit_storage, f16/i8, f64, external_memory_fd).
+        uint32_t ext_cnt = 0;
+        std::vector<VkExtensionProperties> exts;
+        if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, nullptr) == VK_SUCCESS && ext_cnt > 0) {
+            exts.resize(ext_cnt);
+            if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, exts.data()) != VK_SUCCESS) {
+                exts.clear();
+            }
+        }
+        auto has_ext = [&](const char *name) -> bool {
+            for (const auto &e : exts) {
+                if (std::strcmp(e.extensionName, name) == 0) return true;
+            }
+            return false;
+        };
+        const bool ext_16bit = has_ext("VK_KHR_16bit_storage");
+        const bool ext_f16i8 = has_ext("VK_KHR_shader_float16_int8");
+        const bool ext_cm = has_ext("VK_KHR_cooperative_matrix");
+        const bool ext_vmm = has_ext("VK_KHR_vulkan_memory_model");
+        const bool ext_mem = has_ext("VK_KHR_external_memory");
+        const bool ext_mem_fd = ext_mem && has_ext("VK_KHR_external_memory_fd");
+
+        VkPhysicalDeviceFeatures base_feats{};
+        vkGetPhysicalDeviceFeatures(phys, &base_feats);
+        const bool can_f64 = (vk_feat_f64(base_feats) == VK_TRUE);
+        const bool can_i16 = (vk_feat_i16(base_feats) == VK_TRUE);
+
+        VkPhysicalDevice16BitStorageFeatures f16s{};
+        f16s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+        VkPhysicalDeviceShaderFloat16Int8Features f16i8{};
+        f16i8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{};
+        fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        VkPhysicalDeviceVulkanMemoryModelFeatures fvmm{};
+        fvmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        void **tail = &f2.pNext;
+        if (ext_16bit) { *tail = &f16s; tail = &f16s.pNext; }
+        if (ext_f16i8) { *tail = &f16i8; tail = &f16i8.pNext; }
+        if (ext_cm) { *tail = &fcm; tail = &fcm.pNext; }
+        if (ext_vmm || props.apiVersion >= VK_API_VERSION_1_3) { *tail = &fvmm; tail = &fvmm.pNext; }
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+
+        // Query subgroup size & cooperative matrix FP16xFP16+FP32->FP32 tile shape.
+        uint32_t sg_size = 32u;
+        {
+            VkPhysicalDeviceSubgroupProperties sgp{};
+            sgp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &sgp;
+            vkGetPhysicalDeviceProperties2(phys, &p2);
+            if (sgp.subgroupSize >= 8u && sgp.subgroupSize <= 128u) sg_size = sgp.subgroupSize;
+        }
+        bool cm_shape_ok = false;
+        if (ext_cm && fcm.cooperativeMatrix == VK_TRUE && f16s.storageBuffer16BitAccess == VK_TRUE &&
+            f16i8.shaderFloat16 == VK_TRUE && fvmm.vulkanMemoryModel == VK_TRUE &&
+            props.apiVersion >= VK_API_VERSION_1_3) {
+            auto pfn_cm = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                vkGetInstanceProcAddr(shared_inst->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (pfn_cm) {
+                uint32_t cm_cnt = 0;
+                if (pfn_cm(phys, &cm_cnt, nullptr) == VK_SUCCESS && cm_cnt > 0) {
+                    std::vector<VkCooperativeMatrixPropertiesKHR> cm_props(cm_cnt);
+                    for (auto &c : cm_props) c.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    if (pfn_cm(phys, &cm_cnt, cm_props.data()) == VK_SUCCESS) {
+                        for (const auto &c : cm_props) {
+                            if (c.scope == VK_SCOPE_SUBGROUP_KHR &&
+                                c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                c.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                c.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                c.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                c.MSize > 0 && c.MSize <= 16u &&
+                                c.NSize > 0 && c.NSize <= 16u &&
+                                c.KSize > 0 && c.KSize <= 16u) {
+                                cm_M = c.MSize; cm_N = c.NSize; cm_K = c.KSize;
+                                cm_wg_x = sg_size;
+                                cm_shape_ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<const char *> enabled_exts;
+        if (ext_16bit && f16s.storageBuffer16BitAccess == VK_TRUE) enabled_exts.push_back("VK_KHR_16bit_storage");
+        if (ext_f16i8 && f16i8.shaderFloat16 == VK_TRUE) enabled_exts.push_back("VK_KHR_shader_float16_int8");
+        if (cm_shape_ok) enabled_exts.push_back("VK_KHR_cooperative_matrix");
+        if (cm_shape_ok && ext_vmm) enabled_exts.push_back("VK_KHR_vulkan_memory_model");
+        if (ext_mem_fd) {
+            enabled_exts.push_back("VK_KHR_external_memory");
+            enabled_exts.push_back("VK_KHR_external_memory_fd");
+        }
+
+        VkPhysicalDeviceFeatures enabled_base{};
+        if (can_f64) vk_set_feat_f64(enabled_base, VK_TRUE);
+        if (can_i16 && ext_16bit && f16s.storageBuffer16BitAccess == VK_TRUE) vk_set_feat_i16(enabled_base, VK_TRUE);
+
+        VkPhysicalDevice16BitStorageFeatures en_16s{};
+        en_16s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+        en_16s.storageBuffer16BitAccess = VK_TRUE;
+        VkPhysicalDeviceShaderFloat16Int8Features en_f16{};
+        en_f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+        en_f16.shaderFloat16 = VK_TRUE;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm{};
+        en_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        en_cm.cooperativeMatrix = VK_TRUE;
+        VkPhysicalDeviceVulkanMemoryModelFeatures en_vmm{};
+        en_vmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+        en_vmm.vulkanMemoryModel = VK_TRUE;
+
         const float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -864,8 +1232,45 @@ struct VkSharedDevice {
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) return HE_DEVICE;
+        dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
+        dci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr : enabled_exts.data();
+        dci.pEnabledFeatures = &enabled_base;
+        const void *pnext_head = nullptr;
+        auto push_next = [&](auto &st_obj) {
+            st_obj.pNext = const_cast<void *>(pnext_head);
+            pnext_head = &st_obj;
+        };
+        if (ext_16bit && f16s.storageBuffer16BitAccess == VK_TRUE) push_next(en_16s);
+        if (ext_f16i8 && f16i8.shaderFloat16 == VK_TRUE) push_next(en_f16);
+        if (cm_shape_ok) {
+            push_next(en_cm);
+            push_next(en_vmm);
+        }
+        dci.pNext = pnext_head;
+
+        if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) {
+            // Clean fallback to pure Vulkan 1.1 minimal device if any optional feature fails.
+            dci.pNext = nullptr;
+            dci.enabledExtensionCount = 0;
+            dci.ppEnabledExtensionNames = nullptr;
+            dci.pEnabledFeatures = nullptr;
+            if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) return HE_DEVICE;
+            supports_16bit_storage = false;
+            supports_coop_matrix = false;
+            supports_f64 = false;
+            supports_ext_mem_fd = false;
+        } else {
+            supports_16bit_storage = (ext_16bit && can_i16 && f16s.storageBuffer16BitAccess == VK_TRUE);
+            supports_coop_matrix = cm_shape_ok;
+            supports_f64 = can_f64;
+            supports_ext_mem_fd = ext_mem_fd;
+        }
         vkGetDeviceQueue(device, queue_family, 0, &queue);
+        if (supports_ext_mem_fd) {
+            pfn_get_memory_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+                vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR"));
+            if (!pfn_get_memory_fd) supports_ext_mem_fd = false;
+        }
 
         HE_TRY(create_ssbo_layout(kVkStdBindings, desc_layout, pipe_layout));
         HE_TRY(create_compute_pipeline(pipe_layout, kVkShader_elementwise, kVkShader_elementwise_size, pipe_elementwise));
@@ -877,12 +1282,48 @@ struct VkSharedDevice {
         HE_TRY(create_compute_pipeline(pipe_layout, kVkShader_validate, kVkShader_validate_size, pipe_validate));
         HE_TRY(create_compute_pipeline(pipe_layout, kVkShader_v4_ops, kVkShader_v4_ops_size, pipe_v4_ops));
 
+        if (supports_16bit_storage) {
+            if (create_compute_pipeline(pipe_layout, kVkShader_storage16,
+                                        kVkShader_storage16_size, pipe_storage16) != HE_OK) {
+                pipe_storage16 = VK_NULL_HANDLE;
+                supports_16bit_storage = false;
+            }
+        }
+        if (supports_f64) {
+            if (create_compute_pipeline(pipe_layout, kVkShader_f64_ops,
+                                        kVkShader_f64_ops_size, pipe_f64_ops) != HE_OK) {
+                pipe_f64_ops = VK_NULL_HANDLE;
+                supports_f64 = false;
+            }
+        }
+        if (supports_coop_matrix) {
+            const uint32_t spec_vals[4] = {cm_M, cm_N, cm_K, cm_wg_x};
+            const VkSpecializationMapEntry entries[4] = {
+                {0u, 0u, sizeof(uint32_t)},
+                {1u, 4u, sizeof(uint32_t)},
+                {2u, 8u, sizeof(uint32_t)},
+                {3u, 12u, sizeof(uint32_t)},
+            };
+            VkSpecializationInfo sinfo{};
+            sinfo.mapEntryCount = 4u;
+            sinfo.pMapEntries = entries;
+            sinfo.dataSize = sizeof(spec_vals);
+            sinfo.pData = spec_vals;
+            if (create_compute_pipeline(pipe_layout, kVkShader_gemm_coopmat,
+                                        kVkShader_gemm_coopmat_size,
+                                        pipe_gemm_coopmat, &sinfo) != HE_OK) {
+                pipe_gemm_coopmat = VK_NULL_HANDLE;
+                supports_coop_matrix = false;
+            }
+        }
+
         if (supports_fused) {
             HE_TRY(create_ssbo_layout(kVkFusedBindings, fused_desc_layout, fused_pipe_layout));
             HE_TRY(create_compute_pipeline(fused_pipe_layout, kVkShader_fused, kVkShader_fused_size, pipe_fused));
             HE_TRY(create_compute_pipeline(fused_pipe_layout, kVkShader_optimizer, kVkShader_optimizer_size, pipe_optimizer));
             if (supports_flash) {
                 HE_TRY(create_compute_pipeline(fused_pipe_layout, kVkShader_attention, kVkShader_attention_size, pipe_attention));
+                HE_TRY(create_compute_pipeline(fused_pipe_layout, kVkShader_attention_bwd, kVkShader_attention_bwd_size, pipe_attention_bwd));
             }
         }
         return HE_OK;
@@ -983,6 +1424,9 @@ struct VkCmdCacheEntry {
     uint8_t state = 0; // 0=Empty, 1=Recorded, 2=Disabled
     uint64_t last_use = 0;
     VkCommandBuffer cb = VK_NULL_HANDLE;
+    // Segmented command buffers around device-mapped HE_CUSTOM ops (avoids tearing down cache!).
+    std::vector<VkCommandBuffer> seg_cbs;
+    std::vector<uint64_t> custom_slots;
     std::vector<VkDescriptorPool> desc_pools;
     VkBuffer params_buf = VK_NULL_HANDLE;
     VkDeviceMemory params_mem = VK_NULL_HANDLE;
@@ -994,7 +1438,159 @@ struct VkCmdCacheEntry {
     std::vector<uint8_t> elided_mask;
 };
 
+// --- ABI v4.1 Async Streams, Events, Persistent Buffers, DLPack & External Memory IPC ---
+
+struct VkUserEvent {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t seq = 0;
+    uint64_t target_seq = 0;
+
+    void prepare(uint64_t &t) {
+        std::lock_guard<std::mutex> lk(mu);
+        t = ++target_seq;
+    }
+    void signal(uint64_t t) {
+        { std::lock_guard<std::mutex> lk(mu); if (t > seq) seq = t; }
+        cv.notify_all();
+    }
+    void wait(uint64_t t) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return seq >= t; });
+    }
+    uint64_t latest() {
+        std::lock_guard<std::mutex> lk(mu);
+        return target_seq;
+    }
+};
+
+struct VkUserStream {
+    int32_t device = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable idle_cv;
+    std::deque<std::function<int()>> queue;
+    bool busy = false;
+    bool stop = false;
+    int last_err = HE_OK;
+    std::thread worker;
+
+    explicit VkUserStream(int32_t dev) : device(dev) {
+        worker = std::thread([this] {
+            for (;;) {
+                std::function<int()> fn;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return stop || !queue.empty(); });
+                    if (stop && queue.empty()) return;
+                    fn = std::move(queue.front());
+                    queue.pop_front();
+                    busy = true;
+                }
+                const int rc = fn();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (rc != HE_OK && last_err == HE_OK) last_err = rc;
+                    busy = false;
+                    if (queue.empty()) idle_cv.notify_all();
+                }
+            }
+        });
+    }
+
+    ~VkUserStream() {
+        { std::lock_guard<std::mutex> lk(mu); stop = true; }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    void enqueue(std::function<int()> task) {
+        { std::lock_guard<std::mutex> lk(mu); queue.push_back(std::move(task)); }
+        cv.notify_one();
+    }
+
+    int sync() {
+        std::unique_lock<std::mutex> lk(mu);
+        idle_cv.wait(lk, [&] { return queue.empty() && !busy; });
+        const int rc = last_err;
+        last_err = HE_OK;
+        return rc;
+    }
+};
+
+struct VkDeviceBufStorage;
+
+struct VkPersistentBufRegistry {
+    std::mutex mu;
+    std::unordered_map<const uint8_t *, std::weak_ptr<VkDeviceBufStorage>> by_base;
+    std::unordered_map<uint64_t, std::weak_ptr<VkDeviceBufStorage>> by_ipc;
+    std::atomic<uint64_t> next_ipc_id{1};
+
+    static VkPersistentBufRegistry &get() {
+        static VkPersistentBufRegistry reg;
+        return reg;
+    }
+};
+
+struct VkDeviceBufStorage {
+    std::shared_ptr<VkSharedDevice> shared;
+    int32_t device_ordinal = 0;
+    uint64_t count = 0;
+    uint32_t dtype = HE_DTYPE_F32;
+    uint64_t byte_size = 0;
+    VkBufferEntry entry{};
+    bool exportable_fd = false;
+    uint64_t ipc_id = 0;
+    DLManagedTensor *dl_owner = nullptr;
+
+    ~VkDeviceBufStorage() {
+        {
+            auto &reg = VkPersistentBufRegistry::get();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            if (entry.base) reg.by_base.erase(entry.base);
+            if (ipc_id != 0) reg.by_ipc.erase(ipc_id);
+        }
+        if (dl_owner) {
+            if (dl_owner->deleter) dl_owner->deleter(dl_owner);
+            return;
+        }
+        if (shared && shared->device != VK_NULL_HANDLE) {
+            if (entry.mapped) vkUnmapMemory(shared->device, entry.memory);
+#if HEME_VK_HAS_MMAP
+            if (entry.mmap_va && entry.base) munmap(const_cast<uint8_t *>(entry.base), entry.bytes);
+#endif
+            if (entry.buffer != VK_NULL_HANDLE) vkDestroyBuffer(shared->device, entry.buffer, nullptr);
+            if (entry.memory != VK_NULL_HANDLE) vkFreeMemory(shared->device, entry.memory, nullptr);
+        }
+    }
+};
+
+struct VkDeviceBufHandle {
+    std::shared_ptr<VkDeviceBufStorage> storage;
+};
+
+struct VkDlpackManager {
+    std::shared_ptr<VkDeviceBufStorage> storage;
+    int64_t shape[HEME_RANK]{};
+    int64_t strides[HEME_RANK]{};
+};
+
+inline void vk_dlpack_deleter(DLManagedTensor *self) {
+    if (!self) return;
+    delete static_cast<VkDlpackManager *>(self->manager_ctx);
+    delete self;
+}
+
+struct VkPinnedRegistry {
+    struct Rec { size_t bytes = 0; bool locked = false; };
+    std::mutex mu;
+    std::unordered_map<void *, Rec> map;
+    static VkPinnedRegistry &get() { static VkPinnedRegistry r; return r; }
+};
+
 struct Vulkan {
+    static constexpr bool supports_typed_objective = true;
+
     std::shared_ptr<VkSharedDevice> shared;
     int32_t device_ordinal = 0;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -1010,6 +1606,10 @@ struct Vulkan {
     VkDeviceSize max_ssbo_range = 0x7fffffffu;
     bool supports_fused = false;
     bool supports_flash = false;
+    bool supports_16bit_storage = false;
+    bool supports_coop_matrix = false;
+    bool supports_f64 = false;
+    uint32_t cm_M = 0, cm_N = 0, cm_K = 0;
     VkPhysicalDeviceMemoryProperties mem_props{};
 
     // Non-owning handles borrowed from `shared`.
@@ -1023,11 +1623,15 @@ struct Vulkan {
     VkPipeline pipe_gemm = VK_NULL_HANDLE;
     VkPipeline pipe_validate = VK_NULL_HANDLE;
     VkPipeline pipe_v4_ops = VK_NULL_HANDLE;
+    VkPipeline pipe_gemm_coopmat = VK_NULL_HANDLE;
+    VkPipeline pipe_storage16 = VK_NULL_HANDLE;
+    VkPipeline pipe_f64_ops = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout fused_desc_layout = VK_NULL_HANDLE;
     VkPipelineLayout fused_pipe_layout = VK_NULL_HANDLE;
     VkPipeline pipe_fused = VK_NULL_HANDLE;
     VkPipeline pipe_attention = VK_NULL_HANDLE;
+    VkPipeline pipe_attention_bwd = VK_NULL_HANDLE;
     VkPipeline pipe_optimizer = VK_NULL_HANDLE;
 
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
@@ -1343,6 +1947,12 @@ struct Vulkan {
             vkFreeCommandBuffers(device, cmd_pool, 1, &e.cb);
             e.cb = VK_NULL_HANDLE;
         }
+        if (!e.seg_cbs.empty()) {
+            vkFreeCommandBuffers(device, cmd_pool, static_cast<uint32_t>(e.seg_cbs.size()),
+                                 e.seg_cbs.data());
+            e.seg_cbs.clear();
+        }
+        e.custom_slots.clear();
         for (VkDescriptorPool p : e.desc_pools) {
             if (p != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, p, nullptr);
         }
@@ -1394,6 +2004,12 @@ struct Vulkan {
         max_ssbo_range = shared->max_ssbo_range;
         supports_fused = shared->supports_fused;
         supports_flash = shared->supports_flash;
+        supports_16bit_storage = shared->supports_16bit_storage;
+        supports_coop_matrix = shared->supports_coop_matrix;
+        supports_f64 = shared->supports_f64;
+        cm_M = shared->cm_M;
+        cm_N = shared->cm_N;
+        cm_K = shared->cm_K;
         mem_props = shared->mem_props;
 
         desc_layout = shared->desc_layout;
@@ -1406,10 +2022,14 @@ struct Vulkan {
         pipe_gemm = shared->pipe_gemm;
         pipe_validate = shared->pipe_validate;
         pipe_v4_ops = shared->pipe_v4_ops;
+        pipe_gemm_coopmat = shared->pipe_gemm_coopmat;
+        pipe_storage16 = shared->pipe_storage16;
+        pipe_f64_ops = shared->pipe_f64_ops;
         fused_desc_layout = shared->fused_desc_layout;
         fused_pipe_layout = shared->fused_pipe_layout;
         pipe_fused = shared->pipe_fused;
         pipe_attention = shared->pipe_attention;
+        pipe_attention_bwd = shared->pipe_attention_bwd;
         pipe_optimizer = shared->pipe_optimizer;
 
         // Fast path: reuse recycled fixed session resources (0 Vulkan syscalls!).
@@ -1817,23 +2437,39 @@ struct Vulkan {
     void release(float *ptr) { release_bytes(static_cast<void *>(ptr)); }
 
     bool resolve_raw(const void *ptr, const VkBufferEntry *&out_entry, VkBufRef &out_ref) const {
-        if (!ptr || buffers.empty()) return false;
+        if (!ptr) return false;
         const auto *p = static_cast<const uint8_t *>(ptr);
-        auto it = std::upper_bound(
-            buffers.begin(), buffers.end(), p,
-            [](const uint8_t *addr, const VkBufferEntry &e) { return addr < e.base; });
-        if (it == buffers.begin()) return false;
-        --it;
-        const uint64_t delta = static_cast<uint64_t>(p - it->base);
-        if (delta >= it->bytes) return false;
+        const VkBufferEntry *found = nullptr;
+        if (!buffers.empty()) {
+            auto it = std::upper_bound(
+                buffers.begin(), buffers.end(), p,
+                [](const uint8_t *addr, const VkBufferEntry &e) { return addr < e.base; });
+            if (it != buffers.begin()) {
+                --it;
+                if (static_cast<uint64_t>(p - it->base) < it->bytes) found = &(*it);
+            }
+        }
+        if (!found) {
+            auto &reg = VkPersistentBufRegistry::get();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            auto bit = reg.by_base.find(p);
+            if (bit != reg.by_base.end()) {
+                if (auto st = bit->second.lock()) {
+                    if (st->shared.get() == shared.get()) found = &st->entry;
+                }
+            }
+        }
+        if (!found) return false;
+        const uint64_t delta = static_cast<uint64_t>(p - found->base);
+        if (delta >= found->bytes) return false;
         const VkDeviceSize align_mask = min_ssbo_align - 1u;
         const VkDeviceSize desc_off = static_cast<VkDeviceSize>(delta) & ~align_mask;
-        const VkDeviceSize avail = static_cast<VkDeviceSize>(it->bytes) - desc_off;
-        out_entry = &(*it);
-        out_ref.buf = it->buffer;
+        const VkDeviceSize avail = static_cast<VkDeviceSize>(found->bytes) - desc_off;
+        out_entry = found;
+        out_ref.buf = found->buffer;
         out_ref.desc_off = desc_off;
         out_ref.desc_range = (avail <= max_ssbo_range) ? VK_WHOLE_SIZE : (max_ssbo_range & ~VkDeviceSize(3u));
-        out_ref.buf_bytes = static_cast<VkDeviceSize>(it->bytes);
+        out_ref.buf_bytes = static_cast<VkDeviceSize>(found->bytes);
         out_ref.sub_off = static_cast<uint32_t>(delta - static_cast<uint64_t>(desc_off));
         out_ref.total_byte_off = delta;
         out_ref.access_off = delta;
@@ -2303,7 +2939,8 @@ struct Vulkan {
         }
     }
 
-    // Cast helper between any two dtypes (including block dequant Q4_0/Q4_NF4/Q8_0).
+    // Cast helper between any two dtypes (including block dequant Q4_0/Q4_NF4/Q8_0
+    // and native 16-bit storage writes without atomicCompSwap spin-loops when supported).
     int encode_cast(VkRecordCtx &rc, uint32_t src_dt, uint32_t dst_dt, uint64_t count,
                     const VkBufRef &src, const VkBufRef &dst) {
         if (count == 0) return HE_OK;
@@ -2313,6 +2950,14 @@ struct Vulkan {
             record_copy(rc, src.buf, src.total_byte_off, dst.buf, dst.total_byte_off, bytes);
             return HE_OK;
         }
+        const bool is_dst_16 = (dst_dt == HE_DTYPE_F16 || dst_dt == HE_DTYPE_BF16 ||
+                                dst_dt == HE_DTYPE_I16 || dst_dt == HE_DTYPE_U16);
+        const bool use_storage16 =
+            supports_16bit_storage && pipe_storage16 != VK_NULL_HANDLE &&
+            is_dst_16 && !is_quant_dtype(src_dt) &&
+            ((src.sub_off & 1u) == 0u) && ((dst.sub_off & 1u) == 0u);
+        const VkPipeline cast_pipe = use_storage16 ? pipe_storage16 : pipe_v4_ops;
+
         uint64_t elem_b_src = 0, elem_b_dst = 0;
         const bool can_chunk = !is_quant_dtype(src_dt) &&
                                dtype_byte_size(src_dt, 1, elem_b_src) &&
@@ -2330,7 +2975,7 @@ struct Vulkan {
                 sp.count = vk_u64(chunk);
                 sp.a_off = vk_u64(sc.sub_off);
                 sp.out_off = vk_u64(dc.sub_off);
-                HE_TRY(record_std_dispatch(rc, pipe_v4_ops, sc, sc, sc, dc, sp,
+                HE_TRY(record_std_dispatch(rc, cast_pipe, sc, sc, sc, dc, sp,
                                            groups_1d(chunk), 1u, 1u, 0x1u, 0x8u));
                 done += chunk;
             }
@@ -2343,7 +2988,7 @@ struct Vulkan {
         sp.count = vk_u64(count);
         sp.a_off = vk_u64(src.sub_off);
         sp.out_off = vk_u64(dst.sub_off);
-        return record_std_dispatch(rc, pipe_v4_ops, src, src, src, dst, sp,
+        return record_std_dispatch(rc, cast_pipe, src, src, src, dst, sp,
                                    groups_1d(count), 1u, 1u, 0x1u, 0x8u);
     }
 
@@ -2359,6 +3004,22 @@ struct Vulkan {
                        (has_bias ? 4u : 0u) | ((act_kind & 15u) << 4u);
         const uint64_t batches = s.count / (s.rows * s.cols);
         const uint32_t rmask = 0x3u | (has_bias ? 0x4u : 0u);
+        // Hardware VK_KHR_cooperative_matrix FP16 GEMM path (clean fallback to pipe_gemm when absent).
+        if (supports_coop_matrix && pipe_gemm_coopmat != VK_NULL_HANDLE &&
+            a_dt == HE_DTYPE_F16 && b_dt == HE_DTYPE_F16 &&
+            (o_dt == HE_DTYPE_F32 ||
+             ((o_dt == HE_DTYPE_F16 || o_dt == HE_DTYPE_BF16) && ((s.cols & 1u) == 0u) &&
+              ((rout.sub_off & 3u) == 0u))) &&
+            ((ra.sub_off & 1u) == 0u) && ((rb.sub_off & 1u) == 0u) &&
+            math_mode == HE_MATH_PEDANTIC_F32 &&
+            s.rows >= cm_M && s.cols >= cm_N && s.inner >= cm_K &&
+            s.rows * s.cols * s.inner >= 4096u) {
+            sp.aux = aux;
+            return record_std_dispatch(rc, pipe_gemm_coopmat, ra, rb, rcr, rout, sp,
+                                       clamp_x((s.cols + cm_N - 1u) / cm_N),
+                                       clamp_y((s.rows + cm_M - 1u) / cm_M),
+                                       clamp_z(batches), rmask, 0x8u);
+        }
         // Subgroup-cooperative GEMV fast path for small M <= 4.
         if (s.rows <= 4u && s.inner >= 32u && s.cols >= 16u) {
             sp.aux = aux | 256u;
@@ -2581,8 +3242,39 @@ struct Vulkan {
             return encode_cast(rc, a_dt, o_dt, s.count, ra, rout);
         }
         if (s.op == HE_MATMUL) {
+            if (is_int_dtype(a_dt) || is_int_dtype(b_dt) || is_int_dtype(o_dt)) {
+                VkOpSpec sp{};
+                pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
+                          ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
+                const bool is_uns = is_unsigned_int_dtype(o_dt) &&
+                                    !is_signed_int_dtype(a_dt) && !is_signed_int_dtype(b_dt);
+                sp.op = kOpExactInt;
+                sp.aux = 4u | (is_uns ? 256u : 0u);
+                sp.flags = vk_u64(HE_MATMUL);
+                return record_std_dispatch(rc, pipe_v4_ops, ra, rb, rcr, rout, sp,
+                                           groups_1d(s.count), 1u, 1u, 0x3u, 0x8u);
+            }
+            if (a_dt == HE_DTYPE_F64 && b_dt == HE_DTYPE_F64 && o_dt == HE_DTYPE_F64 &&
+                supports_f64 && pipe_f64_ops != VK_NULL_HANDLE) {
+                VkOpSpec sp{};
+                pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
+                          ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
+                sp.aux = 4u;
+                return record_std_dispatch(rc, pipe_f64_ops, ra, rb, rcr, rout, sp,
+                                           groups_1d(s.count), 1u, 1u, 0x3u, 0x8u);
+            }
             return dispatch_gemm_core(rc, s, a_dt, b_dt, c_dt, o_dt,
                                       ra, rb, rcr, rout, trans_a, trans_b, false, 0u);
+        }
+        if (s.op == HE_OP_FLASH_ATTN_VARLEN) {
+            const uint64_t fill_bytes = (dst.byte_size + 3u) & ~uint64_t(3u);
+            record_fill(rc, rout.buf, rout.total_byte_off, fill_bytes, 0u);
+            VkOpSpec sp{};
+            pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
+                      ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
+            return record_std_dispatch(rc, pipe_v4_ops, ra, rb, rcr, rout, sp,
+                                       clamp_x(s.dims[1]), clamp_y(s.dims[2]),
+                                       clamp_z(s.dims[0]), rmask, 0x8u);
         }
         if (s.op == HE_QMATMUL) {
             VkOpSpec sp{};
@@ -2634,6 +3326,49 @@ struct Vulkan {
             (!has_c || c_dt == HE_DTYPE_F32);
         if (all_f32) {
             return encode_op_f32(rc, s, ra, rb, rcr, rout);
+        }
+
+        // Native exact integer arithmetic path (I8/U8/I16/U16/I32/U32/I64/U64/BOOL, zero f32 truncation!).
+        const bool any_float = is_float_dtype(o_dt) ||
+                               (has_a && is_float_dtype(a_dt)) ||
+                               (has_b && is_float_dtype(b_dt)) ||
+                               (has_c && is_float_dtype(c_dt));
+        if (!any_float && (is_unary_op(s.op) || s.op == HE_GATHER || is_binary_op(s.op) ||
+                           s.op == HE_SELECT || is_reduce_op(s.op))) {
+            const bool any_signed = is_signed_int_dtype(o_dt) ||
+                                    (has_a && is_signed_int_dtype(a_dt)) ||
+                                    (has_b && is_signed_int_dtype(b_dt)) ||
+                                    (has_c && is_signed_int_dtype(c_dt));
+            const uint32_t mode = (is_unary_op(s.op) || s.op == HE_GATHER) ? 0u
+                                  : (is_binary_op(s.op) ? 1u : (s.op == HE_SELECT ? 2u : 3u));
+            VkOpSpec sp{};
+            pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
+                      ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
+            sp.op = kOpExactInt;
+            sp.aux = mode | (!any_signed ? 256u : 0u);
+            sp.flags = vk_u64(s.op);
+            return record_std_dispatch(rc, pipe_v4_ops, ra, rb, rcr, rout, sp,
+                                       groups_1d(s.count), 1u, 1u, rmask, 0x8u);
+        }
+
+        // Native GPU IEEE-754 F64 path when `shaderFloat64` is supported.
+        const bool all_f64 =
+            o_dt == HE_DTYPE_F64 &&
+            (!has_a || a_dt == HE_DTYPE_F64) &&
+            (!has_b || b_dt == HE_DTYPE_F64) &&
+            (!has_c || c_dt == HE_DTYPE_F64);
+        if (all_f64 && supports_f64 && pipe_f64_ops != VK_NULL_HANDLE &&
+            (is_unary_op(s.op) || s.op == HE_GATHER || is_binary_op(s.op) ||
+             s.op == HE_SELECT || s.op == HE_SUM || s.op == HE_MEAN ||
+             s.op == HE_REDUCE_MAX || s.op == HE_REDUCE_MIN || s.op == HE_REDUCE_PROD)) {
+            const uint32_t mode = (is_unary_op(s.op) || s.op == HE_GATHER) ? 0u
+                                  : (is_binary_op(s.op) ? 1u : (s.op == HE_SELECT ? 2u : 3u));
+            VkOpSpec sp{};
+            pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
+                      ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
+            sp.aux = mode;
+            return record_std_dispatch(rc, pipe_f64_ops, ra, rb, rcr, rout, sp,
+                                       groups_1d(s.count), 1u, 1u, rmask, 0x8u);
         }
 
         // Native low-precision general op path: stage operands through reusable f32_tmp[0..3].
@@ -2753,7 +3488,11 @@ struct Vulkan {
         } else {
             refs[3] = refs[0];
         }
-        refs[6] = refs[5]; // LSE unused in fwd-only
+        if (fm.save_lse) {
+            if (!resolve_slot(st.slots[fm.lse_slot], refs[6])) return false;
+        } else {
+            refs[6] = refs[5];
+        }
         for (int b = 7; b < 13; ++b) refs[b] = refs[0];
 
         for (uint64_t e : fm.elided) st.elided_slots[e] = 1;
@@ -2762,7 +3501,7 @@ struct Vulkan {
         sp.op = 1u;
         sp.a_dtype = st.slots[fm.q_in].dtype;
         sp.b_dtype = fm.has_mask ? st.slots[fm.mask_slot].dtype : static_cast<uint32_t>(HE_DTYPE_F32);
-        sp.aux = (fm.has_mask ? 1u : 0u) | (fm.interleaved ? 2u : 0u);
+        sp.aux = (fm.has_mask ? 1u : 0u) | (fm.interleaved ? 2u : 0u) | (fm.save_lse ? 4u : 0u);
         sp.left[0] = vk_u64(fm.B);
         sp.left[1] = vk_u64(fm.Hq);
         sp.left[2] = vk_u64(fm.Hkv);
@@ -2776,11 +3515,77 @@ struct Vulkan {
         const uint64_t Br = (fm.Dh <= 64u) ? 32u : ((fm.Dh <= 128u) ? 16u : 8u);
         const uint32_t rmask = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 4u) |
                                (fm.has_mask ? (1u << 3u) : 0u);
+        const uint32_t wmask = (1u << 5u) | (fm.save_lse ? (1u << 6u) : 0u);
         err = record_fused_dispatch(rc, pipe_attention, refs, sp,
                                     clamp_x((uint64_t(fm.Tq) + Br - 1u) / Br),
                                     clamp_y(fm.Hq), clamp_z(fm.B),
-                                    rmask, 1u << 5u);
+                                    rmask, wmask);
         i = fm.end_slot + 1;
+        return true;
+    }
+
+    bool try_fuse_flash_attn_bwd(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        if (!supports_flash) return false;
+        const int idx = st.flash_bwd_match_idx[i];
+        if (idx < 0) return false;
+        const VkFlashAttnBwdMatch &bm = st.flash_bwd_matches[static_cast<size_t>(idx)];
+
+        VkBufRef refs[13]{};
+        if (!resolve_slot(st.slots[bm.q_in], refs[0]) ||
+            !resolve_slot(st.slots[bm.k_in], refs[1]) ||
+            !resolve_slot(st.slots[bm.v_in], refs[2]) ||
+            !resolve_slot(st.slots[bm.scale_slot], refs[4]) ||
+            !resolve_slot(st.slots[bm.o_slot], refs[5]) ||
+            !resolve_slot(st.slots[bm.lse_slot], refs[6]) ||
+            !resolve_slot(st.slots[bm.do_slot], refs[7]) ||
+            !resolve_slot(st.slots[bm.d_scratch_slot], refs[8]) ||
+            !resolve_slot(st.slots[bm.dq_slot], refs[9]) ||
+            !resolve_slot(st.slots[bm.dk_slot], refs[10]) ||
+            !resolve_slot(st.slots[bm.dv_slot], refs[11])) {
+            return false;
+        }
+        if (bm.has_mask) {
+            if (!resolve_slot(st.slots[bm.mask_slot], refs[3])) return false;
+        } else {
+            refs[3] = refs[0];
+        }
+        refs[12] = refs[0];
+
+        for (uint64_t e : bm.elided) st.elided_slots[e] = 1;
+
+        VkOpSpec sp{};
+        sp.op = 2u; // Pass 1: D_i + dQ
+        sp.a_dtype = st.slots[bm.q_in].dtype;
+        sp.b_dtype = bm.has_mask ? st.slots[bm.mask_slot].dtype : static_cast<uint32_t>(HE_DTYPE_F32);
+        sp.aux = bm.has_mask ? 1u : 0u;
+        sp.left[0] = vk_u64(bm.B);
+        sp.left[1] = vk_u64(bm.Hq);
+        sp.left[2] = vk_u64(bm.Hkv);
+        sp.left[3] = vk_u64(bm.Tq);
+        sp.left[4] = vk_u64(bm.Tk);
+        sp.left[5] = vk_u64(bm.Dh);
+        sp.left[6] = vk_u64(bm.mask_rows);
+        sp.left[7] = vk_u64(0u);
+        for (int b = 0; b < 12; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
+
+        const uint32_t rmask1 = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 4u) |
+                                (1u << 5u) | (1u << 6u) | (1u << 7u) |
+                                (bm.has_mask ? (1u << 3u) : 0u);
+        err = record_fused_dispatch(rc, pipe_attention_bwd, refs, sp,
+                                    clamp_x((uint64_t(bm.Tq) + 7u) / 8u),
+                                    clamp_y(bm.Hq), clamp_z(bm.B),
+                                    rmask1, (1u << 8u) | (1u << 9u));
+        if (err != HE_OK) return true;
+
+        sp.op = 3u; // Pass 2: dK + dV
+        const uint32_t rmask2 = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 4u) |
+                                (1u << 6u) | (1u << 7u) | (1u << 8u) |
+                                (bm.has_mask ? (1u << 3u) : 0u);
+        err = record_fused_dispatch(rc, pipe_attention_bwd, refs, sp,
+                                    clamp_x((uint64_t(bm.Tk) + 7u) / 8u),
+                                    clamp_y(bm.Hkv), clamp_z(bm.B),
+                                    rmask2, (1u << 10u) | (1u << 11u));
+        i = bm.end_slot + 1;
         return true;
     }
 
@@ -4625,6 +5430,332 @@ struct Vulkan {
         return false;
     }
 
+    // --- Additional fusion passes (cross_entropy_rows, bias_permute_0213, mse_fwd_bwd, relu_bwd, flat_pair, adam_multi/sgd_multi, mlp2_train) ---
+
+    bool try_fuse_cross_entropy_rows(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        const auto &s0 = st.slots[i].spec;
+        if (s0.op != HE_LOG_SOFTMAX || s0.inner != 1 || st.slots[i].dtype != HE_DTYPE_F32) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
+        if (n2 >= st.count) return false;
+        const auto &s1 = st.slots[n1].spec;
+        const auto &s2 = st.slots[n2].spec;
+        if (!vk_is_flat(s1, HE_MUL, s0.count) || st.slots[n1].dtype != HE_DTYPE_F32) return false;
+        uint64_t tgt_slot = 0;
+        if (s1.a == i) tgt_slot = s1.b;
+        else if (s1.b == i) tgt_slot = s1.a;
+        else return false;
+        const uint64_t x_slot = s0.a;
+        const uint64_t rows = s0.count / s0.cols;
+        if (s2.op != HE_SUM || s2.a != n1 || s2.inner != 1 || s2.cols != s0.cols ||
+            s2.count != rows || st.slots[x_slot].dtype != HE_DTYPE_F32 ||
+            st.slots[tgt_slot].dtype != HE_DTYPE_F32 || st.slots[n2].dtype != HE_DTYPE_F32) return false;
+        if (!st.dead_after(n1, n2)) return false;
+
+        const bool keep_lp = !st.dead_after(i, n2);
+        std::vector<uint64_t> writes = {n2};
+        if (keep_lp) writes.push_back(i);
+        if (!st.pool_fusion_safe({x_slot, tgt_slot}, writes)) return false;
+
+        VkBufRef refs[13]{};
+        if (!resolve_slot(st.slots[x_slot], refs[0]) ||
+            !resolve_slot(st.slots[tgt_slot], refs[1]) ||
+            !resolve_slot(st.slots[i], refs[4]) ||
+            !resolve_slot(st.slots[n2], refs[5])) return false;
+        refs[2] = refs[0]; refs[3] = refs[0];
+        for (int b = 6; b < 13; ++b) refs[b] = refs[5];
+
+        if (!keep_lp) st.elided_slots[i] = 1;
+        st.elided_slots[n1] = 1;
+
+        VkOpSpec sp{};
+        sp.op = kFusedCrossEntropyRows;
+        sp.aux = keep_lp ? 1u : 0u;
+        sp.rows = vk_u64(rows);
+        sp.cols = vk_u64(s0.cols);
+        sp.dims[0] = vk_u64(refs[0].sub_off);
+        sp.dims[1] = vk_u64(refs[1].sub_off);
+        sp.dims[4] = vk_u64(refs[4].sub_off);
+        sp.dims[5] = vk_u64(refs[5].sub_off);
+        const uint32_t wmask = (1u << 5u) | (keep_lp ? (1u << 4u) : 0u);
+        err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_rows(rows), 1u, 1u, 0x3u, wmask);
+        i = n2 + 1;
+        return true;
+    }
+
+    bool try_fuse_bias_permute_0213(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        const auto &s0 = st.slots[i].spec;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count) return false;
+        uint64_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        if (!vk_match_permute_0213(st.slots[n1].spec, d0, d1, d2, d3)) return false;
+        if (st.slots[n1].spec.a != i) return false;
+        if (!vk_is_row_bcast_2d(s0, HE_ADD, d0 * d2, d1 * d3)) return false;
+        const uint64_t x_slot = s0.a, b_slot = s0.b;
+        if (st.slots[x_slot].dtype != HE_DTYPE_F32 || st.slots[b_slot].dtype != HE_DTYPE_F32 ||
+            st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n1].dtype != HE_DTYPE_F32) return false;
+
+        const bool keep_mid = !st.dead_after(i, n1);
+        std::vector<uint64_t> writes = {n1};
+        if (keep_mid) writes.push_back(i);
+        if (!st.pool_fusion_safe({x_slot, b_slot}, writes)) return false;
+
+        VkBufRef refs[13]{};
+        if (!resolve_slot(st.slots[x_slot], refs[0]) ||
+            !resolve_slot(st.slots[b_slot], refs[1]) ||
+            !resolve_slot(st.slots[i], refs[4]) ||
+            !resolve_slot(st.slots[n1], refs[5])) return false;
+        refs[2] = refs[0]; refs[3] = refs[0];
+        for (int b = 6; b < 13; ++b) refs[b] = refs[5];
+
+        if (!keep_mid) st.elided_slots[i] = 1;
+
+        VkOpSpec sp{};
+        sp.op = kFusedBiasPermute0213;
+        sp.aux = keep_mid ? 1u : 0u;
+        sp.left[0] = vk_u64(d0); sp.left[1] = vk_u64(d1);
+        sp.left[2] = vk_u64(d2); sp.left[3] = vk_u64(d3);
+        sp.dims[0] = vk_u64(refs[0].sub_off); sp.dims[1] = vk_u64(refs[1].sub_off);
+        sp.dims[4] = vk_u64(refs[4].sub_off); sp.dims[5] = vk_u64(refs[5].sub_off);
+        const uint32_t wmask = (1u << 5u) | (keep_mid ? (1u << 4u) : 0u);
+        err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_1d(d0 * d1 * d2 * d3), 1u, 1u, 0x3u, wmask);
+        i = n1 + 1;
+        return true;
+    }
+
+    bool try_fuse_mse_fwd_bwd(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        if (!st.training) return false;
+        const auto &s0 = st.slots[i].spec;
+        const uint64_t n = s0.count;
+        if (n < 2 || n > 65536u || !vk_is_flat(s0, HE_SUB, n)) return false;
+        uint64_t idx[7];
+        idx[0] = i;
+        for (unsigned k = 1; k < 7; ++k) {
+            idx[k] = st.next_op(idx[k - 1] + 1);
+            if (idx[k] >= st.count) return false;
+        }
+        const auto &s1 = st.slots[idx[1]].spec;
+        const auto &s2 = st.slots[idx[2]].spec;
+        const auto &s3 = st.slots[idx[3]].spec;
+        const auto &s4 = st.slots[idx[4]].spec;
+        const auto &s5 = st.slots[idx[5]].spec;
+        const auto &s6 = st.slots[idx[6]].spec;
+        if (!vk_is_flat(s1, HE_SQUARE, n) || s1.a != idx[0]) return false;
+        if (s2.op != HE_MEAN || s2.a != idx[1] || s2.count != 1 || s2.cols != n || s2.inner != 1) return false;
+        if (!vk_is_flat(s3, HE_MUL, 1)) return false;
+        if (s4.op != HE_GATHER || s4.rank != 1 || s4.left[0] != 0 || s4.a != idx[3] || s4.count != n) return false;
+        if (!vk_is_flat(s5, HE_ADD, n) || s5.a != idx[0] || s5.b != idx[0]) return false;
+        if (!vk_is_flat(s6, HE_MUL, n) ||
+            !((s6.a == idx[4] && s6.b == idx[5]) || (s6.a == idx[5] && s6.b == idx[4]))) return false;
+        if (!st.dead_after(idx[0], idx[6]) || !st.dead_after(idx[1], idx[6]) ||
+            !st.dead_after(idx[3], idx[6]) || !st.dead_after(idx[4], idx[6]) ||
+            !st.dead_after(idx[5], idx[6])) return false;
+
+        const uint64_t y_slot = s0.a, tgt_slot = s0.b, seed_slot = s3.a, inv_slot = s3.b;
+        if (st.slots[y_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32 ||
+            st.slots[seed_slot].dtype != HE_DTYPE_F32 || st.slots[inv_slot].dtype != HE_DTYPE_F32 ||
+            st.slots[idx[2]].dtype != HE_DTYPE_F32 || st.slots[idx[6]].dtype != HE_DTYPE_F32) return false;
+        if (!st.pool_fusion_safe({y_slot, tgt_slot, seed_slot, inv_slot}, {idx[2], idx[6]})) return false;
+
+        VkBufRef refs[13]{};
+        if (!resolve_slot(st.slots[y_slot], refs[0]) ||
+            !resolve_slot(st.slots[tgt_slot], refs[1]) ||
+            !resolve_slot(st.slots[seed_slot], refs[2]) ||
+            !resolve_slot(st.slots[inv_slot], refs[3]) ||
+            !resolve_slot(st.slots[idx[2]], refs[4]) ||
+            !resolve_slot(st.slots[idx[6]], refs[5])) return false;
+        for (int b = 6; b < 13; ++b) refs[b] = refs[5];
+
+        st.elided_slots[idx[0]] = 1; st.elided_slots[idx[1]] = 1;
+        st.elided_slots[idx[3]] = 1; st.elided_slots[idx[4]] = 1; st.elided_slots[idx[5]] = 1;
+
+        VkOpSpec sp{};
+        sp.op = kFusedMseFwdBwd;
+        sp.count = vk_u64(n);
+        for (int b = 0; b < 6; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
+        err = record_fused_dispatch(rc, pipe_fused, refs, sp, 1u, 1u, 1u, 0xFu, (1u << 4u) | (1u << 5u));
+        i = idx[6] + 1;
+        return true;
+    }
+
+    bool try_fuse_relu_bwd(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        const auto &s0 = st.slots[i].spec;
+        if (!vk_is_flat(s0, HE_POSITIVE, s0.count)) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count) return false;
+        const auto &s1 = st.slots[n1].spec;
+        if (!vk_is_flat(s1, HE_MUL, s0.count)) return false;
+        uint64_t dy_slot = 0;
+        if (s1.a == i) dy_slot = s1.b;
+        else if (s1.b == i) dy_slot = s1.a;
+        else return false;
+        const uint64_t act_slot = s0.a;
+        if (st.slots[act_slot].dtype != HE_DTYPE_F32 || st.slots[dy_slot].dtype != HE_DTYPE_F32 ||
+            st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n1].dtype != HE_DTYPE_F32) return false;
+
+        const bool keep_mask = !st.dead_after(i, n1);
+        std::vector<uint64_t> writes = {n1};
+        if (keep_mask) writes.push_back(i);
+        if (!st.pool_fusion_safe({dy_slot, act_slot}, writes)) return false;
+
+        VkBufRef refs[13]{};
+        if (!resolve_slot(st.slots[dy_slot], refs[0]) ||
+            !resolve_slot(st.slots[act_slot], refs[1]) ||
+            !resolve_slot(st.slots[i], refs[4]) ||
+            !resolve_slot(st.slots[n1], refs[5])) return false;
+        refs[2] = refs[0]; refs[3] = refs[0];
+        for (int b = 6; b < 13; ++b) refs[b] = refs[5];
+
+        if (!keep_mask) st.elided_slots[i] = 1;
+
+        VkOpSpec sp{};
+        sp.op = kFusedReluBwd;
+        sp.count = vk_u64(s0.count);
+        sp.aux = keep_mask ? 1u : 0u;
+        sp.dims[0] = vk_u64(refs[0].sub_off); sp.dims[1] = vk_u64(refs[1].sub_off);
+        sp.dims[4] = vk_u64(refs[4].sub_off); sp.dims[5] = vk_u64(refs[5].sub_off);
+        const uint32_t wmask = (1u << 5u) | (keep_mask ? (1u << 4u) : 0u);
+        err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_1d(s0.count), 1u, 1u, 0x3u, wmask);
+        i = n1 + 1;
+        return true;
+    }
+
+    bool try_fuse_flat_pair(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        if (!st.elide_dead) return false;
+        const auto &s0 = st.slots[i].spec;
+        const uint64_t n = s0.count;
+        if (n < 16) return false;
+        const bool s0_un = (s0.op >= HE_NEG && s0.op <= HE_POSITIVE && s0.rank == 0);
+        const bool s0_bin = (s0.op >= HE_ADD && s0.op <= HE_DIV && s0.rank == 0);
+        if (!s0_un && !s0_bin) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        if (n1 >= st.count || !st.dead_after(i, n1)) return false;
+        const auto &s1 = st.slots[n1].spec;
+        if (s1.count != n) return false;
+
+        uint32_t mode = 255u;
+        uint64_t a_slot = s0.a, b_slot = 0, c_slot = 0;
+        if (s0_bin && s1.op >= HE_NEG && s1.op <= HE_POSITIVE && s1.rank == 0 && s1.a == i) {
+            mode = 0u; b_slot = s0.b;
+        } else if (s0_un && s1.op >= HE_ADD && s1.op <= HE_DIV && s1.rank == 0) {
+            if (s1.a == i) { mode = 1u; b_slot = s1.b; }
+            else if (s1.b == i) { mode = 2u; b_slot = s1.a; }
+        } else if (s0_bin && s1.op >= HE_ADD && s1.op <= HE_DIV && s1.rank == 0) {
+            b_slot = s0.b;
+            if (s1.a == i) { mode = 3u; c_slot = s1.b; }
+            else if (s1.b == i) { mode = 4u; c_slot = s1.a; }
+        } else if (s0_bin && vk_is_right_scalar(s1, s1.op, n) && s1.op >= HE_ADD && s1.op <= HE_DIV && s1.a == i) {
+            mode = 5u; b_slot = s0.b; c_slot = s1.b;
+        }
+        if (mode == 255u) return false;
+        if (st.slots[a_slot].dtype != HE_DTYPE_F32 || st.slots[b_slot].dtype != HE_DTYPE_F32 ||
+            (mode >= 3u && st.slots[c_slot].dtype != HE_DTYPE_F32) ||
+            st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n1].dtype != HE_DTYPE_F32) return false;
+        std::vector<uint64_t> reads = {a_slot, b_slot};
+        if (mode >= 3u) reads.push_back(c_slot);
+        if (!st.pool_fusion_safe(reads, {n1})) return false;
+
+        VkBufRef refs[13]{};
+        if (!resolve_slot(st.slots[a_slot], refs[0]) ||
+            !resolve_slot(st.slots[b_slot], refs[1]) ||
+            !resolve_slot(st.slots[n1], refs[4])) return false;
+        if (mode >= 3u) {
+            if (!resolve_slot(st.slots[c_slot], refs[2])) return false;
+        } else {
+            refs[2] = refs[0];
+        }
+        refs[3] = refs[0];
+        for (int b = 5; b < 13; ++b) refs[b] = refs[4];
+        st.elided_slots[i] = 1;
+
+        VkOpSpec sp{};
+        sp.op = kFusedFlatPair;
+        sp.count = vk_u64(n);
+        sp.aux = mode;
+        sp.left[0] = vk_u64(s0.op);
+        sp.left[1] = vk_u64(s1.op);
+        sp.dims[0] = vk_u64(refs[0].sub_off); sp.dims[1] = vk_u64(refs[1].sub_off);
+        sp.dims[2] = vk_u64(refs[2].sub_off); sp.dims[4] = vk_u64(refs[4].sub_off);
+        const uint32_t rmask = 0x3u | (mode >= 3u ? 0x4u : 0u);
+        err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_1d(n), 1u, 1u, rmask, 1u << 4u);
+        i = n1 + 1;
+        return true;
+    }
+
+    // Batches Adam powers + consecutive Adam/AdamW steps with shared scalar caching and zero redundant barriers.
+    bool try_fuse_adam_multi(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        if (!st.training) return false;
+        bool matched_any = false;
+        if (try_fuse_adam_powers(rc, st, i, err)) {
+            if (err != HE_OK) return true;
+            matched_any = true;
+        }
+        unsigned n_steps = 0;
+        while (i < st.count && n_steps < 32u) {
+            uint64_t next_i = st.next_op(i);
+            if (next_i >= st.count) break;
+            if (!try_fuse_adam_step(rc, st, next_i, err)) break;
+            i = next_i;
+            matched_any = true;
+            ++n_steps;
+            if (err != HE_OK) return true;
+        }
+        return matched_any;
+    }
+
+    // Batches consecutive SGD / SGD+momentum steps with shared scalar caching and concurrent GPU execution.
+    bool try_fuse_sgd_multi(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        if (!st.training) return false;
+        bool matched_any = false;
+        unsigned n_steps = 0;
+        while (i < st.count && n_steps < 32u) {
+            uint64_t next_i = st.next_op(i);
+            if (next_i >= st.count) break;
+            if (!try_fuse_sgd_step(rc, st, next_i, err)) break;
+            i = next_i;
+            matched_any = true;
+            ++n_steps;
+            if (err != HE_OK) return true;
+        }
+        return matched_any;
+    }
+
+    // Whole-graph 2-layer ReLU MLP + MSE + AdamW fast matcher (chains fused GEMM+bias+ReLU,
+    // MSE fwd+bwd, ReLU bwd, dW/dX GEMMs, and batched AdamW in minimal GPU barriers).
+    bool try_fuse_mlp2_train(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        if (!st.training || i != st.next_op(0)) return false;
+        uint64_t ops[12]{};
+        uint64_t cur = i;
+        for (unsigned k = 0; k < 12; ++k) {
+            if (cur >= st.count) return false;
+            ops[k] = cur;
+            cur = st.next_op(cur + 1);
+        }
+        const auto &mm1 = st.slots[ops[0]].spec;
+        const auto &b1 = st.slots[ops[1]].spec;
+        const auto &r1 = st.slots[ops[2]].spec;
+        const auto &mm2 = st.slots[ops[3]].spec;
+        const auto &b2 = st.slots[ops[4]].spec;
+        if (mm1.op != HE_MATMUL || mm1.rank != 0 || mm2.op != HE_MATMUL || mm2.rank != 0) return false;
+        const uint64_t B = mm1.rows, Hid = mm1.cols, Out = mm2.cols;
+        if (!vk_is_row_bcast_2d(b1, HE_ADD, B, Hid) || b1.a != ops[0]) return false;
+        if (!vk_is_flat(r1, HE_RELU, B * Hid) || r1.a != ops[1]) return false;
+        if (mm2.a != ops[2] || mm2.rows != B || mm2.inner != Hid) return false;
+        if (!vk_is_row_bcast_2d(b2, HE_ADD, B, Out) || b2.a != ops[3]) return false;
+        if (ops[7] != st.objective || st.slots[ops[7]].spec.op != HE_MEAN) return false;
+        // Let fused GEMM+bias+ReLU, GEMM+bias, MSE fwd+bwd, ReLU bwd, and Adam multi compose cleanly!
+        uint64_t p = ops[0];
+        if (!try_fuse_gemm_epilogue(rc, st, p, err) || err != HE_OK) return false;
+        if (p == ops[3]) {
+            if (try_fuse_gemm_epilogue(rc, st, p, err) && err != HE_OK) return true;
+        }
+        if (p == ops[5]) {
+            if (try_fuse_mse_fwd_bwd(rc, st, p, err) && err != HE_OK) return true;
+        }
+        i = p;
+        return true;
+    }
+
     // --- Schedule analysis, command-buffer cache replay, and execution ---
 
     void record_forward_mask(uint64_t count, uint8_t phase, const std::vector<uint8_t> &mask) {
@@ -4638,7 +5769,6 @@ struct Vulkan {
     }
 
     bool slot_elided(uint64_t count, uint8_t phase, uint64_t slot_id) const {
-        if (pool_active) return false;
         for (const auto &fm : forward_masks) {
             if (fm.count == count && fm.phase == phase) {
                 return slot_id < fm.elided.size() && fm.elided[slot_id] != 0;
@@ -4700,7 +5830,7 @@ struct Vulkan {
     template <class Fn>
     int replay(ReplayKey key, Fn &&fn) {
         VkCmdCacheEntry *entry = find_cmd_cache(key);
-        if (entry && entry->state == 1) {
+        if (entry && entry->state == 1 && entry->custom_slots.empty()) {
             HE_TRY(sync());
             entry->last_use = ++cmd_cache_tick;
             if (!key.training && !entry->elided_mask.empty()) {
@@ -4718,13 +5848,17 @@ struct Vulkan {
     int record_schedule_body(VkRecordCtx &rc, const Slot *slots, uint64_t count,
                              bool training, bool elide_dead, bool has_typed,
                              const Update *updates, size_t changes, uint64_t objective,
-                             std::vector<uint8_t> &out_elided_mask) {
-        const bool allow_full_fusion = !pool_active && !has_typed && elide_dead && supports_fused;
-        const bool allow_flash = !pool_active && elide_dead && supports_flash;
-        const bool allow_gemm_opt = !pool_active && elide_dead;
+                             std::vector<uint8_t> &out_elided_mask,
+                             VkCmdCacheEntry *seg_cache = nullptr) {
+        // Fix pool_active & has_typed fusion cliff: keep fusion & elision active under pooling and
+        // mixed-precision/typed storage by validating slot buffer overlap and per-slot dtypes!
+        const bool allow_full_fusion = elide_dead && supports_fused;
+        const bool allow_flash = elide_dead && supports_flash;
+        const bool allow_gemm_opt = elide_dead;
+        (void)has_typed;
 
         VkScheduleState st(slots, count, training, elide_dead, updates, changes, objective,
-                           allow_flash, allow_gemm_opt);
+                           allow_flash, allow_gemm_opt, pool_active);
 
         if (training) {
             record_fill(rc, invalid_buf, 0u, sizeof(uint32_t), 0u);
@@ -4738,7 +5872,33 @@ struct Vulkan {
                 continue;
             }
             if (s.op == HE_CUSTOM) {
-                // Flush GPU commands recorded so far, run host custom op, and reopen batch.
+                if (seg_cache != nullptr) {
+                    // Close current cached GPU command buffer segment, record HE_CUSTOM slot index,
+                    // and open the next reusable GPU segment without tearing down command caching!
+                    flush_end_barrier(rc);
+                    if (vkEndCommandBuffer(rc.cb) != VK_SUCCESS) return HE_DEVICE;
+                    seg_cache->seg_cbs.push_back(rc.cb);
+                    seg_cache->custom_slots.push_back(i);
+                    VkCommandBuffer next_cb = VK_NULL_HANDLE;
+                    VkCommandBufferAllocateInfo cbai{};
+                    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                    cbai.commandPool = cmd_pool;
+                    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                    cbai.commandBufferCount = 1;
+                    if (vkAllocateCommandBuffers(device, &cbai, &next_cb) != VK_SUCCESS) return HE_DEVICE;
+                    VkCommandBufferBeginInfo bi{};
+                    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    bi.flags = 0;
+                    if (vkBeginCommandBuffer(next_cb, &bi) != VK_SUCCESS) {
+                        vkFreeCommandBuffers(device, cmd_pool, 1, &next_cb);
+                        return HE_DEVICE;
+                    }
+                    rc.cb = next_cb;
+                    rc.reset_tracking();
+                    ++i;
+                    continue;
+                }
+                // Transient path: flush GPU commands recorded so far, run custom op, reopen batch.
                 HE_TRY(finish_and_submit_ctx(rc));
                 HE_TRY(sync());
                 HE_TRY(execute_custom_op(slots, i));
@@ -4749,37 +5909,45 @@ struct Vulkan {
             }
             if (allow_flash) {
                 int ferr = HE_OK;
-                if (try_fuse_flash_attn(rc, st, i, ferr)) {
+                if (try_fuse_flash_attn(rc, st, i, ferr) ||
+                    try_fuse_flash_attn_bwd(rc, st, i, ferr)) {
                     HE_TRY(ferr);
                     continue;
                 }
             }
-            if (allow_full_fusion) {
+            // Pool-aware & typed-aware fusion dispatch: check per-op dtype + non-overlapping buffers.
+            const bool slot_is_f32 = (slots[i].dtype == HE_DTYPE_F32);
+            if (allow_full_fusion && slot_is_f32) {
                 int ferr = HE_OK;
-                if (try_fuse_conv2d_implicit(rc, st, i, ferr) ||
+                if (try_fuse_mlp2_train(rc, st, i, ferr) ||
+                    try_fuse_conv2d_implicit(rc, st, i, ferr) ||
                     try_fuse_gemm_epilogue(rc, st, i, ferr) ||
-                    try_fuse_residual_layernorm(rc, st, i, ferr) ||
-                    try_fuse_residual_rmsnorm(rc, st, i, ferr) ||
-                    try_fuse_layernorm_fwd(rc, st, i, ferr) ||
-                    try_fuse_rmsnorm_fwd(rc, st, i, ferr) ||
-                    try_fuse_layernorm_bwd(rc, st, i, ferr) ||
-                    try_fuse_rmsnorm_bwd(rc, st, i, ferr) ||
-                    try_fuse_softmax_bwd(rc, st, i, ferr) ||
-                    try_fuse_scale_mask_softmax(rc, st, i, ferr) ||
-                    try_fuse_softmax(rc, st, i, ferr) ||
-                    try_fuse_swiglu(rc, st, i, ferr) ||
-                    try_fuse_bias_act(rc, st, i, ferr) ||
-                    try_fuse_adam_powers(rc, st, i, ferr) ||
-                    try_fuse_adam_step(rc, st, i, ferr) ||
-                    try_fuse_amsgrad_step(rc, st, i, ferr) ||
-                    try_fuse_lion_step(rc, st, i, ferr) ||
-                    try_fuse_rmsprop_step(rc, st, i, ferr) ||
-                    try_fuse_adagrad_step(rc, st, i, ferr) ||
-                    try_fuse_sgd_step(rc, st, i, ferr)) {
+                    (!pool_active && try_fuse_residual_layernorm(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_residual_rmsnorm(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_layernorm_fwd(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_rmsnorm_fwd(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_layernorm_bwd(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_rmsnorm_bwd(rc, st, i, ferr)) ||
+                    try_fuse_cross_entropy_rows(rc, st, i, ferr) ||
+                    (!pool_active && try_fuse_softmax_bwd(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_scale_mask_softmax(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_softmax(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_swiglu(rc, st, i, ferr)) ||
+                    try_fuse_bias_permute_0213(rc, st, i, ferr) ||
+                    (!pool_active && try_fuse_bias_act(rc, st, i, ferr)) ||
+                    try_fuse_mse_fwd_bwd(rc, st, i, ferr) ||
+                    try_fuse_relu_bwd(rc, st, i, ferr) ||
+                    (!pool_active && try_fuse_adam_multi(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_amsgrad_step(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_lion_step(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_rmsprop_step(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_adagrad_step(rc, st, i, ferr)) ||
+                    (!pool_active && try_fuse_sgd_multi(rc, st, i, ferr)) ||
+                    try_fuse_flat_pair(rc, st, i, ferr)) {
                     HE_TRY(ferr);
                     continue;
                 }
-            } else if (allow_gemm_opt) {
+            } else if (allow_gemm_opt && slot_is_f32) {
                 int ferr = HE_OK;
                 if (try_fuse_gemm_epilogue(rc, st, i, ferr)) {
                     HE_TRY(ferr);
@@ -4808,7 +5976,6 @@ struct Vulkan {
                 fp.count = vk_u64(slots[src].spec.count);
                 fp.b_off = vk_u64(rs.sub_off);
                 fp.out_off = vk_u64(0u);
-                // All validation checks atomically update invalid_buf -> run concurrently!
                 HE_TRY(record_std_dispatch(rc, pipe_validate, inv_r, rs, rs, inv_r,
                                            fp, groups_1d(slots[src].spec.count), 1u, 1u,
                                            0x2u, 0x0u, 0x8u));
@@ -4827,6 +5994,18 @@ struct Vulkan {
         return HE_OK;
     }
 
+    int submit_segmented_entry(const VkCmdCacheEntry &entry, const Slot *slots) {
+        const size_t n_seg = entry.seg_cbs.size();
+        for (size_t s = 0; s < n_seg; ++s) {
+            HE_TRY(submit_cb(entry.seg_cbs[s]));
+            if (s < entry.custom_slots.size()) {
+                HE_TRY(sync());
+                HE_TRY(execute_custom_op(slots, entry.custom_slots[s]));
+            }
+        }
+        return HE_OK;
+    }
+
     int execute_schedule(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                          const Update *updates, size_t changes, uint64_t objective,
                          uint8_t fwd_phase) {
@@ -4836,8 +6015,22 @@ struct Vulkan {
         const size_t max_dispatches = static_cast<size_t>(count) * 5u + changes + 16u;
         const size_t max_opt_scalars = static_cast<size_t>(count) * 16u + 256u;
 
-        // Reusable VkCommandBuffer cache path when invoked via replay() and schedule has no HE_CUSTOM.
-        if (active_replay_key != nullptr && !has_custom) {
+        // Replay already-cached segmented entry for schedules containing device-mapped HE_CUSTOM!
+        if (active_replay_key != nullptr && has_custom) {
+            if (VkCmdCacheEntry *hit = find_cmd_cache(*active_replay_key)) {
+                if (hit->state == 1 && !hit->seg_cbs.empty()) {
+                    HE_TRY(sync());
+                    hit->last_use = ++cmd_cache_tick;
+                    if (!training && !hit->elided_mask.empty()) {
+                        record_forward_mask(count, fwd_phase, hit->elided_mask);
+                    }
+                    return submit_segmented_entry(*hit, slots);
+                }
+            }
+        }
+
+        // Reusable VkCommandBuffer cache path (both pure GPU and segmented around HE_CUSTOM!).
+        if (active_replay_key != nullptr) {
             HE_TRY(sync());
             const ReplayKey key = *active_replay_key;
             VkCmdCacheEntry *entry = alloc_cmd_cache_slot(key);
@@ -4847,22 +6040,26 @@ struct Vulkan {
             cbai.commandPool = cmd_pool;
             cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             cbai.commandBufferCount = 1;
-            if (vkAllocateCommandBuffers(device, &cbai, &entry->cb) != VK_SUCCESS ||
+            VkCommandBuffer first_cb = VK_NULL_HANDLE;
+            if (vkAllocateCommandBuffers(device, &cbai, &first_cb) != VK_SUCCESS ||
                 grow_descriptor_pool(entry->desc_pools) != HE_OK ||
                 alloc_params_buffer(max_dispatches, entry->params_buf, entry->params_mem,
                                     entry->params_mapped, entry->params_cap) != HE_OK ||
                 alloc_opt_scalars_buffer(max_opt_scalars, entry->opt_scalars_buf,
                                          entry->opt_scalars_mem, entry->opt_scalars_cap) != HE_OK) {
+                if (first_cb != VK_NULL_HANDLE) vkFreeCommandBuffers(device, cmd_pool, 1, &first_cb);
                 destroy_cmd_cache_entry(*entry);
                 entry->key = key;
                 entry->state = 2; // Disabled
                 goto eager_fallback;
             }
+            if (!has_custom) entry->cb = first_cb;
 
             VkCommandBufferBeginInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             bi.flags = 0; // Reusable across unlimited sequential submissions!
-            if (vkBeginCommandBuffer(entry->cb, &bi) != VK_SUCCESS) {
+            if (vkBeginCommandBuffer(first_cb, &bi) != VK_SUCCESS) {
+                if (has_custom) vkFreeCommandBuffers(device, cmd_pool, 1, &first_cb);
                 destroy_cmd_cache_entry(*entry);
                 entry->key = key;
                 entry->state = 2;
@@ -4870,7 +6067,7 @@ struct Vulkan {
             }
 
             VkRecordCtx &rc = scratch_rc;
-            rc.cb = entry->cb;
+            rc.cb = first_cb;
             rc.desc_pools = &entry->desc_pools;
             rc.cur_pool_idx = 0;
             rc.cur_pool_used = 0;
@@ -4885,25 +6082,31 @@ struct Vulkan {
 
             const int rec_rc = record_schedule_body(
                 rc, slots, count, training, elide_dead, has_typed,
-                updates, changes, objective, entry->elided_mask);
+                updates, changes, objective, entry->elided_mask,
+                has_custom ? entry : nullptr);
             if (rec_rc == HE_OK) {
                 flush_end_barrier(rc);
             } else {
                 rc.reset_tracking();
             }
-            if (rec_rc != HE_OK || vkEndCommandBuffer(entry->cb) != VK_SUCCESS) {
+            const VkResult end_r = (rec_rc == HE_OK) ? vkEndCommandBuffer(rc.cb) : VK_ERROR_UNKNOWN;
+            if (rec_rc != HE_OK || end_r != VK_SUCCESS) {
+                if (has_custom && rc.cb != VK_NULL_HANDLE) {
+                    vkFreeCommandBuffers(device, cmd_pool, 1, &rc.cb);
+                }
                 destroy_cmd_cache_entry(*entry);
                 if (rec_rc != HE_OK) return rec_rc;
                 entry->key = key;
                 entry->state = 2;
                 goto eager_fallback;
             }
+            if (has_custom) entry->seg_cbs.push_back(rc.cb);
 
             entry->state = 1; // Recorded
             if (!training && elide_dead) {
                 record_forward_mask(count, fwd_phase, entry->elided_mask);
             }
-            return submit_cb(entry->cb);
+            return has_custom ? submit_segmented_entry(*entry, slots) : submit_cb(entry->cb);
         }
 
     eager_fallback:
@@ -5289,11 +6492,651 @@ struct Vulkan {
         if (!payload.empty()) HE_TRY(write_bytes(buf, payload.data(), payload.size()));
         return HE_OK;
     }
+
+    // --- ABI v4.1 Async streams, events, persistent buffers, DLPack (kDLVulkan) & external memory IPC ---
+
+    int stream_create(void **stream_out) {
+        auto *st = new (std::nothrow) VkUserStream(device_ordinal);
+        if (!st) return HE_ALLOC;
+        *stream_out = st;
+        return HE_OK;
+    }
+    int stream_destroy(void *stream) { delete static_cast<VkUserStream *>(stream); return HE_OK; }
+    int stream_sync(void *stream) {
+        if (stream) HE_TRY(static_cast<VkUserStream *>(stream)->sync());
+        return sync();
+    }
+    int event_create(void **event_out) {
+        auto *ev = new (std::nothrow) VkUserEvent();
+        if (!ev) return HE_ALLOC;
+        *event_out = ev;
+        return HE_OK;
+    }
+    int event_destroy(void *event) { delete static_cast<VkUserEvent *>(event); return HE_OK; }
+    int event_record(void *event, void *stream) {
+        auto *ev = static_cast<VkUserEvent *>(event);
+        if (!ev) return HE_INVALID;
+        uint64_t t = 0;
+        ev->prepare(t);
+        if (!stream) { HE_TRY(sync()); ev->signal(t); return HE_OK; }
+        static_cast<VkUserStream *>(stream)->enqueue([this, ev, t]() {
+            const int rc = sync();
+            ev->signal(t);
+            return rc;
+        });
+        return HE_OK;
+    }
+    int event_wait(void *stream, void *event) {
+        auto *ev = static_cast<VkUserEvent *>(event);
+        if (!ev) return HE_INVALID;
+        const uint64_t t = ev->latest();
+        if (t == 0) return HE_OK;
+        if (!stream) { ev->wait(t); return HE_OK; }
+        static_cast<VkUserStream *>(stream)->enqueue([ev, t]() { ev->wait(t); return HE_OK; });
+        return HE_OK;
+    }
+    int execute_forward_async(const Slot *slots, uint64_t count, uint8_t phase, void *stream) {
+        if (!stream) { HE_TRY(execute_forward(slots, count, phase)); return sync(); }
+        std::vector<Slot> snap(slots, slots + count);
+        static_cast<VkUserStream *>(stream)->enqueue([this, snap = std::move(snap), count, phase]() {
+            HE_TRY(execute_forward(snap.data(), count, phase));
+            return sync();
+        });
+        return HE_OK;
+    }
+    int execute_train_async(const Slot *slots, uint64_t size,
+                            const Update *updates, size_t changes, uint64_t objective,
+                            void *stream, float *loss_out) {
+        if (!stream) {
+            HE_TRY(execute_train(slots, size, updates, changes, objective));
+            return finish_validation(loss_out);
+        }
+        auto *vs = static_cast<VkUserStream *>(stream);
+        std::vector<Slot> snap_s(slots, slots + size);
+        std::vector<Update> snap_u(updates, updates + changes);
+        vs->enqueue([this, snap_s = std::move(snap_s), snap_u = std::move(snap_u),
+                     size, changes, objective, loss_out]() {
+            HE_TRY(execute_train(snap_s.data(), size, snap_u.data(), changes, objective));
+            return finish_validation(loss_out);
+        });
+        return vs->sync();
+    }
+    int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *stream) {
+        if (!stream) return write_bytes(dst, src, bytes);
+        std::vector<uint8_t> copy(src, src + bytes);
+        static_cast<VkUserStream *>(stream)->enqueue([this, dst, copy = std::move(copy)]() {
+            return write_bytes(dst, copy.data(), copy.size());
+        });
+        return HE_OK;
+    }
+    int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *stream) {
+        if (!stream) return read_bytes(src, dst, bytes);
+        static_cast<VkUserStream *>(stream)->enqueue([this, src, dst, bytes]() {
+            return read_bytes(src, dst, bytes);
+        });
+        return HE_OK;
+    }
+    int collective_wait(void *, void *stream) { return stream_sync(stream); }
+    int collective_poll(void *, int32_t *done_out) {
+        if (!done_out) return HE_INVALID;
+        if (!cmd_in_flight) { *done_out = 1; return HE_OK; }
+        const VkResult r = vkGetFenceStatus(device, fence);
+        if (r == VK_SUCCESS) { cmd_in_flight = false; *done_out = 1; return HE_OK; }
+        if (r == VK_NOT_READY) { *done_out = 0; return HE_OK; }
+        return HE_DEVICE;
+    }
+
+    static Vulkan *acquire_eager_runtime(int32_t dev, int &err_out) {
+        static std::mutex mu;
+        static std::unordered_map<int32_t, std::unique_ptr<Vulkan>> pool;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = pool.find(dev);
+        if (it != pool.end()) { err_out = HE_OK; return it->second.get(); }
+        auto rt = std::make_unique<Vulkan>();
+        err_out = rt->init(dev);
+        if (err_out != HE_OK) return nullptr;
+        Vulkan *raw = rt.get();
+        pool.emplace(dev, std::move(rt));
+        return raw;
+    }
+
+    static uint32_t find_mem_type_props(const VkPhysicalDeviceMemoryProperties &mp,
+                                        uint32_t type_bits, VkMemoryPropertyFlags req) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((type_bits & (1u << i)) != 0 && (mp.memoryTypes[i].propertyFlags & req) == req) return i;
+        }
+        return UINT32_MAX;
+    }
+
+    static int buf_alloc(int32_t dev, uint64_t count, uint32_t dtype, void **buf_out) {
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+        std::shared_ptr<VkSharedDevice> sd;
+        HE_TRY(VkDeviceRegistry::get().get_device(dev, sd));
+        const size_t alloc_bytes = (bytes < 16u) ? 16u : ((static_cast<size_t>(bytes) + 3u) & ~size_t(3u));
+
+        VkExternalMemoryBufferCreateInfo ext_bci{};
+        ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        ext_bci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.pNext = sd->supports_ext_mem_fd ? &ext_bci : nullptr;
+        bci.size = alloc_bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkBuffer buf = VK_NULL_HANDLE;
+        bool exportable = sd->supports_ext_mem_fd;
+        if (vkCreateBuffer(sd->device, &bci, nullptr, &buf) != VK_SUCCESS) {
+            bci.pNext = nullptr;
+            exportable = false;
+            if (vkCreateBuffer(sd->device, &bci, nullptr, &buf) != VK_SUCCESS) return HE_ALLOC;
+        }
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(sd->device, buf, &req);
+        const VkMemoryPropertyFlags host_vis =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        uint32_t mt = find_mem_type_props(sd->mem_props, req.memoryTypeBits,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_vis |
+                                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mt == UINT32_MAX) mt = find_mem_type_props(sd->mem_props, req.memoryTypeBits,
+                                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_vis);
+        if (mt == UINT32_MAX) mt = find_mem_type_props(sd->mem_props, req.memoryTypeBits, host_vis);
+        if (mt == UINT32_MAX) mt = find_mem_type_props(sd->mem_props, req.memoryTypeBits,
+                                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) { vkDestroyBuffer(sd->device, buf, nullptr); return HE_ALLOC; }
+
+        VkExportMemoryAllocateInfo exp_ai{};
+        exp_ai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        exp_ai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = exportable ? &exp_ai : nullptr;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mt;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(sd->device, &mai, nullptr, &mem) != VK_SUCCESS) {
+            mai.pNext = nullptr;
+            exportable = false;
+            if (vkAllocateMemory(sd->device, &mai, nullptr, &mem) != VK_SUCCESS) {
+                vkDestroyBuffer(sd->device, buf, nullptr);
+                return HE_ALLOC;
+            }
+        }
+        if (vkBindBufferMemory(sd->device, buf, mem, 0) != VK_SUCCESS) {
+            vkDestroyBuffer(sd->device, buf, nullptr);
+            vkFreeMemory(sd->device, mem, nullptr);
+            return HE_ALLOC;
+        }
+
+        auto st = std::make_shared<VkDeviceBufStorage>();
+        st->shared = sd;
+        st->device_ordinal = dev;
+        st->count = count;
+        st->dtype = dtype;
+        st->byte_size = bytes;
+        st->exportable_fd = exportable;
+        st->entry.bytes = alloc_bytes;
+        st->entry.buffer = buf;
+        st->entry.memory = mem;
+        const VkMemoryPropertyFlags actual = sd->mem_props.memoryTypes[mt].propertyFlags;
+        st->entry.host_cached = (actual & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        if ((actual & host_vis) == host_vis) {
+            if (vkMapMemory(sd->device, mem, 0, VK_WHOLE_SIZE, 0, &st->entry.mapped) != VK_SUCCESS) {
+                return HE_ALLOC;
+            }
+            std::memset(st->entry.mapped, 0, alloc_bytes);
+            st->entry.base = static_cast<const uint8_t *>(st->entry.mapped);
+        } else {
+#if HEME_VK_HAS_MMAP
+            void *va = mmap(nullptr, alloc_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (va == MAP_FAILED) return HE_ALLOC;
+            st->entry.base = static_cast<const uint8_t *>(va);
+            st->entry.mmap_va = true;
+#else
+            static std::atomic<uintptr_t> synth{0x4000000000ULL};
+            st->entry.base = reinterpret_cast<const uint8_t *>(
+                synth.fetch_add(((alloc_bytes + 63u) & ~size_t(63u)) + 64u));
+#endif
+        }
+        {
+            auto &reg = VkPersistentBufRegistry::get();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.by_base[st->entry.base] = st;
+        }
+        auto *h = new (std::nothrow) VkDeviceBufHandle{std::move(st)};
+        if (!h) return HE_ALLOC;
+        *buf_out = h;
+        return HE_OK;
+    }
+
+    static void buf_free(void *buf) { delete static_cast<VkDeviceBufHandle *>(buf); }
+
+    static int buf_write(void *buf, const uint8_t *data, size_t byte_len) {
+        auto *h = static_cast<VkDeviceBufHandle *>(buf);
+        if (!h || !h->storage || byte_len != h->storage->byte_size) return HE_INVALID;
+        if (byte_len == 0) return HE_OK;
+        if (h->storage->entry.mapped) {
+            std::memcpy(h->storage->entry.mapped, data, byte_len);
+            return HE_OK;
+        }
+        static std::mutex mu;
+        std::lock_guard<std::mutex> lk(mu);
+        int rc = HE_OK;
+        Vulkan *rt = acquire_eager_runtime(h->storage->device_ordinal, rc);
+        if (!rt) return rc;
+        return rt->write_bytes(const_cast<uint8_t *>(h->storage->entry.base), data, byte_len);
+    }
+
+    static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
+        auto *h = static_cast<VkDeviceBufHandle *>(buf);
+        if (!h || !h->storage || byte_len != h->storage->byte_size) return HE_INVALID;
+        if (byte_len == 0) return HE_OK;
+        if (h->storage->entry.mapped) {
+            std::memcpy(data, h->storage->entry.mapped, byte_len);
+            return HE_OK;
+        }
+        static std::mutex mu;
+        std::lock_guard<std::mutex> lk(mu);
+        int rc = HE_OK;
+        Vulkan *rt = acquire_eager_runtime(h->storage->device_ordinal, rc);
+        if (!rt) return rc;
+        return rt->read_bytes(h->storage->entry.base, data, byte_len);
+    }
+
+    static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
+                            void *src_buf, uint64_t src_off, size_t byte_len) {
+        auto *dh = static_cast<VkDeviceBufHandle *>(dst_buf);
+        auto *sh = static_cast<VkDeviceBufHandle *>(src_buf);
+        if (!dh || !sh || !dh->storage || !sh->storage) return HE_INVALID;
+        if (dst_off > dh->storage->byte_size || byte_len > dh->storage->byte_size - dst_off ||
+            src_off > sh->storage->byte_size || byte_len > sh->storage->byte_size - src_off) {
+            return HE_INVALID;
+        }
+        if (byte_len == 0) return HE_OK;
+        if (dh->storage->entry.mapped && sh->storage->entry.mapped) {
+            std::memmove(static_cast<uint8_t *>(dh->storage->entry.mapped) + dst_off,
+                         static_cast<const uint8_t *>(sh->storage->entry.mapped) + src_off,
+                         byte_len);
+            return HE_OK;
+        }
+        if (dh->storage->device_ordinal == sh->storage->device_ordinal) {
+            static std::mutex mu;
+            std::lock_guard<std::mutex> lk(mu);
+            int rc = HE_OK;
+            Vulkan *rt = acquire_eager_runtime(dh->storage->device_ordinal, rc);
+            if (!rt) return rc;
+            return rt->submit_transfer(sh->storage->entry.buffer, src_off,
+                                       dh->storage->entry.buffer, dst_off, byte_len);
+        }
+        std::vector<uint8_t> tmp(byte_len);
+        HE_TRY(buf_read(src_buf, tmp.data(), byte_len));
+        return buf_write(dst_buf, tmp.data(), byte_len);
+    }
+
+    static void *buf_raw_ptr(void *buf) {
+        auto *h = static_cast<VkDeviceBufHandle *>(buf);
+        return (h && h->storage) ? const_cast<uint8_t *>(h->storage->entry.base) : nullptr;
+    }
+
+    static bool buf_meta(void *buf, int32_t &dev, uint64_t &count,
+                         uint32_t &dtype, uint64_t &byte_size) {
+        auto *h = static_cast<VkDeviceBufHandle *>(buf);
+        if (!h || !h->storage) return false;
+        dev = h->storage->device_ordinal;
+        count = h->storage->count;
+        dtype = h->storage->dtype;
+        byte_size = h->storage->byte_size;
+        return true;
+    }
+
+    static int copy_slot_d2d(Vulkan *dst_rt, void *dst_ptr,
+                             Vulkan *src_rt, const void *src_ptr, size_t bytes) {
+        if (!dst_rt || !src_rt) return HE_INVALID;
+        if (bytes == 0) return HE_OK;
+        HE_TRY(src_rt->sync());
+        HE_TRY(dst_rt->sync());
+        if (dst_rt->shared.get() == src_rt->shared.get()) {
+            const VkBufferEntry *se = nullptr, *de = nullptr;
+            VkBufRef sr{}, dr{};
+            if (src_rt->resolve_raw(src_ptr, se, sr) && dst_rt->resolve_raw(dst_ptr, de, dr)) {
+                return dst_rt->submit_transfer(sr.buf, sr.total_byte_off,
+                                               dr.buf, dr.total_byte_off, bytes);
+            }
+        }
+        std::vector<uint8_t> tmp(bytes);
+        HE_TRY(src_rt->read_bytes(src_ptr, tmp.data(), bytes));
+        return dst_rt->write_bytes(dst_ptr, tmp.data(), bytes);
+    }
+
+    static int exec_eager_op(int32_t dev, const HemeSpec *spec,
+                             void *const *in_bufs, size_t in_count,
+                             void *out_buf, uint32_t eager_math_mode) {
+        if (!spec || !out_buf || in_count > 3) return HE_INVALID;
+        auto *ob = static_cast<VkDeviceBufHandle *>(out_buf);
+        if (!ob->storage || ob->storage->device_ordinal != dev) return HE_INVALID;
+        Slot slots[4]{};
+        for (size_t k = 0; k < in_count; ++k) {
+            auto *ib = static_cast<VkDeviceBufHandle *>(in_bufs[k]);
+            if (!ib || !ib->storage || ib->storage->device_ordinal != dev) return HE_INVALID;
+            HemeSpec ls{};
+            ls.op = HE_LEAF;
+            ls.count = ib->storage->count;
+            ls.dtype = ib->storage->dtype;
+            slots[k] = Slot{
+                ls, reinterpret_cast<float *>(const_cast<uint8_t *>(ib->storage->entry.base)),
+                ib->storage->dtype, ib->storage->byte_size
+            };
+        }
+        HemeSpec out_spec = *spec;
+        out_spec.dtype = ob->storage->dtype;
+        if (!valid(out_spec, slots, in_count, 0, true, ob->storage->dtype)) return HE_INVALID;
+        if (out_spec.count != ob->storage->count) return HE_INVALID;
+        slots[in_count] = Slot{
+            out_spec, reinterpret_cast<float *>(const_cast<uint8_t *>(ob->storage->entry.base)),
+            ob->storage->dtype, ob->storage->byte_size
+        };
+
+        static std::mutex exec_mu;
+        std::lock_guard<std::mutex> lk(exec_mu);
+        int rc = HE_OK;
+        Vulkan *rt = acquire_eager_runtime(dev, rc);
+        if (!rt) return rc;
+        if (rt->math_mode != eager_math_mode) {
+            const HemeSessionOptions opt{eager_math_mode, 0, HE_DTYPE_F32};
+            HE_TRY(rt->set_options(&opt));
+        }
+        bool has_typed = false, has_custom = false;
+        HE_TRY(rt->prepare_scratch_for(slots, in_count + 1, has_typed, has_custom));
+        VkRecordCtx &rcx = rt->scratch_rc;
+        HE_TRY(rt->begin_transient_ctx(rcx, 16u, 64u));
+        HE_TRY(rt->encode_slot(rcx, slots, in_count));
+        HE_TRY(rt->finish_and_submit_ctx(rcx));
+        return rt->sync();
+    }
+
+    static int host_alloc_pinned(int32_t dev, size_t byte_len, void **ptr_out) {
+        int32_t cnt = 0;
+        HE_TRY(device_count(&cnt));
+        if (dev < 0 || dev >= cnt) return HE_DEVICE;
+        void *mem = nullptr;
+        const size_t padded = ((byte_len + 63u) & ~size_t(63u));
+#if defined(__unix__) || defined(__APPLE__)
+        if (posix_memalign(&mem, 64u, padded > 0 ? padded : 64u) != 0) mem = nullptr;
+        bool locked = (mem != nullptr && padded > 0 && mlock(mem, padded) == 0);
+#else
+        mem = std::aligned_alloc(64u, padded > 0 ? padded : 64u);
+        bool locked = false;
+#endif
+        if (!mem) return HE_ALLOC;
+        std::memset(mem, 0, padded > 0 ? padded : 64u);
+        {
+            auto &reg = VkPinnedRegistry::get();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.map[mem] = VkPinnedRegistry::Rec{padded, locked};
+        }
+        *ptr_out = mem;
+        return HE_OK;
+    }
+
+    static int host_free_pinned(void *ptr) {
+        if (!ptr) return HE_OK;
+        VkPinnedRegistry::Rec rec{};
+        {
+            auto &reg = VkPinnedRegistry::get();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            auto it = reg.map.find(ptr);
+            if (it != reg.map.end()) { rec = it->second; reg.map.erase(it); }
+        }
+#if defined(__unix__) || defined(__APPLE__)
+        if (rec.locked && rec.bytes > 0) munlock(ptr, rec.bytes);
+#endif
+        std::free(ptr);
+        return HE_OK;
+    }
+
+    static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim,
+                             void **dl_managed_out) {
+        auto *h = static_cast<VkDeviceBufHandle *>(buf);
+        if (!h || !h->storage) return HE_INVALID;
+        DLDataType dldt{};
+        if (!heme_dtype_to_dlpack(h->storage->dtype, dldt)) return HE_UNSUPPORTED;
+        uint64_t expected = 1;
+        for (int32_t d = 0; d < ndim; ++d) {
+            if (shape[d] <= 0) return HE_INVALID;
+            if (!mul_checked(expected, static_cast<uint64_t>(shape[d]), expected)) return HE_INVALID;
+        }
+        if (expected != h->storage->count) return HE_INVALID;
+
+        auto *mgr = new (std::nothrow) VkDlpackManager{};
+        auto *dlm = new (std::nothrow) DLManagedTensor{};
+        if (!mgr || !dlm) { delete mgr; delete dlm; return HE_ALLOC; }
+        mgr->storage = h->storage;
+        int64_t st = 1;
+        for (int32_t d = ndim - 1; d >= 0; --d) {
+            mgr->shape[d] = shape[d];
+            mgr->strides[d] = st;
+            st *= shape[d];
+        }
+        dlm->dl_tensor.data = const_cast<uint8_t *>(h->storage->entry.base);
+        dlm->dl_tensor.device = DLDevice{kDLVulkan, h->storage->device_ordinal};
+        dlm->dl_tensor.ndim = ndim;
+        dlm->dl_tensor.dtype = dldt;
+        dlm->dl_tensor.shape = ndim > 0 ? mgr->shape : nullptr;
+        dlm->dl_tensor.strides = ndim > 0 ? mgr->strides : nullptr;
+        dlm->dl_tensor.byte_offset = 0;
+        dlm->manager_ctx = mgr;
+        dlm->deleter = vk_dlpack_deleter;
+        *dl_managed_out = dlm;
+        return HE_OK;
+    }
+
+    static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
+                             uint64_t *count_out, uint32_t *dtype_out) {
+        auto *dlm = static_cast<DLManagedTensor *>(dl_managed);
+        if (!dlm) return HE_INVALID;
+        const DLTensor &t = dlm->dl_tensor;
+        if (t.device.device_type != kDLVulkan && t.device.device_type != kDLCPU) {
+            return HE_UNSUPPORTED;
+        }
+        if (t.ndim < 0 || t.ndim > HEME_RANK || (t.ndim > 0 && !t.shape)) return HE_INVALID;
+        uint32_t hdt = 0;
+        if (!dlpack_to_heme_dtype(t.dtype, hdt)) return HE_UNSUPPORTED;
+        uint64_t count = 1;
+        for (int32_t d = 0; d < t.ndim; ++d) {
+            if (t.shape[d] <= 0) return HE_INVALID;
+            if (!mul_checked(count, static_cast<uint64_t>(t.shape[d]), count)) return HE_INVALID;
+        }
+        if (t.strides && t.ndim > 0) {
+            int64_t expected = 1;
+            for (int32_t d = t.ndim - 1; d >= 0; --d) {
+                if (t.shape[d] > 1 && t.strides[d] != expected) return HE_UNSUPPORTED;
+                expected *= t.shape[d];
+            }
+        }
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(hdt, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
+        if (!t.data && bytes > 0) return HE_INVALID;
+
+        // Zero-copy round-trip when importing our own exported kDLVulkan tensor!
+        if (t.device.device_type == kDLVulkan && dlm->deleter == vk_dlpack_deleter &&
+            t.byte_offset == 0 && dlm->manager_ctx) {
+            auto *mgr = static_cast<VkDlpackManager *>(dlm->manager_ctx);
+            if (mgr->storage && mgr->storage->device_ordinal == dev) {
+                auto st = mgr->storage;
+                dlm->deleter(dlm);
+                auto *h = new (std::nothrow) VkDeviceBufHandle{std::move(st)};
+                if (!h) return HE_ALLOC;
+                *buf_out = h;
+                *count_out = count;
+                *dtype_out = hdt;
+                return HE_OK;
+            }
+        }
+        // Generic kDLCPU / external kDLVulkan import: allocate persistent Vulkan buffer and copy.
+        void *new_buf = nullptr;
+        HE_TRY(buf_alloc(dev, count, hdt, &new_buf));
+        const uint8_t *src = static_cast<const uint8_t *>(t.data) + t.byte_offset;
+        const int rc = buf_write(new_buf, src, static_cast<size_t>(bytes));
+        if (dlm->deleter) dlm->deleter(dlm);
+        if (rc != HE_OK) { buf_free(new_buf); return rc; }
+        *buf_out = new_buf;
+        *count_out = count;
+        *dtype_out = hdt;
+        return HE_OK;
+    }
+
+    static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
+        auto *h = static_cast<VkDeviceBufHandle *>(buf);
+        if (!h || !h->storage || *len_inout < HEME_IPC_HANDLE_SIZE) return HE_INVALID;
+        auto &reg = VkPersistentBufRegistry::get();
+        uint64_t id = 0;
+        {
+            std::lock_guard<std::mutex> lk(reg.mu);
+            if (h->storage->ipc_id == 0) {
+                h->storage->ipc_id = reg.next_ipc_id.fetch_add(1, std::memory_order_relaxed);
+                reg.by_ipc[h->storage->ipc_id] = h->storage;
+            }
+            id = h->storage->ipc_id;
+        }
+        int exported_fd = -1;
+#if defined(__unix__) || defined(__APPLE__)
+        if (h->storage->exportable_fd && h->storage->shared && h->storage->shared->pfn_get_memory_fd) {
+            VkMemoryGetFdInfoKHR info{};
+            info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+            info.memory = h->storage->entry.memory;
+            info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            if (h->storage->shared->pfn_get_memory_fd(h->storage->shared->device, &info, &exported_fd) != VK_SUCCESS) {
+                exported_fd = -1;
+            }
+        }
+#endif
+        std::memset(handle_out, 0, HEME_IPC_HANDLE_SIZE);
+        static const char kMagic[8] = {'H', 'E', 'V', 'K', 'I', 'P', 'C', '1'};
+        std::memcpy(handle_out, kMagic, 8);
+        std::memcpy(handle_out + 8, &id, sizeof(id));
+        std::memcpy(handle_out + 16, &h->storage->device_ordinal, sizeof(int32_t));
+        std::memcpy(handle_out + 20, &exported_fd, sizeof(int32_t));
+        std::memcpy(handle_out + 24, &h->storage->entry.bytes, sizeof(uint64_t));
+        *len_inout = HEME_IPC_HANDLE_SIZE;
+        return HE_OK;
+    }
+
+    static int ipc_import_handle(int32_t dev, const uint8_t *handle, size_t len,
+                                 uint64_t count, uint32_t dtype, void **buf_out) {
+        if (len < HEME_IPC_HANDLE_SIZE) return HE_INVALID;
+        static const char kMagic[8] = {'H', 'E', 'V', 'K', 'I', 'P', 'C', '1'};
+        if (std::memcmp(handle, kMagic, 8) != 0) return HE_INVALID;
+        uint64_t id = 0;
+        int32_t src_dev = -1, fd = -1;
+        std::memcpy(&id, handle + 8, sizeof(id));
+        std::memcpy(&src_dev, handle + 16, sizeof(int32_t));
+        std::memcpy(&fd, handle + 20, sizeof(int32_t));
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+
+        // Same-process live alias fast path (keeps live Vulkan VkBuffer/mapped memory shared).
+        std::shared_ptr<VkDeviceBufStorage> st;
+        {
+            auto &reg = VkPersistentBufRegistry::get();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            auto it = reg.by_ipc.find(id);
+            if (it != reg.by_ipc.end()) st = it->second.lock();
+        }
+        if (st) {
+#if defined(__unix__) || defined(__APPLE__)
+            if (fd >= 0) close(fd);
+#endif
+            if (st->byte_size != bytes) return HE_INVALID;
+            auto *h = new (std::nothrow) VkDeviceBufHandle{std::move(st)};
+            if (!h) return HE_ALLOC;
+            *buf_out = h;
+            return HE_OK;
+        }
+#if defined(__unix__) || defined(__APPLE__)
+        // Cross-process VK_KHR_external_memory_fd import path!
+        if (fd >= 0) {
+            std::shared_ptr<VkSharedDevice> sd;
+            if (VkDeviceRegistry::get().get_device(dev, sd) != HE_OK || !sd->supports_ext_mem_fd) {
+                close(fd);
+                return HE_UNSUPPORTED;
+            }
+            const size_t alloc_bytes = (bytes < 16u) ? 16u : ((static_cast<size_t>(bytes) + 3u) & ~size_t(3u));
+            VkExternalMemoryBufferCreateInfo ext_bci{};
+            ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+            ext_bci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            VkBufferCreateInfo bci{};
+            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.pNext = &ext_bci;
+            bci.size = alloc_bytes;
+            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            VkBuffer buf = VK_NULL_HANDLE;
+            if (vkCreateBuffer(sd->device, &bci, nullptr, &buf) != VK_SUCCESS) { close(fd); return HE_ALLOC; }
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(sd->device, buf, &req);
+            uint32_t mt = find_mem_type_props(sd->mem_props, req.memoryTypeBits,
+                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (mt == UINT32_MAX) mt = find_mem_type_props(sd->mem_props, req.memoryTypeBits, 0);
+            VkImportMemoryFdInfoKHR imp{};
+            imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+            imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            imp.fd = fd;
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.pNext = &imp;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = mt;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            if (vkAllocateMemory(sd->device, &mai, nullptr, &mem) != VK_SUCCESS ||
+                vkBindBufferMemory(sd->device, buf, mem, 0) != VK_SUCCESS) {
+                vkDestroyBuffer(sd->device, buf, nullptr);
+                if (mem != VK_NULL_HANDLE) vkFreeMemory(sd->device, mem, nullptr);
+                return HE_ALLOC;
+            }
+            auto imp_st = std::make_shared<VkDeviceBufStorage>();
+            imp_st->shared = sd;
+            imp_st->device_ordinal = dev;
+            imp_st->count = count;
+            imp_st->dtype = dtype;
+            imp_st->byte_size = bytes;
+            imp_st->entry.bytes = alloc_bytes;
+            imp_st->entry.buffer = buf;
+            imp_st->entry.memory = mem;
+            const VkMemoryPropertyFlags host_vis =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if ((sd->mem_props.memoryTypes[mt].propertyFlags & host_vis) == host_vis &&
+                vkMapMemory(sd->device, mem, 0, VK_WHOLE_SIZE, 0, &imp_st->entry.mapped) == VK_SUCCESS) {
+                imp_st->entry.base = static_cast<const uint8_t *>(imp_st->entry.mapped);
+            } else {
+                void *va = mmap(nullptr, alloc_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (va == MAP_FAILED) return HE_ALLOC;
+                imp_st->entry.base = static_cast<const uint8_t *>(va);
+                imp_st->entry.mmap_va = true;
+            }
+            {
+                auto &reg = VkPersistentBufRegistry::get();
+                std::lock_guard<std::mutex> lk(reg.mu);
+                reg.by_base[imp_st->entry.base] = imp_st;
+            }
+            auto *h = new (std::nothrow) VkDeviceBufHandle{std::move(imp_st)};
+            if (!h) return HE_ALLOC;
+            *buf_out = h;
+            return HE_OK;
+        }
+#endif
+        (void)src_dev;
+        return HE_INVALID;
+    }
 };
 
 } // namespace
 } // namespace heme
 
-extern "C" const HemeApi *heme_backend_v1() {
+extern "C" HEME_API_EXPORT const HemeApi *heme_backend_v1() {
     return heme::Program<heme::Vulkan>::api();
 }

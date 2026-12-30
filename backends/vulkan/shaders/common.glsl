@@ -73,6 +73,8 @@ const uint OP_QMATMUL       = 91u;
 const uint OP_CONV3D        = 92u;
 const uint OP_GROUPED_GEMM  = 93u;
 const uint OP_PAGED_ATTN    = 94u;
+const uint OP_FLASH_ATTN_VARLEN = 96u;
+const uint OP_EXACT_INT     = 97u;
 
 // Fused shader sub-opcodes (fused.comp & optimizer.comp).
 const uint FUSED_LAYERNORM_FWD      = 1u;
@@ -88,6 +90,12 @@ const uint FUSED_RMSNORM_BWD_DX     = 10u;
 const uint FUSED_SOFTMAX_BWD        = 11u;
 const uint FUSED_TRANSPOSE          = 12u;
 const uint FUSED_NORM_BWD_DGB       = 13u;
+const uint FUSED_CROSS_ENTROPY_ROWS = 14u;
+const uint FUSED_BIAS_PERMUTE_0213  = 15u;
+const uint FUSED_MSE_FWD_BWD        = 16u;
+const uint FUSED_RELU_BWD           = 17u;
+const uint FUSED_FLAT_PAIR          = 18u;
+const uint FUSED_MLP2_TRAIN         = 19u;
 
 // GEMM activation epilogue codes (packed in sp.aux bits 4..7).
 const uint GEMM_ACT_NONE    = 0u;
@@ -135,6 +143,11 @@ const uint DTYPE_BOOL       = 9u;
 const uint DTYPE_Q4_NF4     = 10u;
 const uint DTYPE_Q4_0       = 11u;
 const uint DTYPE_Q8_0       = 12u;
+const uint DTYPE_F64        = 13u;
+const uint DTYPE_I16        = 14u;
+const uint DTYPE_U16        = 15u;
+const uint DTYPE_U32        = 16u;
+const uint DTYPE_U64        = 17u;
 
 // Quantization kinds mirroring HemeQuantKind in cuda/api.h.
 const uint QUANT_W4A16_INT4 = 0u;
@@ -458,6 +471,116 @@ int sign_extend_i8(uint b) {
     return (u >= 128u) ? (int(u) - 256) : int(u);
 }
 
+int sign_extend_i16(uint h) {
+    uint u = h & 0xffffu;
+    return (u >= 32768u) ? (int(u) - 65536) : int(u);
+}
+
+bool f64_bits_isfinite(uvec2 bits) {
+    return (bits.y & 0x7ff00000u) != 0x7ff00000u;
+}
+
+float f64_bits_to_f32(uvec2 bits) {
+    uint sign = bits.y & 0x80000000u;
+    uint exp64 = (bits.y >> 20u) & 0x7ffu;
+    uint m_hi = bits.y & 0x000fffffu;
+    uint m_lo = bits.x;
+    if (exp64 == 0x7ffu) {
+        if (m_hi == 0u && m_lo == 0u) return uintBitsToFloat(sign | 0x7f800000u);
+        return uintBitsToFloat(sign | 0x7fc00000u);
+    }
+    if (exp64 == 0u) return uintBitsToFloat(sign);
+    int exp32 = int(exp64) - 1023 + 127;
+    if (exp32 >= 255) return uintBitsToFloat(sign | 0x7f800000u);
+    if (exp32 <= 0) return uintBitsToFloat(sign);
+    uint mant23 = (m_hi << 3u) | (m_lo >> 29u);
+    uint rem = m_lo & 0x1fffffffu;
+    if (rem > 0x10000000u || (rem == 0x10000000u && (mant23 & 1u) != 0u)) {
+        ++mant23;
+        if (mant23 >= 0x00800000u) {
+            mant23 = 0u;
+            ++exp32;
+            if (exp32 >= 255) return uintBitsToFloat(sign | 0x7f800000u);
+        }
+    }
+    return uintBitsToFloat(sign | (uint(exp32) << 23u) | (mant23 & 0x007fffffu));
+}
+
+uvec2 f32_to_f64_bits(float x) {
+    uint b = floatBitsToUint(x);
+    uint sign = b & 0x80000000u;
+    uint exp32 = (b >> 23u) & 0xffu;
+    uint mant = b & 0x007fffffu;
+    if (exp32 == 0xffu) {
+        if (mant == 0u) return uvec2(0u, sign | 0x7ff00000u);
+        return uvec2(0u, sign | 0x7ff80000u | (mant >> 3u));
+    }
+    if (exp32 == 0u) {
+        if (mant == 0u) return uvec2(0u, sign);
+        int e = -126;
+        uint m = mant;
+        while ((m & 0x00800000u) == 0u) { m <<= 1u; --e; }
+        m &= 0x007fffffu;
+        uint exp64 = uint(e + 1023);
+        return uvec2(m << 29u, sign | (exp64 << 20u) | (m >> 3u));
+    }
+    uint exp64 = exp32 + 896u;
+    return uvec2(mant << 29u, sign | (exp64 << 20u) | (mant >> 3u));
+}
+
+float u64_to_f32(uvec2 v) {
+    return float(v.y) * 4294967296.0 + float(v.x);
+}
+
+uvec2 f32_to_u64(float x) {
+    if (!heme_isfinite(x) || x <= 0.0) return uvec2(0u, 0u);
+    float hi_f = floor(x * 2.3283064365386963e-10);
+    uint hi = uint(hi_f);
+    uint lo = uint(x - float(hi) * 4294967296.0);
+    return uvec2(lo, hi);
+}
+
+uvec2 i64_neg(uvec2 v) {
+    uint lo = (~v.x) + 1u;
+    uint hi = (~v.y) + ((lo == 0u) ? 1u : 0u);
+    return uvec2(lo, hi);
+}
+
+bool i64_lt(uvec2 a, uvec2 b) {
+    int ah = int(a.y);
+    int bh = int(b.y);
+    return (ah < bh) || (ah == bh && a.x < b.x);
+}
+
+uvec2 i64_div(uvec2 a, uvec2 b) {
+    if (b.x == 0u && b.y == 0u) return uvec2(0u, 0u);
+    bool na = (a.y & 0x80000000u) != 0u;
+    bool nb = (b.y & 0x80000000u) != 0u;
+    uvec2 ua = na ? i64_neg(a) : a;
+    uvec2 ub = nb ? i64_neg(b) : b;
+    uvec2 q, r;
+    u64_divmod(ua, ub, q, r);
+    return (na != nb) ? i64_neg(q) : q;
+}
+
+float philox_uniform(uvec2 seed, uvec2 subseq, uvec2 index) {
+    uint c0 = index.x;
+    uint c1 = index.y ^ subseq.x;
+    uint k0 = seed.x;
+    uint k1 = seed.y ^ subseq.y;
+    const uint M0 = 0xD256D193u;
+    const uint W0 = 0x9E3779B9u;
+    for (int round = 0; round < 10; ++round) {
+        uint hi, lo;
+        umulExtended(M0, c0, hi, lo);
+        c0 = hi ^ k0 ^ c1;
+        c1 = lo;
+        k0 += W0;
+    }
+    uint r = c0 ^ k1;
+    return float(r >> 8u) * 5.9604644775390625e-8;
+}
+
 uint encode_u8_from_f32(uint dt, float v) {
     if (dt == DTYPE_F8_E4M3) return f32_to_f8_e4m3_rne(v);
     if (dt == DTYPE_F8_E5M2) return f32_to_f8_e5m2_rne(v);
@@ -468,7 +591,10 @@ uint encode_u8_from_f32(uint dt, float v) {
 }
 
 uint encode_u16_from_f32(uint dt, float v) {
-    return (dt == DTYPE_F16) ? f32_to_f16_rne(v) : f32_to_bf16_rne(v);
+    if (dt == DTYPE_F16) return f32_to_f16_rne(v);
+    if (dt == DTYPE_BF16) return f32_to_bf16_rne(v);
+    if (dt == DTYPE_I16) return uint(int(v)) & 0xffffu;
+    return uint(v) & 0xffffu;
 }
 
 // --- Double-Single (48-bit mantissa) compensated arithmetic with NoContraction (`precise`) ---

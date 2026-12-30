@@ -12,22 +12,28 @@
 //     LayerNorm/RMSNorm/Softmax, SwiGLU/Residual+Norm fusions, and Metal 3 Tier-2
 //     `gpuAddress` multi-tensor Adam/AdamW/SGD & whole-graph MLP2 trainer
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
+#include "../common/dlpack_util.hpp"
 #include "../common/engine.hpp"
 #include "../common/host_comm.hpp"
 #include "../common/patterns.hpp"
 #include "metal_kernels.inc"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -93,6 +99,120 @@ struct FiniteTypedParams {
     uint32_t dtype;
     uint32_t pad;
 };
+
+struct TypedIntParams {
+    HemeSpec spec;
+    uint32_t a_dtype;
+    uint32_t b_dtype;
+    uint32_t c_dtype;
+    uint32_t out_dtype;
+    uint32_t flags;
+    uint32_t pad;
+};
+
+struct FlashVarlenParams {
+    uint32_t num_seqs;
+    uint32_t max_seqlen_q;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t Dh;
+    uint32_t total_q;
+    uint32_t total_k;
+    uint32_t window_size;
+    uint32_t causal;
+    float scale;
+    uint32_t q_dtype;
+    uint32_t kv_dtype;
+    uint32_t cu_dtype;
+    uint32_t out_dtype;
+};
+
+struct CrossEntropyRowsParams {
+    uint64_t rows;
+    uint64_t cols;
+    uint32_t write_log_probs;
+    uint32_t pad;
+};
+
+static_assert(sizeof(TypedIntParams) == sizeof(HemeSpec) + 24, "TypedIntParams layout mismatch");
+static_assert(sizeof(FlashVarlenParams) == 56, "FlashVarlenParams layout mismatch");
+static_assert(sizeof(CrossEntropyRowsParams) == 24, "CrossEntropyRowsParams layout mismatch");
+
+inline bool is_metal_int_dtype(uint32_t dt) {
+    return dt == HE_DTYPE_I8 || dt == HE_DTYPE_U8 || dt == HE_DTYPE_I16 || dt == HE_DTYPE_U16 ||
+           dt == HE_DTYPE_I32 || dt == HE_DTYPE_U32 || dt == HE_DTYPE_I64 || dt == HE_DTYPE_U64 ||
+           dt == HE_DTYPE_BOOL;
+}
+
+// Persistent device buffer handle & global registry (also resolves slot_alias_buf pointers!).
+struct MetalDeviceBuf {
+    id<MTLBuffer> buf = nil;
+    void *contents = nullptr;
+    int32_t device = 0;
+    uint64_t count = 0;
+    uint32_t dtype = HE_DTYPE_F32;
+    uint64_t byte_size = 0;
+    IOSurfaceRef iosurface = nullptr;
+    uint32_t iosurface_id = 0;
+    bool owns_storage = true;
+};
+
+struct MetalDeviceBufRegistry {
+    std::mutex mu;
+    std::vector<MetalDeviceBuf *> entries;
+
+    static MetalDeviceBufRegistry &instance() {
+        static MetalDeviceBufRegistry reg;
+        return reg;
+    }
+
+    void add(MetalDeviceBuf *b) {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.push_back(b);
+    }
+
+    void remove(MetalDeviceBuf *b) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (*it == b) { entries.erase(it); return; }
+        }
+    }
+
+    bool resolve(const void *ptr, id<MTLBuffer> __strong &out_buf, NSUInteger &out_off) {
+        std::lock_guard<std::mutex> lk(mu);
+        const auto *p = static_cast<const uint8_t *>(ptr);
+        for (MetalDeviceBuf *b : entries) {
+            if (!b || !b->contents || !b->buf) continue;
+            const auto *base = static_cast<const uint8_t *>(b->contents);
+            const size_t len = static_cast<size_t>(b->buf.length);
+            if (p >= base && static_cast<size_t>(p - base) < len) {
+                out_buf = b->buf;
+                out_off = static_cast<NSUInteger>(p - base);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct MetalStream {
+    id<MTLCommandQueue> queue = nil;
+    id<MTLCommandBuffer> last_cmd = nil;
+    int32_t device = 0;
+};
+
+struct MetalEvent {
+    id<MTLSharedEvent> event = nil;
+    std::atomic<uint64_t> value{0};
+    int32_t device = 0;
+};
+
+struct MetalIpcPayload {
+    uint32_t magic;
+    uint32_t surface_id;
+    uint64_t byte_size;
+};
+constexpr uint32_t kMetalIpcMagic = 0x484D544Cu; // 'HMTL'
 
 struct GemmParams {
     uint32_t M;
@@ -438,6 +558,7 @@ struct MetalScheduleState {
     bool training;
     bool elide_dead;
     uint64_t objective;
+    bool pool_active;
 
     std::vector<uint64_t> eff_a;
     std::vector<uint64_t> eff_b;
@@ -454,11 +575,35 @@ struct MetalScheduleState {
     std::vector<int> flash_bwd_match_idx;
     std::vector<FlashAttnBwdMatch> flash_bwd_matches;
 
+    static bool ranges_overlap(const Slot &a, const Slot &b) {
+        if (!a.raw() || !b.raw() || a.byte_size == 0 || b.byte_size == 0) return false;
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a.raw());
+        const uintptr_t a1 = a0 + static_cast<uintptr_t>(a.byte_size);
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(b.raw());
+        const uintptr_t b1 = b0 + static_cast<uintptr_t>(b.byte_size);
+        return a0 < b1 && b0 < a1;
+    }
+
+    bool pool_slots_safe(std::initializer_list<uint64_t> reads,
+                         std::initializer_list<uint64_t> writes) const {
+        if (!pool_active) return true;
+        for (uint64_t w : writes) {
+            if (w >= count) continue;
+            for (uint64_t r : reads) {
+                if (r < count && ranges_overlap(slots[w], slots[r])) return false;
+            }
+            for (uint64_t w2 : writes) {
+                if (w2 != w && w2 < count && ranges_overlap(slots[w], slots[w2])) return false;
+            }
+        }
+        return true;
+    }
+
     MetalScheduleState(const Slot *slots_, uint64_t count_, bool training_, bool elide_dead_,
                        const Update *updates, size_t changes, uint64_t objective_,
-                       bool full_fusion)
+                       bool full_fusion, bool pool_active_ = false)
         : slots(slots_), count(count_), training(training_), elide_dead(elide_dead_),
-          objective(objective_), eff_a(count_, 0), eff_b(count_, 0), eff_c(count_, 0),
+          objective(objective_), pool_active(pool_active_), eff_a(count_, 0), eff_b(count_, 0), eff_c(count_, 0),
           last_user(count_, 0), use_count(count_, 0), is_update_src(count_, 0),
           checked(count_, 0), elide_transpose(count_, 0), elide_op(count_, 0),
           elided_slots(count_, 0), flash_match_idx(count_, -1), flash_bwd_match_idx(count_, -1) {
@@ -1455,6 +1600,11 @@ struct CompiledMetalPlan {
     std::vector<id<MTLResource> __unsafe_unretained> use_ro_res;
     std::vector<id<MTLResource> __unsafe_unretained> use_rw_res;
     std::vector<CompiledStep> steps;
+    // GPU Indirect Command Buffer (ICB) replay cache (Apple7+ pure-compute plans).
+    id<MTLIndirectCommandBuffer> icb = nil;
+    id<MTLBuffer> icb_param_buf = nil;
+    NSUInteger icb_count = 0;
+    std::vector<id<MTLResource> __unsafe_unretained> icb_res;
 
     void retain_buf(id<MTLBuffer> buf) {
         if (!buf) return;
@@ -1493,12 +1643,16 @@ struct CompiledMetalPlan {
 };
 
 struct Metal {
+    static constexpr bool supports_typed_objective = true;
+
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> library = nil;
     int32_t device_ordinal = -1;
     bool has_simdgroup_matrix = false;
     bool has_gpu_addr = false;
+    bool has_icb = false;
+    bool has_bf16_metal31 = false;
 
     // Core compute pipelines.
     id<MTLComputePipelineState> pso_unary = nil;
@@ -1578,12 +1732,24 @@ struct Metal {
     id<MTLComputePipelineState> pso_flash_bwd_dq_d256 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d64 = nil;
+    id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d128 = nil;
+    id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d256 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d128 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d256 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d64 = nil;
+    id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d128 = nil;
+    id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d256 = nil;
+    id<MTLComputePipelineState> pso_flash_varlen = nil;
+    id<MTLComputePipelineState> pso_cross_entropy_rows = nil;
+    id<MTLComputePipelineState> pso_typed_int_unary = nil;
+    id<MTLComputePipelineState> pso_typed_int_binary = nil;
+    id<MTLComputePipelineState> pso_typed_int_select = nil;
+    id<MTLComputePipelineState> pso_typed_int_reduce = nil;
+    id<MTLComputePipelineState> pso_typed_int_gather = nil;
+    id<MTLComputePipelineState> pso_typed_int_matmul = nil;
     id<MTLComputePipelineState> pso_layernorm_fwd_warp = nil;
     id<MTLComputePipelineState> pso_layernorm_fwd_block = nil;
     id<MTLComputePipelineState> pso_layernorm_fwd = nil;
@@ -1697,13 +1863,29 @@ struct Metal {
 
     // --- Lifecycle and pipeline setup ---
 
-    id<MTLComputePipelineState> make_pipeline(NSString *name) {
-        id<MTLFunction> fn = [library newFunctionWithName:name];
+    id<MTLComputePipelineState> make_pipeline_fn(id<MTLFunction> fn) {
         if (!fn) return nil;
         NSError *err = nil;
+        if (has_icb) {
+            MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = fn;
+            desc.supportIndirectCommandBuffers = YES;
+            id<MTLComputePipelineState> pso =
+                [device newComputePipelineStateWithDescriptor:desc
+                                                      options:MTLPipelineOptionNone
+                                                   reflection:nil
+                                                        error:&err];
+            if (pso && !err) return pso;
+            err = nil;
+        }
         id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
         if (!pso || err) return nil;
         return pso;
+    }
+
+    id<MTLComputePipelineState> make_pipeline(NSString *name) {
+        id<MTLFunction> fn = [library newFunctionWithName:name];
+        return make_pipeline_fn(fn);
     }
 
     id<MTLComputePipelineState> get_gemm_pso(const GemmPsoKey &key) {
@@ -1717,6 +1899,8 @@ struct Metal {
                 case 2: fn_name = @"gemm_sg_f16_64_kernel"; break;
                 case 3: fn_name = @"gemm_sg_32_splitk_kernel"; break;
                 case 4: fn_name = @"gemv_sg_kernel"; break;
+                case 5: fn_name = @"gemm_sg_bf16_64_kernel"; break;
+                case 6: fn_name = @"gemm_sg_fp8_64_kernel"; break;
                 default: return nil;
             }
             MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new];
@@ -1738,8 +1922,8 @@ struct Metal {
             NSError *err = nil;
             id<MTLFunction> fn = [library newFunctionWithName:fn_name constantValues:fcv error:&err];
             if (!fn || err) return nil;
-            id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
-            if (!pso || err) return nil;
+            id<MTLComputePipelineState> pso = make_pipeline_fn(fn);
+            if (!pso) return nil;
             gemm_pso_cache.emplace(key, pso);
             return pso;
         }
@@ -1775,8 +1959,8 @@ struct Metal {
             NSError *err = nil;
             id<MTLFunction> fn = [library newFunctionWithName:fn_name constantValues:fcv error:&err];
             if (!fn || err) return nil;
-            id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
-            if (!pso || err) return nil;
+            id<MTLComputePipelineState> pso = make_pipeline_fn(fn);
+            if (!pso) return nil;
             elem_pso_cache.emplace(key, pso);
             return pso;
         }
@@ -1792,12 +1976,17 @@ struct Metal {
             if (!queue) return HE_DEVICE;
 
             has_simdgroup_matrix = [device supportsFamily:MTLGPUFamilyApple7] ? true : false;
+            has_icb = has_simdgroup_matrix;
             has_gpu_addr = false;
+            has_bf16_metal31 = false;
             if (@available(macOS 13.0, *)) {
                 if (device.argumentBuffersSupport == MTLArgumentBuffersTier2 &&
                     has_simdgroup_matrix) {
                     has_gpu_addr = true;
                 }
+            }
+            if (@available(macOS 14.0, *)) {
+                has_bf16_metal31 = has_simdgroup_matrix;
             }
 
             NSString *src = [NSString
@@ -1809,6 +1998,9 @@ struct Metal {
                 @"HEME_HAS_SIMDGROUP_MATRIX" : has_simdgroup_matrix ? @1 : @0,
                 @"HEME_HAS_GPU_ADDR" : has_gpu_addr ? @1 : @0,
             };
+            if (@available(macOS 14.0, *)) {
+                opts.languageVersion = MTLLanguageVersion3_1;
+            }
             if (@available(macOS 15.0, *)) {
                 opts.mathMode = MTLMathModeSafe;
                 opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
@@ -1932,6 +2124,14 @@ struct Metal {
                 {&pso_finite,                    @"finite_kernel"},
                 {&pso_finite_typed,              @"finite_typed_kernel"},
                 {&pso_pack_validation,           @"pack_validation_kernel"},
+                {&pso_flash_varlen,              @"flash_attn_varlen_kernel"},
+                {&pso_cross_entropy_rows,        @"cross_entropy_rows_kernel"},
+                {&pso_typed_int_unary,           @"typed_int_unary_kernel"},
+                {&pso_typed_int_binary,          @"typed_int_binary_kernel"},
+                {&pso_typed_int_select,          @"typed_int_select_kernel"},
+                {&pso_typed_int_reduce,          @"typed_int_reduce_kernel"},
+                {&pso_typed_int_gather,          @"typed_int_gather_kernel"},
+                {&pso_typed_int_matmul,          @"typed_int_matmul_kernel"},
             };
             for (const auto &e : entries) {
                 *e.dst = make_pipeline(e.name);
@@ -1954,8 +2154,12 @@ struct Metal {
                     {&pso_flash_fwd_sg_f16_d128, @"flash_attn_fwd_sg_f16_d128_kernel"},
                     {&pso_flash_bwd_dq_sg_d32,   @"flash_attn_bwd_dq_sg_d32_kernel"},
                     {&pso_flash_bwd_dq_sg_d64,   @"flash_attn_bwd_dq_sg_d64_kernel"},
+                    {&pso_flash_bwd_dq_sg_d128,  @"flash_attn_bwd_dq_sg_d128_kernel"},
+                    {&pso_flash_bwd_dq_sg_d256,  @"flash_attn_bwd_dq_sg_d256_kernel"},
                     {&pso_flash_bwd_dkv_sg_d32,  @"flash_attn_bwd_dkv_sg_d32_kernel"},
                     {&pso_flash_bwd_dkv_sg_d64,  @"flash_attn_bwd_dkv_sg_d64_kernel"},
+                    {&pso_flash_bwd_dkv_sg_d128, @"flash_attn_bwd_dkv_sg_d128_kernel"},
+                    {&pso_flash_bwd_dkv_sg_d256, @"flash_attn_bwd_dkv_sg_d256_kernel"},
                 };
                 for (const auto &e : sg_entries) {
                     *e.dst = make_pipeline(e.name);
@@ -2076,18 +2280,23 @@ struct Metal {
     void release(float *ptr) { release_bytes(static_cast<void *>(ptr)); }
 
     bool resolve(const void *ptr, id<MTLBuffer> __strong &out_buf, NSUInteger &out_off) const {
-        if (!ptr || buffers.empty()) return false;
-        const auto *p = static_cast<const uint8_t *>(ptr);
-        auto it = std::upper_bound(
-            buffers.begin(), buffers.end(), p,
-            [](const uint8_t *addr, const BufferEntry &e) { return addr < e.base; });
-        if (it == buffers.begin()) return false;
-        --it;
-        const size_t delta = static_cast<size_t>(p - it->base);
-        if (delta >= it->bytes) return false;
-        out_buf = it->buf;
-        out_off = static_cast<NSUInteger>(delta);
-        return true;
+        if (!ptr) return false;
+        if (!buffers.empty()) {
+            const auto *p = static_cast<const uint8_t *>(ptr);
+            auto it = std::upper_bound(
+                buffers.begin(), buffers.end(), p,
+                [](const uint8_t *addr, const BufferEntry &e) { return addr < e.base; });
+            if (it != buffers.begin()) {
+                --it;
+                const size_t delta = static_cast<size_t>(p - it->base);
+                if (delta < it->bytes) {
+                    out_buf = it->buf;
+                    out_off = static_cast<NSUInteger>(delta);
+                    return true;
+                }
+            }
+        }
+        return MetalDeviceBufRegistry::instance().resolve(ptr, out_buf, out_off);
     }
 
     bool resolve_gpu_addr(CompiledMetalPlan &plan, const void *ptr, bool writable,
@@ -2432,9 +2641,24 @@ struct Metal {
             (!native_f16_direct && a_dt == HE_DTYPE_F32 && b_dt == HE_DTYPE_F32 &&
              math_mode == HE_MATH_FP16 && packed_f16_ab_ok);
 
+        bool native_bf16_mps = false;
+#if defined(__MAC_14_0)
+        if (@available(macOS 14.0, *)) {
+            if (!native_f16_direct && a_dt == HE_DTYPE_BF16 && b_dt == HE_DTYPE_BF16 &&
+                (round_mode == 0u || round_mode == 2u) &&
+                packed_f16_ab_ok && (off_a & 3u) == 0u && (off_b & 3u) == 0u) {
+                native_bf16_mps = true;
+                dt_in = MPSDataTypeBFloat16;
+                elem_in = 2;
+            }
+        }
+#endif
+
         if (native_f16_direct) {
             dt_in = MPSDataTypeFloat16;
             elem_in = 2;
+        } else if (native_bf16_mps) {
+            // dt_in = MPSDataTypeBFloat16, elem_in = 2 (native macOS 14+ MPS BF16 GEMM!)
         } else if (cast_f32_to_f16_mps) {
             emit_cast_buf(plan, HE_DTYPE_F32, HE_DTYPE_F16, a_count, buf_a, off_a, gemm_scratch_a, 0);
             emit_cast_buf(plan, HE_DTYPE_F32, HE_DTYPE_F16, b_count, buf_b, off_b, gemm_scratch_b, 0);
@@ -2475,6 +2699,16 @@ struct Metal {
             dt_out = MPSDataTypeFloat32; elem_out = sizeof(float);
         } else if (out_dt == HE_DTYPE_F16 && dt_in == MPSDataTypeFloat16 && packed_f16_out_ok) {
             dt_out = MPSDataTypeFloat16; elem_out = 2;
+#if defined(__MAC_14_0)
+        } else if (out_dt == HE_DTYPE_BF16 && native_bf16_mps && packed_f16_out_ok) {
+            if (@available(macOS 14.0, *)) {
+                dt_out = MPSDataTypeBFloat16; elem_out = 2;
+            } else {
+                mps_out = gemm_scratch_out; mps_off_out = 0;
+                dt_out = MPSDataTypeFloat32; elem_out = sizeof(float);
+                post_cast_out = true;
+            }
+#endif
         } else {
             mps_out = gemm_scratch_out; mps_off_out = 0;
             dt_out = MPSDataTypeFloat32; elem_out = sizeof(float);
@@ -2573,6 +2807,21 @@ struct Metal {
         const uint32_t out_dt = slot_out.dtype;
         const uint32_t round_mode = current_round_mode();
 
+        // Exact native integer matmul (zero F32 truncation for I64/U64/I32/U32/I16/U16/I8/U8!).
+        if (epi == kEpiNone && is_metal_int_dtype(a_dt) && is_metal_int_dtype(b_dt) &&
+            is_metal_int_dtype(out_dt)) {
+            TypedIntParams tp{};
+            tp.spec = s;
+            tp.a_dtype = a_dt;
+            tp.b_dtype = b_dt;
+            tp.c_dtype = HE_DTYPE_F32;
+            tp.out_dtype = out_dt;
+            tp.flags = (trans_a ? 1u : 0u) | (trans_b ? 2u : 0u);
+            BufBinding b_int[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+            add_compute_1d(plan, pso_typed_int_matmul, b_int, 3, &tp, sizeof(tp), 3, s.count);
+            return HE_OK;
+        }
+
         // Flatten SharedRight (e.g. [B, T, K] @ [K, N]) into single [B*T, K] @ [K, N].
         uint64_t eff_m = m;
         uint64_t eff_b = batches;
@@ -2650,6 +2899,53 @@ struct Metal {
                         add_compute_1d(plan, pso_gemm_splitk_reduce, b2, 3, &gp2, sizeof(gp2), 3, eff_m * n);
                         return HE_OK;
                     }
+                }
+            }
+
+            // Regime 2b: Direct FP8 dequant-in-register simdgroup GEMM (zero full-buffer FP32 cast!).
+            const bool is_fp8_gemm =
+                (a_dt == HE_DTYPE_F8_E4M3 || a_dt == HE_DTYPE_F8_E5M2 ||
+                 b_dt == HE_DTYPE_F8_E4M3 || b_dt == HE_DTYPE_F8_E5M2 ||
+                 round_mode == 3u || round_mode == 4u);
+            if (is_fp8_gemm) {
+                const GemmPsoKey pk{6, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
+                                    static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
+                                    static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt),
+                                    static_cast<uint8_t>(round_mode)};
+                if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
+                    GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
+                                  static_cast<uint32_t>(k), static_cast<uint32_t>(eff_b),
+                                  stride_a, stride_b, stride_c, align_flags, 1u};
+                    add_compute_grid(plan, pso, bs, 4, &gp, sizeof(gp), 4,
+                                     MTLSizeMake(static_cast<NSUInteger>((n + 63ULL) >> 6),
+                                                 static_cast<NSUInteger>((eff_m + 63ULL) >> 6),
+                                                 static_cast<NSUInteger>(eff_b)),
+                                     MTLSizeMake(32, 4, 1));
+                    return HE_OK;
+                }
+            }
+
+            // Regime 2c: Native Metal 3.1+ BF16 simdgroup_matrix<bfloat,8,8> GEMM
+            // (used for fused epilogues OR when native MPS BF16 is unavailable!).
+            const bool is_bf16_gemm =
+                (a_dt == HE_DTYPE_BF16 && b_dt == HE_DTYPE_BF16 && (round_mode == 0u || round_mode == 2u)) ||
+                (math_mode == HE_MATH_BF16 && (a_dt == HE_DTYPE_F32 || a_dt == HE_DTYPE_BF16) &&
+                 (b_dt == HE_DTYPE_F32 || b_dt == HE_DTYPE_BF16));
+            if (is_bf16_gemm && (epi != kEpiNone || !has_bf16_metal31 || a_dt != HE_DTYPE_BF16 || b_dt != HE_DTYPE_BF16)) {
+                const GemmPsoKey pk{5, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
+                                    static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
+                                    static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt),
+                                    static_cast<uint8_t>(round_mode)};
+                if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
+                    GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
+                                  static_cast<uint32_t>(k), static_cast<uint32_t>(eff_b),
+                                  stride_a, stride_b, stride_c, align_flags, 1u};
+                    add_compute_grid(plan, pso, bs, 4, &gp, sizeof(gp), 4,
+                                     MTLSizeMake(static_cast<NSUInteger>((n + 63ULL) >> 6),
+                                                 static_cast<NSUInteger>((eff_m + 63ULL) >> 6),
+                                                 static_cast<NSUInteger>(eff_b)),
+                                     MTLSizeMake(32, 4, 1));
+                    return HE_OK;
                 }
             }
 
@@ -3332,6 +3628,31 @@ struct Metal {
             return HE_OK;
         }
 
+        if (s.op == HE_OP_FLASH_ATTN_VARLEN) {
+            FlashVarlenParams vp{};
+            vp.num_seqs = static_cast<uint32_t>(s.dims[0]);
+            vp.max_seqlen_q = static_cast<uint32_t>(s.dims[1]);
+            vp.Hq = static_cast<uint32_t>(s.dims[2]);
+            vp.Hkv = static_cast<uint32_t>(s.dims[3]);
+            vp.Dh = static_cast<uint32_t>(s.dims[4]);
+            vp.total_q = static_cast<uint32_t>(s.dims[5]);
+            vp.total_k = static_cast<uint32_t>(s.dims[6]);
+            vp.window_size = static_cast<uint32_t>(s.dims[7]);
+            vp.causal = static_cast<uint32_t>(s.left[0] != 0 ? 1u : 0u);
+            vp.scale = s.flags ? bits_to_float(static_cast<uint32_t>(s.flags))
+                               : (1.0f / std::sqrt(static_cast<float>(vp.Dh)));
+            vp.q_dtype = slots[a_slot].dtype;
+            vp.kv_dtype = slots[b_slot].dtype;
+            vp.cu_dtype = slots[c_slot].dtype;
+            vp.out_dtype = dst.dtype;
+            if (vp.Dh == 0u || vp.Dh > 256u || vp.Hkv == 0u || (vp.Hq % vp.Hkv) != 0u) return HE_INVALID;
+            BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
+                                {buf_c, off_c, 2}, {buf_out, off_out, 3}};
+            add_compute_1d(plan, pso_flash_varlen, bs, 4, &vp, sizeof(vp), 4,
+                           static_cast<uint64_t>(vp.total_q) * static_cast<uint64_t>(vp.Hq));
+            return HE_OK;
+        }
+
         // Direct F32 path.
         const bool all_f32 =
             (dst.dtype == HE_DTYPE_F32) &&
@@ -3429,6 +3750,49 @@ struct Metal {
                     add_compute_1d(plan, pso_fill_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
                     return HE_OK;
                 }
+            }
+        }
+
+        // Native exact integer path (zero f32_tmp truncation for I64/U64/I32/U32/I16/U16/I8/U8/BOOL!).
+        const bool a_int = !ha || is_metal_int_dtype(slots[a_slot].dtype);
+        const bool b_int = !hb || is_metal_int_dtype(slots[b_slot].dtype);
+        const bool c_int = !hc || is_metal_int_dtype(slots[c_slot].dtype);
+        const bool out_int = is_metal_int_dtype(dst.dtype);
+        if (a_int && b_int && c_int && out_int) {
+            TypedIntParams tp{};
+            tp.spec = s;
+            tp.a_dtype = ha ? slots[a_slot].dtype : HE_DTYPE_I32;
+            tp.b_dtype = hb ? slots[b_slot].dtype : HE_DTYPE_I32;
+            tp.c_dtype = hc ? slots[c_slot].dtype : HE_DTYPE_I32;
+            tp.out_dtype = dst.dtype;
+            if (is_unary_op(s.op) &&
+                (s.op == HE_NEG || s.op == HE_ABS || s.op == HE_RELU || s.op == HE_POSITIVE ||
+                 s.op == HE_SQUARE || s.op == HE_SIGN)) {
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_typed_int_unary, bs, 2, &tp, sizeof(tp), 2, s.count);
+                return HE_OK;
+            }
+            if (is_binary_op(s.op) && s.op != HE_POW) {
+                BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
+                add_compute_1d(plan, pso_typed_int_binary, bs, 3, &tp, sizeof(tp), 3, s.count);
+                return HE_OK;
+            }
+            if (s.op == HE_SELECT) {
+                BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
+                                    {buf_c, off_c, 2}, {buf_out, off_out, 3}};
+                add_compute_1d(plan, pso_typed_int_select, bs, 4, &tp, sizeof(tp), 4, s.count);
+                return HE_OK;
+            }
+            if (s.op == HE_SUM || s.op == HE_MEAN ||
+                (s.op >= HE_REDUCE_MAX && s.op <= HE_ARGMIN)) {
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_typed_int_reduce, bs, 2, &tp, sizeof(tp), 2, s.count);
+                return HE_OK;
+            }
+            if (s.op == HE_GATHER) {
+                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+                add_compute_1d(plan, pso_typed_int_gather, bs, 2, &tp, sizeof(tp), 2, s.count);
+                return HE_OK;
             }
         }
 
@@ -3543,9 +3907,11 @@ struct Metal {
         id<MTLComputePipelineState> pso_dq = nil;
         id<MTLComputePipelineState> pso_dkv = nil;
         uint32_t tile = 16u;
-        if (has_simdgroup_matrix && bm.Dh <= 64u) {
-            pso_dq = select_dh_pso(bm.Dh, pso_flash_bwd_dq_sg_d32, pso_flash_bwd_dq_sg_d64, nil, nil);
-            pso_dkv = select_dh_pso(bm.Dh, pso_flash_bwd_dkv_sg_d32, pso_flash_bwd_dkv_sg_d64, nil, nil);
+        if (has_simdgroup_matrix && (bm.Dh == 32u || bm.Dh == 64u || bm.Dh == 128u || bm.Dh == 256u)) {
+            pso_dq = select_dh_pso(bm.Dh, pso_flash_bwd_dq_sg_d32, pso_flash_bwd_dq_sg_d64,
+                                   pso_flash_bwd_dq_sg_d128, pso_flash_bwd_dq_sg_d256);
+            pso_dkv = select_dh_pso(bm.Dh, pso_flash_bwd_dkv_sg_d32, pso_flash_bwd_dkv_sg_d64,
+                                    pso_flash_bwd_dkv_sg_d128, pso_flash_bwd_dkv_sg_d256);
             tile = 32u;
         }
         if (!pso_dq || !pso_dkv) {
@@ -4348,6 +4714,50 @@ struct Metal {
 
         emit_softmax_fused_dispatch(plan, bs, rows, cols, mask_rows, flags);
         i = exp_slot + 1;
+        return true;
+    }
+
+    bool try_fuse_cross_entropy_rows(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        if (!st.is_f32(i)) return false;
+        const auto &s0 = st.slots[i].spec;
+        if (s0.op != HE_LOG_SOFTMAX || s0.inner != 1 || s0.cols == 0) return false;
+        const uint64_t n1 = st.next_op(i + 1);
+        const uint64_t n2 = n1 < st.count ? st.next_op(n1 + 1) : st.count;
+        const uint64_t n3 = n2 < st.count ? st.next_op(n2 + 1) : st.count;
+        if (n3 >= st.count || !st.is_f32(n1) || !st.is_f32(n2) || !st.is_f32(n3)) return false;
+        const auto &s1 = st.slots[n1].spec;
+        const auto &s2 = st.slots[n2].spec;
+        const auto &s3 = st.slots[n3].spec;
+        const uint64_t rows = s0.count / s0.cols;
+        if (!is_flat_op(s1, HE_MUL, s0.count)) return false;
+        uint64_t tgt_slot = 0;
+        if (st.eff_a[n1] == i) tgt_slot = st.eff_b[n1];
+        else if (st.eff_b[n1] == i) tgt_slot = st.eff_a[n1];
+        else return false;
+        if (!st.is_f32(tgt_slot)) return false;
+        if (s2.op != HE_SUM || st.eff_a[n2] != n1 || s2.cols != s0.cols ||
+            s2.inner != 1 || s2.count != rows) return false;
+        if (!is_flat_op(s3, HE_NEG, rows) || st.eff_a[n3] != n2) return false;
+        if (!st.dead_after(n1, n3) || !st.dead_after(n2, n3)) return false;
+        const uint64_t x_slot = st.eff_a[i];
+        if (!st.is_f32(x_slot)) return false;
+        const bool write_lp = !st.dead_after(i, n3);
+        if (write_lp) {
+            if (!st.pool_slots_safe({x_slot, tgt_slot}, {i, n3})) return false;
+        } else {
+            if (!st.pool_slots_safe({x_slot, tgt_slot}, {n3})) return false;
+        }
+        const uint64_t sids[4] = {x_slot, tgt_slot, write_lp ? i : n3, n3};
+        BufBinding bs[4];
+        if (!resolve_slot_bindings(st.slots, sids, 4, bs)) return false;
+        st.elide_if_dead(n1, n3);
+        st.elide_if_dead(n2, n3);
+        if (!write_lp) st.elide_if_dead(i, n3);
+        CrossEntropyRowsParams cp{rows, s0.cols, write_lp ? 1u : 0u, 0u};
+        add_compute_grid(plan, pso_cross_entropy_rows, bs, 4, &cp, sizeof(cp), 4,
+                         MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+                         MTLSizeMake(kMetalTgSize, 1, 1));
+        i = n3 + 1;
         return true;
     }
 
@@ -6011,7 +6421,6 @@ struct Metal {
     }
 
     bool slot_elided(uint64_t count, uint8_t phase, uint64_t slot_id) const {
-        if (pool_active) return false;
         if (active_fwd_idx < forward_masks.size()) {
             const auto &fm = forward_masks[active_fwd_idx];
             if (fm.count == count && fm.phase == phase) {
@@ -6031,11 +6440,13 @@ struct Metal {
                          uint8_t fwd_phase, CompiledMetalPlan &plan) {
         HE_TRY(ensure_scratch_for(slots, count));
 
-        const bool allow_full_fusion = !pool_active;
-        const bool eff_elide = !pool_active && elide_dead;
+        // Fix pool_active fusion cliff: keep fusion & dead-slot elision active under buffer pooling
+        // by verifying non-overlapping active slot buffers around multi-slot fusions!
+        const bool allow_full_fusion = elide_dead;
+        const bool eff_elide = elide_dead;
 
         MetalScheduleState st(slots, count, training, eff_elide, updates, changes, objective,
-                              allow_full_fusion);
+                              allow_full_fusion, pool_active);
         plan.training = training;
         plan.has_mps = false;
         plan.has_custom = false;
@@ -6047,11 +6458,91 @@ struct Metal {
         plan.owned_bufs.clear();
         plan.use_ro_res.clear();
         plan.use_rw_res.clear();
+        plan.icb = nil;
+        plan.icb_param_buf = nil;
+        plan.icb_count = 0;
+        plan.icb_res.clear();
 
-        if (training && allow_full_fusion && eff_elide &&
+        if (training && allow_full_fusion && eff_elide && !pool_active &&
             try_fuse_mlp2_train(plan, st, changes)) {
             return HE_OK;
         }
+
+        auto try_fuse_all = [&](uint64_t &idx) -> bool {
+            return try_fuse_flash_attn_fwd(plan, st, idx) ||
+                   try_fuse_flash_attn_bwd(plan, st, idx) ||
+                   try_fuse_implicit_gemm_conv2d(plan, st, idx) ||
+                   try_fuse_residual_layernorm_fwd(plan, st, idx) ||
+                   try_fuse_layernorm_fwd(plan, st, idx) ||
+                   try_fuse_layernorm_bwd(plan, st, idx) ||
+                   try_fuse_residual_rmsnorm_fwd(plan, st, idx) ||
+                   try_fuse_rmsnorm_fwd(plan, st, idx) ||
+                   try_fuse_rmsnorm_bwd(plan, st, idx) ||
+                   try_fuse_cross_entropy_rows(plan, st, idx) ||
+                   try_fuse_scale_mask_softmax(plan, st, idx) ||
+                   try_fuse_softmax(plan, st, idx) ||
+                   try_fuse_softmax_bwd(plan, st, idx) ||
+                   try_fuse_matmul(plan, st, idx) ||
+                   try_fuse_swiglu(plan, st, idx) ||
+                   try_fuse_bias_permute_0213(plan, st, idx) ||
+                   try_fuse_mse_fwd_bwd(plan, st, idx) ||
+                   try_fuse_relu_bwd(plan, st, idx) ||
+                   try_fuse_adam_multi(plan, st, idx) ||
+                   try_fuse_adam_powers(plan, st, idx) ||
+                   try_fuse_adam_step(plan, st, idx) ||
+                   try_fuse_amsgrad_step(plan, st, idx) ||
+                   try_fuse_rmsprop_step(plan, st, idx) ||
+                   try_fuse_adagrad_step(plan, st, idx) ||
+                   try_fuse_lion_step(plan, st, idx) ||
+                   try_fuse_sgd_multi(plan, st, idx) ||
+                   try_fuse_sgd_step(plan, st, idx) ||
+                   try_fuse_chained_reduce(plan, st, idx) ||
+                   try_fuse_broadcast_unary(plan, st, idx) ||
+                   try_fuse_scale_add_row(plan, st, idx) ||
+                   try_fuse_scalar_op_fill(plan, st, idx) ||
+                   try_fuse_elem_chain(plan, st, idx) ||
+                   try_fuse_flat_pair(plan, st, idx);
+        };
+
+        // Pool-safe fusion wrapper: checks for aliasing across the fused window and rolls back cleanly if unsafe.
+        auto try_pooled_fuse = [&](uint64_t &idx) -> bool {
+            if (!pool_active) return try_fuse_all(idx);
+            const uint64_t saved_i = idx;
+            const size_t saved_steps = plan.steps.size();
+            const size_t saved_params = plan.param_arena.size();
+            const size_t saved_bufs = plan.buf_arena.size();
+            const size_t saved_offs = plan.off_arena.size();
+            if (!try_fuse_all(idx)) return false;
+            const uint64_t end_i = idx;
+            // Verify no live output written in [saved_i, end_i) overlaps any external input read in [saved_i, end_i).
+            bool safe = true;
+            for (uint64_t w = saved_i; w < end_i && safe; ++w) {
+                if (slots[w].spec.op == HE_LEAF || st.elide_op[w] || st.elide_transpose[w] || st.elided_slots[w]) continue;
+                for (uint64_t u = saved_i; u < end_i && safe; ++u) {
+                    const auto &su = slots[u].spec;
+                    if (su.op == HE_LEAF) continue;
+                    auto chk = [&](uint64_t src) {
+                        if (src < saved_i && MetalScheduleState::ranges_overlap(slots[w], slots[src])) safe = false;
+                    };
+                    if (has_a_operand(su)) chk(st.eff_a[u]);
+                    if (has_b_operand(su)) chk(st.eff_b[u]);
+                    if (has_c_operand(su)) chk(st.eff_c[u]);
+                }
+            }
+            if (!safe) {
+                plan.steps.resize(saved_steps);
+                plan.param_arena.resize(saved_params);
+                plan.buf_arena.resize(saved_bufs);
+                plan.off_arena.resize(saved_offs);
+                for (uint64_t k = saved_i; k < end_i; ++k) {
+                    st.elided_slots[k] = 0;
+                    st.checked[k] = 0;
+                }
+                idx = saved_i;
+                return false;
+            }
+            return true;
+        };
 
         uint64_t i = 0;
         while (i < count) {
@@ -6062,38 +6553,7 @@ struct Metal {
             }
 
             if (allow_full_fusion) {
-                if (try_fuse_flash_attn_fwd(plan, st, i) ||
-                    try_fuse_flash_attn_bwd(plan, st, i) ||
-                    try_fuse_implicit_gemm_conv2d(plan, st, i) ||
-                    try_fuse_residual_layernorm_fwd(plan, st, i) ||
-                    try_fuse_layernorm_fwd(plan, st, i) ||
-                    try_fuse_layernorm_bwd(plan, st, i) ||
-                    try_fuse_residual_rmsnorm_fwd(plan, st, i) ||
-                    try_fuse_rmsnorm_fwd(plan, st, i) ||
-                    try_fuse_rmsnorm_bwd(plan, st, i) ||
-                    try_fuse_scale_mask_softmax(plan, st, i) ||
-                    try_fuse_softmax(plan, st, i) ||
-                    try_fuse_softmax_bwd(plan, st, i) ||
-                    try_fuse_matmul(plan, st, i) ||
-                    try_fuse_swiglu(plan, st, i) ||
-                    try_fuse_bias_permute_0213(plan, st, i) ||
-                    try_fuse_mse_fwd_bwd(plan, st, i) ||
-                    try_fuse_relu_bwd(plan, st, i) ||
-                    try_fuse_adam_multi(plan, st, i) ||
-                    try_fuse_adam_powers(plan, st, i) ||
-                    try_fuse_adam_step(plan, st, i) ||
-                    try_fuse_amsgrad_step(plan, st, i) ||
-                    try_fuse_rmsprop_step(plan, st, i) ||
-                    try_fuse_adagrad_step(plan, st, i) ||
-                    try_fuse_lion_step(plan, st, i) ||
-                    try_fuse_sgd_multi(plan, st, i) ||
-                    try_fuse_sgd_step(plan, st, i) ||
-                    try_fuse_chained_reduce(plan, st, i) ||
-                    try_fuse_broadcast_unary(plan, st, i) ||
-                    try_fuse_scale_add_row(plan, st, i) ||
-                    try_fuse_scalar_op_fill(plan, st, i) ||
-                    try_fuse_elem_chain(plan, st, i) ||
-                    try_fuse_flat_pair(plan, st, i)) {
+                if (try_pooled_fuse(i)) {
                     continue;
                 }
             }
@@ -6152,6 +6612,77 @@ struct Metal {
         return HE_OK;
     }
 
+    // Build GPU Indirect Command Buffer (MTLIndirectCommandBuffer) for cached pure-compute plans
+    // so repeated executions replay the entire dispatch sequence in one GPU command with zero CPU loop!
+    void build_icb_for_plan(CompiledMetalPlan &plan) {
+        if (!has_icb || plan.has_mps || plan.has_custom || plan.steps.empty() ||
+            plan.steps.size() > 4096u) {
+            return;
+        }
+        constexpr NSUInteger kMaxIcbBindings = 16u;
+        for (const auto &step : plan.steps) {
+            if (step.kind != StepKind::Compute || step.uses_gpu_addr || !step.pso ||
+                step.param2_len > 0 || step.num_bufs >= kMaxIcbBindings ||
+                (step.param_len > 0 && step.param_index >= kMaxIcbBindings) ||
+                !step.pso.supportIndirectCommandBuffers) {
+                return;
+            }
+        }
+        @autoreleasepool {
+            id<MTLBuffer> pbuf = nil;
+            if (!plan.param_arena.empty()) {
+                pbuf = [device newBufferWithBytes:plan.param_arena.data()
+                                           length:plan.param_arena.size()
+                                          options:MTLResourceStorageModeShared];
+                if (!pbuf) return;
+            }
+            MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+            desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+            desc.inheritBuffers = NO;
+            desc.inheritPipelineState = NO;
+            desc.maxKernelBufferBindCount = kMaxIcbBindings;
+
+            id<MTLIndirectCommandBuffer> icb =
+                [device newIndirectCommandBufferWithDescriptor:desc
+                                               maxCommandCount:plan.steps.size()
+                                                       options:MTLResourceStorageModeShared];
+            if (!icb) return;
+
+            std::vector<id<MTLResource> __unsafe_unretained> res_list;
+            auto add_res = [&](id<MTLBuffer> b) {
+                if (!b) return;
+                id<MTLResource> __unsafe_unretained r = b;
+                for (auto x : res_list) if (x == r) return;
+                res_list.push_back(r);
+            };
+            add_res(pbuf);
+
+            for (size_t idx = 0; idx < plan.steps.size(); ++idx) {
+                const auto &step = plan.steps[idx];
+                id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:idx];
+                [cmd setComputePipelineState:step.pso];
+                for (uint32_t k = 0; k < step.num_bufs; ++k) {
+                    id<MTLBuffer> b = plan.buf_arena[step.buf_start + k];
+                    NSUInteger o = plan.off_arena[step.buf_start + k];
+                    [cmd setKernelBuffer:b offset:o atIndex:k];
+                    add_res(b);
+                }
+                if (step.param_len > 0 && pbuf) {
+                    [cmd setKernelBuffer:pbuf offset:step.param_off atIndex:step.param_index];
+                }
+                if (idx > 0) {
+                    [cmd setBarrier];
+                }
+                [cmd concurrentDispatchThreadgroups:step.grid_size
+                              threadsPerThreadgroup:step.tg_size];
+            }
+            plan.icb = icb;
+            plan.icb_param_buf = pbuf;
+            plan.icb_count = static_cast<NSUInteger>(plan.steps.size());
+            plan.icb_res = std::move(res_list);
+        }
+    }
+
     int run_plan(const CompiledMetalPlan &plan) {
         @autoreleasepool {
             if (plan.steps.empty()) return HE_OK;
@@ -6174,6 +6705,25 @@ struct Metal {
                 }
                 return rc;
             };
+
+            // Fast GPU Indirect Command Buffer (ICB) single-call replay path!
+            if (plan.icb && plan.icb_count > 0) {
+                const int rc = ensure_enc(false);
+                if (rc != HE_OK) return restore_on_err(rc);
+                if (!plan.icb_res.empty()) {
+                    [active_enc useResources:plan.icb_res.data()
+                                       count:plan.icb_res.size()
+                                       usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+                }
+                [active_enc executeCommandsInBuffer:plan.icb
+                                          withRange:NSMakeRange(0, plan.icb_count)];
+                commit_cmd();
+                if (!active_cmd && prev_cmd) {
+                    active_cmd = prev_cmd;
+                    cmd_committed = true;
+                }
+                return HE_OK;
+            }
             const bool unretained = !plan.has_mps && !plan.has_custom;
             id<MTLComputePipelineState> __unsafe_unretained last_pso = nil;
             bool bound_indirect_res = false;
@@ -6305,6 +6855,7 @@ struct Metal {
             if (has_recording_key && !recording_key.training &&
                 recording_key.index == count && recording_key.phase == phase) {
                 plan.key = recording_key;
+                build_icb_for_plan(plan);
                 if (plan_cache.size() >= 32u) {
                     HE_TRY(sync());
                     plan_cache.erase(plan_cache.begin());
@@ -6331,6 +6882,7 @@ struct Metal {
             HE_TRY(run_plan(plan));
             if (has_recording_key && recording_key.training && recording_key.index == objective) {
                 plan.key = recording_key;
+                build_icb_for_plan(plan);
                 if (plan_cache.size() >= 32u) {
                     HE_TRY(sync());
                     plan_cache.erase(plan_cache.begin());
@@ -6547,11 +7099,571 @@ struct Metal {
         if (bytes > 0) std::memcpy(buf, payload.data(), static_cast<size_t>(bytes));
         return HE_OK;
     }
+
+    // --- ABI v4.1 Streams, Shared Events, Async Execution & Transfers ---
+
+    int stream_create(void **stream_out) {
+        if (!stream_out || !device) return HE_INVALID;
+        @autoreleasepool {
+            id<MTLCommandQueue> q = [device newCommandQueue];
+            if (!q) return HE_DEVICE;
+            auto *ms = new (std::nothrow) MetalStream{};
+            if (!ms) return HE_ALLOC;
+            ms->queue = q;
+            ms->device = device_ordinal;
+            *stream_out = ms;
+            return HE_OK;
+        }
+    }
+
+    int stream_destroy(void *s) {
+        if (!s) return HE_OK;
+        @autoreleasepool {
+            auto *ms = static_cast<MetalStream *>(s);
+            if (ms->last_cmd) [ms->last_cmd waitUntilCompleted];
+            delete ms;
+            return HE_OK;
+        }
+    }
+
+    int stream_sync(void *s) {
+        @autoreleasepool {
+            if (!s) return sync();
+            auto *ms = static_cast<MetalStream *>(s);
+            if (ms->last_cmd) {
+                [ms->last_cmd waitUntilCompleted];
+                const bool ok = (ms->last_cmd.status == MTLCommandBufferStatusCompleted);
+                ms->last_cmd = nil;
+                return ok ? HE_OK : HE_DEVICE;
+            }
+            id<MTLCommandBuffer> cb = [ms->queue commandBuffer];
+            if (!cb) return HE_DEVICE;
+            [cb commit];
+            [cb waitUntilCompleted];
+            return (cb.status == MTLCommandBufferStatusCompleted) ? HE_OK : HE_DEVICE;
+        }
+    }
+
+    int event_create(void **event_out) {
+        if (!event_out || !device) return HE_INVALID;
+        @autoreleasepool {
+            id<MTLSharedEvent> ev = [device newSharedEvent];
+            if (!ev) return HE_DEVICE;
+            auto *me = new (std::nothrow) MetalEvent{};
+            if (!me) return HE_ALLOC;
+            me->event = ev;
+            me->device = device_ordinal;
+            *event_out = me;
+            return HE_OK;
+        }
+    }
+
+    int event_destroy(void *ev) {
+        if (!ev) return HE_OK;
+        @autoreleasepool {
+            delete static_cast<MetalEvent *>(ev);
+            return HE_OK;
+        }
+    }
+
+    int event_record(void *ev, void *s) {
+        if (!ev) return HE_INVALID;
+        @autoreleasepool {
+            auto *me = static_cast<MetalEvent *>(ev);
+            const uint64_t sig = me->value.fetch_add(1, std::memory_order_acq_rel) + 1;
+            id<MTLCommandQueue> target_q = queue;
+            MetalStream *ms = static_cast<MetalStream *>(s);
+            if (ms) {
+                target_q = ms->queue;
+            } else {
+                commit_cmd();
+            }
+            id<MTLCommandBuffer> cb = [target_q commandBuffer];
+            if (!cb) return HE_DEVICE;
+            [cb encodeSignalEvent:me->event value:sig];
+            [cb commit];
+            if (ms) {
+                ms->last_cmd = cb;
+            } else {
+                active_cmd = cb;
+                cmd_committed = true;
+            }
+            return HE_OK;
+        }
+    }
+
+    int event_wait(void *s, void *ev) {
+        if (!ev) return HE_INVALID;
+        @autoreleasepool {
+            auto *me = static_cast<MetalEvent *>(ev);
+            const uint64_t target = me->value.load(std::memory_order_acquire);
+            if (target == 0) return HE_OK;
+            id<MTLCommandQueue> target_q = queue;
+            MetalStream *ms = static_cast<MetalStream *>(s);
+            if (ms) {
+                target_q = ms->queue;
+            } else {
+                commit_cmd();
+            }
+            id<MTLCommandBuffer> cb = [target_q commandBuffer];
+            if (!cb) return HE_DEVICE;
+            [cb encodeWaitForEvent:me->event value:target];
+            [cb commit];
+            if (ms) {
+                ms->last_cmd = cb;
+            } else {
+                active_cmd = cb;
+                cmd_committed = true;
+            }
+            return HE_OK;
+        }
+    }
+
+    int execute_forward_async(const Slot *slots, uint64_t count, uint8_t phase, void *s) {
+        @autoreleasepool {
+            MetalStream *ms = static_cast<MetalStream *>(s);
+            if (!ms) return execute_forward(slots, count, phase);
+            commit_cmd();
+            id<MTLCommandQueue> saved_q = queue;
+            id<MTLCommandBuffer> saved_cmd = active_cmd;
+            bool saved_committed = cmd_committed;
+            queue = ms->queue;
+            active_cmd = nil;
+            cmd_committed = false;
+            const int rc = execute_forward(slots, count, phase);
+            ms->last_cmd = active_cmd;
+            queue = saved_q;
+            active_cmd = saved_cmd;
+            cmd_committed = saved_committed;
+            return rc;
+        }
+    }
+
+    int execute_train_async(const Slot *slots, uint64_t size,
+                            const Update *updates, size_t changes, uint64_t objective,
+                            void *s, float *loss_out) {
+        @autoreleasepool {
+            MetalStream *ms = static_cast<MetalStream *>(s);
+            if (!ms) {
+                HE_TRY(execute_train(slots, size, updates, changes, objective));
+                float loss = 0.0f;
+                const int rc = finish_validation(&loss);
+                if (loss_out) *loss_out = loss;
+                return rc;
+            }
+            commit_cmd();
+            id<MTLCommandQueue> saved_q = queue;
+            id<MTLCommandBuffer> saved_cmd = active_cmd;
+            bool saved_committed = cmd_committed;
+            queue = ms->queue;
+            active_cmd = nil;
+            cmd_committed = false;
+            int rc = execute_train(slots, size, updates, changes, objective);
+            ms->last_cmd = active_cmd;
+            if (rc == HE_OK) {
+                if (ms->last_cmd) [ms->last_cmd waitUntilCompleted];
+                const auto *hv = static_cast<const HostValidation *>(val_buf.contents);
+                if (loss_out) *loss_out = hv->loss;
+                if (hv->failed) rc = HE_NONFINITE;
+            }
+            queue = saved_q;
+            active_cmd = saved_cmd;
+            cmd_committed = saved_committed;
+            return rc;
+        }
+    }
+
+    int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *s) {
+        if (bytes > 0 && (!dst || !src)) return HE_INVALID;
+        HE_TRY(stream_sync(s));
+        if (bytes > 0) std::memcpy(dst, src, bytes);
+        return HE_OK;
+    }
+
+    int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *s) {
+        if (bytes > 0 && (!src || !dst)) return HE_INVALID;
+        HE_TRY(stream_sync(s));
+        if (bytes > 0) std::memcpy(dst, src, bytes);
+        return HE_OK;
+    }
+
+    int collective_wait(void *, void *s) {
+        return stream_sync(s);
+    }
+
+    int collective_poll(void *, int32_t *done_out) {
+        if (!done_out) return HE_INVALID;
+        *done_out = 1;
+        return HE_OK;
+    }
+
+    // --- ABI v4.1 Persistent Device Buffers, Eager Dispatch, DLPack & IOSurface IPC ---
+
+    static Metal *eager_runtime_for(int32_t dev) {
+        static std::mutex mu;
+        static std::unordered_map<int32_t, std::unique_ptr<Metal>> runtimes;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = runtimes.find(dev);
+        if (it != runtimes.end()) return it->second.get();
+        auto rt = std::make_unique<Metal>();
+        if (rt->init(dev) != HE_OK) return nullptr;
+        Metal *ptr = rt.get();
+        runtimes.emplace(dev, std::move(rt));
+        return ptr;
+    }
+
+    static std::mutex &eager_exec_mutex() {
+        static std::mutex mu;
+        return mu;
+    }
+
+    static int buf_alloc(int32_t dev, uint64_t count, uint32_t dtype, void **buf_out) {
+        if (!buf_out || !is_valid_dtype(dtype)) return HE_INVALID;
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+        @autoreleasepool {
+            NSArray<id<MTLDevice>> *devs = enumerate_metal_devices();
+            if (dev < 0 || static_cast<NSUInteger>(dev) >= devs.count) return HE_DEVICE;
+            id<MTLDevice> d = devs[static_cast<NSUInteger>(dev)];
+            const size_t alloc_len = static_cast<size_t>(bytes < 16ULL ? 16ULL : bytes);
+            id<MTLBuffer> mb = [d newBufferWithLength:alloc_len
+                                              options:MTLResourceStorageModeShared];
+            if (!mb || !mb.contents) return HE_ALLOC;
+            auto *h = new (std::nothrow) MetalDeviceBuf{};
+            if (!h) return HE_ALLOC;
+            h->buf = mb;
+            h->contents = mb.contents;
+            h->device = dev;
+            h->count = count;
+            h->dtype = dtype;
+            h->byte_size = bytes;
+            h->owns_storage = true;
+            MetalDeviceBufRegistry::instance().add(h);
+            *buf_out = h;
+            return HE_OK;
+        }
+    }
+
+    static void buf_free(void *buf) {
+        if (!buf) return;
+        @autoreleasepool {
+            auto *h = static_cast<MetalDeviceBuf *>(buf);
+            MetalDeviceBufRegistry::instance().remove(h);
+            h->buf = nil;
+            if (h->iosurface) {
+                IOSurfaceUnlock(h->iosurface, 0, nullptr);
+                CFRelease(h->iosurface);
+                h->iosurface = nullptr;
+            }
+            delete h;
+        }
+    }
+
+    static int buf_write(void *buf, const uint8_t *data, size_t byte_len) {
+        auto *h = static_cast<MetalDeviceBuf *>(buf);
+        if (!h || !h->contents || byte_len > h->byte_size) return HE_INVALID;
+        if (byte_len > 0 && !data) return HE_INVALID;
+        if (byte_len > 0) std::memcpy(h->contents, data, byte_len);
+        return HE_OK;
+    }
+
+    static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
+        auto *h = static_cast<MetalDeviceBuf *>(buf);
+        if (!h || !h->contents || byte_len > h->byte_size) return HE_INVALID;
+        if (byte_len > 0 && !data) return HE_INVALID;
+        if (byte_len > 0) std::memcpy(data, h->contents, byte_len);
+        return HE_OK;
+    }
+
+    static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
+                            void *src_buf, uint64_t src_off, size_t byte_len) {
+        auto *d = static_cast<MetalDeviceBuf *>(dst_buf);
+        auto *s = static_cast<MetalDeviceBuf *>(src_buf);
+        if (!d || !s || !d->contents || !s->contents) return HE_INVALID;
+        if (dst_off > d->byte_size || byte_len > d->byte_size - dst_off) return HE_INVALID;
+        if (src_off > s->byte_size || byte_len > s->byte_size - src_off) return HE_INVALID;
+        if (byte_len > 0) {
+            std::memmove(static_cast<uint8_t *>(d->contents) + dst_off,
+                         static_cast<const uint8_t *>(s->contents) + src_off, byte_len);
+        }
+        return HE_OK;
+    }
+
+    static void *buf_raw_ptr(void *buf) {
+        auto *h = static_cast<MetalDeviceBuf *>(buf);
+        return h ? h->contents : nullptr;
+    }
+
+    static bool buf_meta(void *buf, int32_t &dev, uint64_t &count,
+                         uint32_t &dtype, uint64_t &bytes) {
+        auto *h = static_cast<MetalDeviceBuf *>(buf);
+        if (!h) return false;
+        dev = h->device;
+        count = h->count;
+        dtype = h->dtype;
+        bytes = h->byte_size;
+        return true;
+    }
+
+    static int copy_slot_d2d(Metal *dst_rt, void *dst, Metal *src_rt, const void *src, size_t bytes) {
+        if (bytes == 0) return HE_OK;
+        if (!dst || !src) return HE_INVALID;
+        if (src_rt) HE_TRY(src_rt->sync());
+        if (dst_rt && dst_rt != src_rt) HE_TRY(dst_rt->sync());
+        std::memmove(dst, src, bytes);
+        return HE_OK;
+    }
+
+    static int exec_eager_op(int32_t dev, const HemeSpec *spec,
+                             void *const *inputs, size_t num_inputs,
+                             void *output, uint32_t out_dtype) {
+        if (!spec || !output || !is_valid_dtype(out_dtype)) return HE_INVALID;
+        std::lock_guard<std::mutex> lk(eager_exec_mutex());
+        Metal *rt = eager_runtime_for(dev);
+        if (!rt) return HE_DEVICE;
+        auto *out_h = static_cast<MetalDeviceBuf *>(output);
+
+        Slot slots[4]{};
+        for (size_t k = 0; k < num_inputs && k < 3; ++k) {
+            auto *in_h = static_cast<MetalDeviceBuf *>(inputs[k]);
+            if (!in_h) return HE_INVALID;
+            slots[k].spec.op = HE_LEAF;
+            slots[k].spec.count = in_h->count;
+            slots[k].spec.dtype = in_h->dtype;
+            slots[k].dtype = in_h->dtype;
+            slots[k].byte_size = in_h->byte_size;
+            slots[k].data = static_cast<float *>(in_h->contents);
+        }
+        const uint64_t out_idx = static_cast<uint64_t>(num_inputs < 3 ? num_inputs : 3);
+        slots[out_idx].spec = *spec;
+        slots[out_idx].spec.a = (num_inputs >= 1) ? 0ULL : 0ULL;
+        slots[out_idx].spec.b = (num_inputs >= 2) ? 1ULL : 0ULL;
+        slots[out_idx].spec.c = (num_inputs >= 3) ? 2ULL : 0ULL;
+        slots[out_idx].spec.dtype = out_dtype;
+        slots[out_idx].dtype = out_dtype;
+        slots[out_idx].byte_size = out_h->byte_size;
+        slots[out_idx].data = static_cast<float *>(out_h->contents);
+
+        @autoreleasepool {
+            HE_TRY(rt->ensure_scratch_for(slots, out_idx + 1));
+            CompiledMetalPlan plan;
+            HE_TRY(rt->emit_slot(plan, slots, out_idx,
+                                 slots[out_idx].spec.a, slots[out_idx].spec.b, slots[out_idx].spec.c,
+                                 false, false));
+            HE_TRY(rt->run_plan(plan));
+            return rt->sync();
+        }
+    }
+
+    static int host_alloc_pinned(int32_t, size_t byte_len, void **ptr_out) {
+        if (!ptr_out) return HE_INVALID;
+        const size_t sz = byte_len < 64 ? 64 : byte_len;
+        void *p = nullptr;
+        if (posix_memalign(&p, 4096, sz) != 0 || !p) return HE_ALLOC;
+        *ptr_out = p;
+        return HE_OK;
+    }
+
+    static int host_free_pinned(void *ptr) {
+        std::free(ptr);
+        return HE_OK;
+    }
+
+    struct MetalDlpackCtx {
+        std::vector<int64_t> shape;
+        std::vector<int64_t> strides;
+    };
+
+    static void dlpack_deleter(DLManagedTensor *self) {
+        if (!self) return;
+        delete static_cast<MetalDlpackCtx *>(self->manager_ctx);
+        delete self;
+    }
+
+    static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim, void **dl_managed_out) {
+        auto *h = static_cast<MetalDeviceBuf *>(buf);
+        if (!h || !h->contents || !dl_managed_out || ndim < 0) return HE_INVALID;
+        if (ndim > 0 && !shape) return HE_INVALID;
+        DLDataType dlt{};
+        if (!heme_dtype_to_dlpack(h->dtype, dlt)) return HE_INVALID;
+        auto *ctx = new (std::nothrow) MetalDlpackCtx{};
+        if (!ctx) return HE_ALLOC;
+        ctx->shape.assign(shape, shape + ndim);
+        ctx->strides.resize(static_cast<size_t>(ndim));
+        int64_t stride = 1;
+        for (int32_t d = ndim - 1; d >= 0; --d) {
+            ctx->strides[static_cast<size_t>(d)] = stride;
+            stride *= shape[d];
+        }
+        auto *mt = new (std::nothrow) DLManagedTensor{};
+        if (!mt) { delete ctx; return HE_ALLOC; }
+        mt->dl_tensor.data = h->contents;
+        mt->dl_tensor.device = DLDevice{kDLMetal, h->device};
+        mt->dl_tensor.ndim = ndim;
+        mt->dl_tensor.dtype = dlt;
+        mt->dl_tensor.shape = ndim > 0 ? ctx->shape.data() : nullptr;
+        mt->dl_tensor.strides = ndim > 0 ? ctx->strides.data() : nullptr;
+        mt->dl_tensor.byte_offset = 0;
+        mt->manager_ctx = ctx;
+        mt->deleter = dlpack_deleter;
+        *dl_managed_out = mt;
+        return HE_OK;
+    }
+
+    static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
+                             uint64_t *count_out, uint32_t *dtype_out) {
+        if (!dl_managed || !buf_out || !count_out || !dtype_out) return HE_INVALID;
+        auto *mt = static_cast<DLManagedTensor *>(dl_managed);
+        const DLTensor &t = mt->dl_tensor;
+        if (t.device.device_type != kDLMetal && t.device.device_type != kDLCPU) {
+            return HE_INVALID;
+        }
+        uint32_t dt = HE_DTYPE_F32;
+        if (!dlpack_to_heme_dtype(t.dtype, dt)) return HE_INVALID;
+        if (t.ndim < 0 || (t.ndim > 0 && !t.shape)) return HE_INVALID;
+        uint64_t cnt = 1;
+        for (int32_t d = 0; d < t.ndim; ++d) {
+            if (t.shape[d] < 0) return HE_INVALID;
+            const uint64_t dim = static_cast<uint64_t>(t.shape[d]);
+            if (dim > 0 && cnt > UINT64_MAX / dim) return HE_INVALID;
+            cnt *= dim;
+        }
+        if (t.strides && t.ndim > 0) {
+            int64_t expected = 1;
+            for (int32_t d = t.ndim - 1; d >= 0; --d) {
+                if (t.shape[d] > 1 && t.strides[d] != expected) return HE_INVALID;
+                expected *= t.shape[d];
+            }
+        }
+        uint64_t bytes64 = 0;
+        if (!dtype_byte_size(dt, cnt, bytes64)) return HE_INVALID;
+        void *nb = nullptr;
+        HE_TRY(buf_alloc(dev, cnt, dt, &nb));
+        if (bytes64 > 0) {
+            if (!t.data) { buf_free(nb); return HE_INVALID; }
+            const uint8_t *src = static_cast<const uint8_t *>(t.data) + t.byte_offset;
+            const int rc = buf_write(nb, src, static_cast<size_t>(bytes64));
+            if (rc != HE_OK) { buf_free(nb); return rc; }
+        }
+        *buf_out = nb;
+        *count_out = cnt;
+        *dtype_out = dt;
+        return HE_OK;
+    }
+
+    static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
+        auto *h = static_cast<MetalDeviceBuf *>(buf);
+        if (!h || !handle_out || !len_inout) return HE_INVALID;
+        if (*len_inout < sizeof(MetalIpcPayload)) {
+            *len_inout = sizeof(MetalIpcPayload);
+            return HE_INVALID;
+        }
+        @autoreleasepool {
+            if (!h->iosurface) {
+                NSArray<id<MTLDevice>> *devs = enumerate_metal_devices();
+                if (h->device < 0 || static_cast<NSUInteger>(h->device) >= devs.count) return HE_DEVICE;
+                id<MTLDevice> d = devs[static_cast<NSUInteger>(h->device)];
+                const size_t min_len = static_cast<size_t>(h->byte_size < 4096ULL ? 4096ULL : h->byte_size);
+                const size_t aligned_len = (min_len + 4095u) & ~size_t(4095u);
+                const size_t surf_rows = aligned_len / 4096u;
+                NSDictionary *props = @{
+                    (__bridge id)kIOSurfaceWidth : @(4096u),
+                    (__bridge id)kIOSurfaceHeight : @(surf_rows),
+                    (__bridge id)kIOSurfaceBytesPerElement : @(1u),
+                    (__bridge id)kIOSurfaceBytesPerRow : @(4096u),
+                    (__bridge id)kIOSurfaceAllocSize : @(aligned_len),
+                };
+                IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+                if (!surf) return HE_ALLOC;
+                IOSurfaceLock(surf, 0, nullptr);
+                void *base = IOSurfaceGetBaseAddress(surf);
+                if (!base) {
+                    IOSurfaceUnlock(surf, 0, nullptr);
+                    CFRelease(surf);
+                    return HE_ALLOC;
+                }
+                if (h->byte_size > 0 && h->contents) {
+                    std::memcpy(base, h->contents, static_cast<size_t>(h->byte_size));
+                }
+                id<MTLBuffer> shared_mb = [d newBufferWithBytesNoCopy:base
+                                                               length:aligned_len
+                                                              options:MTLResourceStorageModeShared
+                                                          deallocator:nil];
+                if (!shared_mb) {
+                    IOSurfaceUnlock(surf, 0, nullptr);
+                    CFRelease(surf);
+                    return HE_ALLOC;
+                }
+                h->iosurface = surf;
+                h->iosurface_id = static_cast<uint32_t>(IOSurfaceGetID(surf));
+                h->buf = shared_mb;
+                h->contents = base;
+            }
+            MetalIpcPayload payload{kMetalIpcMagic, h->iosurface_id, h->byte_size};
+            std::memcpy(handle_out, &payload, sizeof(payload));
+            *len_inout = sizeof(payload);
+            return HE_OK;
+        }
+    }
+
+    static int ipc_import_handle(int32_t dev, const uint8_t *handle, size_t len,
+                                 uint64_t count, uint32_t dtype, void **buf_out) {
+        if (!handle || len < sizeof(MetalIpcPayload) || !buf_out || !is_valid_dtype(dtype)) {
+            return HE_INVALID;
+        }
+        MetalIpcPayload payload{};
+        std::memcpy(&payload, handle, sizeof(payload));
+        if (payload.magic != kMetalIpcMagic || payload.surface_id == 0) return HE_INVALID;
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+        @autoreleasepool {
+            NSArray<id<MTLDevice>> *devs = enumerate_metal_devices();
+            if (dev < 0 || static_cast<NSUInteger>(dev) >= devs.count) return HE_DEVICE;
+            id<MTLDevice> d = devs[static_cast<NSUInteger>(dev)];
+            IOSurfaceRef surf = IOSurfaceLookup(static_cast<IOSurfaceID>(payload.surface_id));
+            if (!surf) return HE_INVALID;
+            IOSurfaceLock(surf, 0, nullptr);
+            void *base = IOSurfaceGetBaseAddress(surf);
+            const size_t alloc_len = IOSurfaceGetAllocSize(surf);
+            if (!base || alloc_len < bytes) {
+                IOSurfaceUnlock(surf, 0, nullptr);
+                CFRelease(surf);
+                return HE_INVALID;
+            }
+            id<MTLBuffer> mb = [d newBufferWithBytesNoCopy:base
+                                                    length:alloc_len
+                                                   options:MTLResourceStorageModeShared
+                                               deallocator:nil];
+            if (!mb) {
+                IOSurfaceUnlock(surf, 0, nullptr);
+                CFRelease(surf);
+                return HE_ALLOC;
+            }
+            auto *h = new (std::nothrow) MetalDeviceBuf{};
+            if (!h) {
+                IOSurfaceUnlock(surf, 0, nullptr);
+                CFRelease(surf);
+                return HE_ALLOC;
+            }
+            h->buf = mb;
+            h->contents = base;
+            h->device = dev;
+            h->count = count;
+            h->dtype = dtype;
+            h->byte_size = bytes;
+            h->iosurface = surf;
+            h->iosurface_id = payload.surface_id;
+            h->owns_storage = false;
+            MetalDeviceBufRegistry::instance().add(h);
+            *buf_out = h;
+            return HE_OK;
+        }
+    }
 };
 
 } // namespace
 } // namespace heme
 
-extern "C" const HemeApi *heme_backend_v1() {
+extern "C" HEME_API_EXPORT const HemeApi *heme_backend_v1() {
     return heme::Program<heme::Metal>::api();
 }
