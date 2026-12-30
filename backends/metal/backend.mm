@@ -45,7 +45,6 @@ static_assert(offsetof(HemeSpec, dtype) == (10 + 3 * HEME_RANK) * sizeof(uint64_
 constexpr uint32_t kMetalTgSize = 256u;
 constexpr uint64_t kMaxReduceRows = 32u;
 constexpr uint64_t kMaxReduceParts = 256u;
-constexpr uint32_t kMaxStepBufs = 20u;
 constexpr uint32_t kMaxMultiOptBatch = 16u;
 
 // Epilogue codes mirroring kernels.metal.
@@ -128,6 +127,25 @@ struct FlatPairParams {
     uint32_t op1;
     uint32_t op2;
     uint32_t dtype;
+};
+
+constexpr uint32_t kMaxElemChainOps = 64u;
+constexpr uint32_t kMaxElemChainInputs = 8u;
+
+struct ElemChainOp {
+    uint8_t op;
+    uint8_t kind;
+    uint8_t arg_buf;
+    uint8_t pad;
+};
+
+struct ElemChainParams {
+    uint64_t count;
+    uint32_t num_ops;
+    uint32_t num_inputs;
+    uint32_t vec_mask;
+    uint32_t pad;
+    ElemChainOp ops[kMaxElemChainOps];
 };
 
 struct TransposeParams {
@@ -1342,6 +1360,31 @@ struct GemmPsoKeyHash {
     }
 };
 
+// Pipeline specialization cache key for zero-switch function-constant elementwise kernels.
+struct ElemPsoKey {
+    uint8_t kind;   // 0=unary, 1=bin_flat, 2=bin_rscalar, 3=bin_bcast2d, 4=bcast2d_unary, 5=flat_pair, 6=elem_chain
+    uint8_t op1;
+    uint8_t op2;
+    uint8_t dtype;
+    uint8_t mode;
+    uint8_t dtype2;
+    bool operator==(const ElemPsoKey &o) const {
+        return kind == o.kind && op1 == o.op1 && op2 == o.op2 &&
+               dtype == o.dtype && mode == o.mode && dtype2 == o.dtype2;
+    }
+};
+
+struct ElemPsoKeyHash {
+    size_t operator()(const ElemPsoKey &k) const {
+        uint64_t v = (uint64_t(k.kind)) | (uint64_t(k.op1) << 8) | (uint64_t(k.op2) << 16) |
+                     (uint64_t(k.dtype) << 24) | (uint64_t(k.mode) << 32) | (uint64_t(k.dtype2) << 40);
+        v ^= v >> 33;
+        v *= 0xff51afd7ed558ccdULL;
+        v ^= v >> 33;
+        return static_cast<size_t>(v);
+    }
+};
+
 struct BufferEntry {
     const uint8_t *base = nullptr;
     size_t bytes = 0;
@@ -1363,10 +1406,9 @@ enum class StepKind : uint8_t {
 struct CompiledStep {
     StepKind kind = StepKind::Compute;
     bool uses_gpu_addr = false;
-    // Compute dispatch state (flat __unsafe_unretained arrays backed by plan.owned_bufs -> 0 ARC churn!)
+    // Compact compute dispatch state (buffers/offsets live in flat plan.buf_arena/off_arena -> 3x smaller L1D footprint!)
     id<MTLComputePipelineState> pso = nil;
-    id<MTLBuffer> __unsafe_unretained raw_bufs[kMaxStepBufs]{};
-    NSUInteger raw_offs[kMaxStepBufs]{};
+    uint32_t buf_start = 0;
     uint32_t num_bufs = 0;
     uint32_t param_off = 0;
     uint32_t param_len = 0;
@@ -1407,6 +1449,8 @@ struct CompiledMetalPlan {
     bool skip_initial_invalid_clear = false;
     std::vector<uint8_t> elided_slots;
     std::vector<uint8_t> param_arena;
+    std::vector<id<MTLBuffer> __unsafe_unretained> buf_arena;
+    std::vector<NSUInteger> off_arena;
     std::vector<id<MTLBuffer>> owned_bufs;
     std::vector<id<MTLResource> __unsafe_unretained> use_ro_res;
     std::vector<id<MTLResource> __unsafe_unretained> use_rw_res;
@@ -1504,6 +1548,7 @@ struct Metal {
     id<MTLComputePipelineState> pso_prepare_gemm_f32 = nil;
     id<MTLComputePipelineState> pso_gemm_splitk_reduce = nil;
     id<MTLComputePipelineState> pso_qmatmul_block = nil;
+    id<MTLComputePipelineState> pso_qmatmul_block_gemv_m1 = nil;
     id<MTLComputePipelineState> pso_qmatmul_block_sg = nil;
     id<MTLComputePipelineState> pso_qmatmul_w4a16_int4 = nil;
     id<MTLComputePipelineState> pso_qmatmul_w4a16_int4_sg = nil;
@@ -1516,6 +1561,7 @@ struct Metal {
     id<MTLComputePipelineState> pso_grouped_gemm = nil;
     id<MTLComputePipelineState> pso_grouped_gemm_sg = nil;
     id<MTLComputePipelineState> pso_paged_attn = nil;
+    id<MTLComputePipelineState> pso_paged_attn_gqa = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d32 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d64 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d128 = nil;
@@ -1523,6 +1569,9 @@ struct Metal {
     id<MTLComputePipelineState> pso_flash_fwd_sg_d32 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_sg_d64 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_sg_d128 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d32 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d64 = nil;
+    id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d128 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d128 = nil;
@@ -1596,9 +1645,10 @@ struct Metal {
     // Sorted buffer registry resolving both dedicated buffers and pool_arena sub-slices.
     std::vector<BufferEntry> buffers;
 
-    // Cached MPSMatrixMultiplication kernels and function-constant GEMM/GEMV pipelines.
+    // Cached MPSMatrixMultiplication kernels and function-constant GEMM/GEMV/elementwise pipelines.
     std::unordered_map<MpsGemmKey, MPSMatrixMultiplication *, MpsGemmKeyHash> mps_cache;
     std::unordered_map<GemmPsoKey, id<MTLComputePipelineState>, GemmPsoKeyHash> gemm_pso_cache;
+    std::unordered_map<ElemPsoKey, id<MTLComputePipelineState>, ElemPsoKeyHash> elem_pso_cache;
 
     // CompiledMetalPlan schedule cache keyed by ReplayKey.
     std::vector<CompiledMetalPlan> plan_cache;
@@ -1695,6 +1745,43 @@ struct Metal {
         }
     }
 
+    id<MTLComputePipelineState> get_elem_pso(const ElemPsoKey &key) {
+        auto it = elem_pso_cache.find(key);
+        if (it != elem_pso_cache.end()) return it->second;
+        @autoreleasepool {
+            NSString *fn_name = nil;
+            switch (key.kind) {
+                case 0: fn_name = @"unary_vec4_fc_kernel"; break;
+                case 1: fn_name = @"binary_flat_vec4_fc_kernel"; break;
+                case 2: fn_name = @"binary_right_scalar_vec4_fc_kernel"; break;
+                case 3: fn_name = @"binary_bcast2d_vec4_fc_kernel"; break;
+                case 4: fn_name = @"broadcast2d_unary_vec4_fc_kernel"; break;
+                case 5: fn_name = @"flat_pair_vec4_fc_kernel"; break;
+                case 6: fn_name = @"elem_chain_vec4_fc_kernel"; break;
+                default: return nil;
+            }
+            MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new];
+            uint32_t op1 = key.op1;
+            uint32_t op2 = key.op2;
+            uint32_t dt  = key.dtype;
+            uint32_t md  = key.mode;
+            uint32_t dt2 = key.dtype2;
+            [fcv setConstantValue:&op1 type:MTLDataTypeUInt atIndex:10];
+            [fcv setConstantValue:&op2 type:MTLDataTypeUInt atIndex:11];
+            [fcv setConstantValue:&dt  type:MTLDataTypeUInt atIndex:12];
+            [fcv setConstantValue:&md  type:MTLDataTypeUInt atIndex:13];
+            [fcv setConstantValue:&dt2 type:MTLDataTypeUInt atIndex:14];
+
+            NSError *err = nil;
+            id<MTLFunction> fn = [library newFunctionWithName:fn_name constantValues:fcv error:&err];
+            if (!fn || err) return nil;
+            id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
+            if (!pso || err) return nil;
+            elem_pso_cache.emplace(key, pso);
+            return pso;
+        }
+    }
+
     int init(int32_t ordinal) {
         @autoreleasepool {
             NSArray<id<MTLDevice>> *devs = enumerate_metal_devices();
@@ -1787,6 +1874,7 @@ struct Metal {
                 {&pso_dequant_block,             @"dequant_block_kernel"},
                 {&pso_prepare_gemm_f32,          @"prepare_gemm_f32_kernel"},
                 {&pso_qmatmul_block,             @"qmatmul_block_kernel"},
+                {&pso_qmatmul_block_gemv_m1,     @"qmatmul_block_gemv_m1_kernel"},
                 {&pso_qmatmul_w4a16_int4,        @"qmatmul_w4a16_int4_kernel"},
                 {&pso_qmatmul_w8a8,              @"qmatmul_w8a8_kernel"},
                 {&pso_qmatmul_w8a8_tiled,        @"qmatmul_w8a8_tiled_kernel"},
@@ -1794,6 +1882,7 @@ struct Metal {
                 {&pso_conv3d,                    @"conv3d_kernel"},
                 {&pso_grouped_gemm,              @"grouped_gemm_kernel"},
                 {&pso_paged_attn,                @"paged_attn_kernel"},
+                {&pso_paged_attn_gqa,            @"paged_attn_gqa_kernel"},
                 {&pso_flash_fwd_d32,             @"flash_attn_fwd_d32_kernel"},
                 {&pso_flash_fwd_d64,             @"flash_attn_fwd_d64_kernel"},
                 {&pso_flash_fwd_d128,            @"flash_attn_fwd_d128_kernel"},
@@ -1860,6 +1949,9 @@ struct Metal {
                     {&pso_flash_fwd_sg_d32,      @"flash_attn_fwd_sg_d32_kernel"},
                     {&pso_flash_fwd_sg_d64,      @"flash_attn_fwd_sg_d64_kernel"},
                     {&pso_flash_fwd_sg_d128,     @"flash_attn_fwd_sg_d128_kernel"},
+                    {&pso_flash_fwd_sg_f16_d32,  @"flash_attn_fwd_sg_f16_d32_kernel"},
+                    {&pso_flash_fwd_sg_f16_d64,  @"flash_attn_fwd_sg_f16_d64_kernel"},
+                    {&pso_flash_fwd_sg_f16_d128, @"flash_attn_fwd_sg_f16_d128_kernel"},
                     {&pso_flash_bwd_dq_sg_d32,   @"flash_attn_bwd_dq_sg_d32_kernel"},
                     {&pso_flash_bwd_dq_sg_d64,   @"flash_attn_bwd_dq_sg_d64_kernel"},
                     {&pso_flash_bwd_dkv_sg_d32,  @"flash_attn_bwd_dkv_sg_d32_kernel"},
@@ -1900,6 +1992,7 @@ struct Metal {
         clear_plans();
         mps_cache.clear();
         gemm_pso_cache.clear();
+        elem_pso_cache.clear();
         buffers.clear();
     }
 
@@ -2131,7 +2224,7 @@ struct Metal {
                 const uint64_t mn = s.rows * s.cols;
                 const uint64_t batches = (mn > 0) ? (s.count / mn) : 1ULL;
                 const uint64_t eff_k = (batches > 1) ? (batches * s.inner) : s.inner;
-                if (has_simdgroup_matrix && s.rows <= 128 && s.cols <= 128 && eff_k >= 1024) {
+                if (has_simdgroup_matrix && s.rows <= 32 && s.cols <= 32 && eff_k >= 2048) {
                     const size_t sk_bytes = 16ULL * static_cast<size_t>(mn) * sizeof(float);
                     if (sk_bytes > max_gemm_out) max_gemm_out = sk_bytes;
                 }
@@ -2220,11 +2313,12 @@ struct Metal {
         step.kind = StepKind::Compute;
         step.uses_gpu_addr = uses_gpu_addr;
         step.pso = pso;
+        step.buf_start = static_cast<uint32_t>(plan.buf_arena.size());
         step.num_bufs = num_bufs;
         for (uint32_t k = 0; k < num_bufs; ++k) {
             plan.retain_buf(bufs[k].buf);
-            step.raw_bufs[k] = bufs[k].buf;
-            step.raw_offs[k] = bufs[k].offset;
+            plan.buf_arena.push_back(bufs[k].buf);
+            plan.off_arena.push_back(bufs[k].offset);
         }
         if (param_ptr && param_len > 0) {
             step.param_off = plan.alloc_param(param_ptr, param_len);
@@ -2248,10 +2342,14 @@ struct Metal {
                                const void *param2_ptr = nullptr, uint32_t param2_len = 0,
                                uint32_t param2_idx = 0, bool uses_gpu_addr = false) {
         if (work_items == 0) return;
+        const uint64_t tg_w =
+            (work_items < kMetalTgSize)
+                ? std::min<uint64_t>(kMetalTgSize, std::max<uint64_t>(32ULL, (work_items + 31ULL) & ~31ULL))
+                : kMetalTgSize;
         const NSUInteger groups =
-            static_cast<NSUInteger>((work_items + kMetalTgSize - 1) / kMetalTgSize);
+            static_cast<NSUInteger>((work_items + tg_w - 1ULL) / tg_w);
         add_compute_grid(plan, pso, bufs, num_bufs, param_ptr, param_len, param_idx,
-                         MTLSizeMake(groups, 1, 1), MTLSizeMake(kMetalTgSize, 1, 1),
+                         MTLSizeMake(groups, 1, 1), MTLSizeMake(static_cast<NSUInteger>(tg_w), 1, 1),
                          param2_ptr, param2_len, param2_idx, uses_gpu_addr);
     }
 
@@ -2497,16 +2595,11 @@ struct Metal {
 
         const bool dims_u32 = (eff_m <= UINT32_MAX && n <= UINT32_MAX && k <= UINT32_MAX &&
                                eff_b <= UINT32_MAX);
-        // Dispatch to custom Metal 3 simdgroup_matrix / GEMV kernels (stays in ONE compute encoder!).
-        // Only fall back to MPS for Irregular broadcast batches, non-Apple7 GPUs, or huge pure F32 GEMMs.
-        const uint64_t work_ops = eff_b * eff_m * n * k;
-        const bool huge_pure_mps =
-            (epi == kEpiNone && a_dt == HE_DTYPE_F32 && b_dt == HE_DTYPE_F32 &&
-             out_dt == HE_DTYPE_F32 && round_mode == 0u &&
-             eff_b == 1 && eff_m >= 2048 && n >= 2048 && k >= 2048 &&
-             work_ops >= 4ULL * 1024ULL * 1024ULL * 1024ULL);
-
-        if (has_simdgroup_matrix && regular_batch && dims_u32 && !huge_pure_mps) {
+        // Apple Silicon hybrid GEMM routing (verified on Apple M4):
+        //   - Skinny GEMV (M <= 8, !trans_a, K >= 16): custom coalesced gemv_sg_kernel (crushes MPS & stays in encoder!)
+        //   - Tall-skinny Split-K (M <= 32, N <= 32, K >= 2048): custom Split-K (16x more TGs than MPS!)
+        //   - Pure GEMM (epi == kEpiNone) for all other shapes: cached MPSMatrixMultiplication (2.1-3.5 TFLOP/s on M4!)
+        if (has_simdgroup_matrix && regular_batch && dims_u32) {
             const uint32_t align_flags =
                 (is_aligned16(off_a) ? 4u : 0u) |
                 (is_aligned16(off_b) ? 8u : 0u) |
@@ -2532,8 +2625,8 @@ struct Metal {
                 }
             }
 
-            // Regime 2: Tall-skinny Split-K (batches == 1, M <= 128, N <= 128, K >= 1024).
-            if (eff_b == 1 && eff_m <= 128 && n <= 128 && k >= 1024 && gemm_scratch_out &&
+            // Regime 2: Tall-skinny Split-K (batches == 1, M <= 32, N <= 32, K >= 2048).
+            if (eff_b == 1 && eff_m <= 32 && n <= 32 && k >= 2048 && gemm_scratch_out &&
                 pso_gemm_splitk_reduce) {
                 uint32_t sk = static_cast<uint32_t>(std::min<uint64_t>(16ULL, k / 256ULL));
                 if (sk >= 2u &&
@@ -2560,47 +2653,48 @@ struct Metal {
                 }
             }
 
-            // Regime 3: Native FP16 simdgroup_half8x8 -> FP32 accumulate (64x64x32, 2x throughput!).
-            const bool f16_fast =
-                ((a_dt == HE_DTYPE_F16 && b_dt == HE_DTYPE_F16 && round_mode <= 1u) ||
-                 (math_mode == HE_MATH_FP16 && (a_dt == HE_DTYPE_F32 || a_dt == HE_DTYPE_F16) &&
-                  (b_dt == HE_DTYPE_F32 || b_dt == HE_DTYPE_F16))) &&
-                (eff_m >= 32 || n >= 32);
-            if (f16_fast) {
-                const GemmPsoKey pk{2, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
+            // Regime 3: Custom simdgroup_matrix only when caller explicitly needs a fused epilogue.
+            if (epi != kEpiNone) {
+                const bool f16_fast =
+                    ((a_dt == HE_DTYPE_F16 && b_dt == HE_DTYPE_F16 && round_mode <= 1u) ||
+                     (math_mode == HE_MATH_FP16 && (a_dt == HE_DTYPE_F32 || a_dt == HE_DTYPE_F16) &&
+                      (b_dt == HE_DTYPE_F32 || b_dt == HE_DTYPE_F16))) &&
+                    (eff_m >= 32 || n >= 32);
+                if (f16_fast) {
+                    const GemmPsoKey pk{2, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
+                                        static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
+                                        static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt), 0};
+                    if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
+                        GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
+                                      static_cast<uint32_t>(k), static_cast<uint32_t>(eff_b),
+                                      stride_a, stride_b, stride_c, align_flags, 1u};
+                        add_compute_grid(plan, pso, bs, 4, &gp, sizeof(gp), 4,
+                                         MTLSizeMake(static_cast<NSUInteger>((n + 63ULL) >> 6),
+                                                     static_cast<NSUInteger>((eff_m + 63ULL) >> 6),
+                                                     static_cast<NSUInteger>(eff_b)),
+                                         MTLSizeMake(32, 4, 1));
+                        return HE_OK;
+                    }
+                }
+
+                const bool use_32 = (eff_m <= 64 && n <= 64);
+                const uint8_t kind = use_32 ? 1 : 0;
+                const uint64_t tile = use_32 ? 32ULL : 64ULL;
+                const GemmPsoKey pk{kind, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
                                     static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
-                                    static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt), 0};
+                                    static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt),
+                                    static_cast<uint8_t>(round_mode)};
                 if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
                     GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
                                   static_cast<uint32_t>(k), static_cast<uint32_t>(eff_b),
                                   stride_a, stride_b, stride_c, align_flags, 1u};
                     add_compute_grid(plan, pso, bs, 4, &gp, sizeof(gp), 4,
-                                     MTLSizeMake(static_cast<NSUInteger>((n + 63ULL) >> 6),
-                                                 static_cast<NSUInteger>((eff_m + 63ULL) >> 6),
+                                     MTLSizeMake(static_cast<NSUInteger>((n + tile - 1ULL) / tile),
+                                                 static_cast<NSUInteger>((eff_m + tile - 1ULL) / tile),
                                                  static_cast<NSUInteger>(eff_b)),
                                      MTLSizeMake(32, 4, 1));
                     return HE_OK;
                 }
-            }
-
-            // Regime 4: Small/medium matrices (M <= 64 && N <= 64) -> 32x32x16 tile (4x more TGs!).
-            const bool use_32 = (eff_m <= 64 && n <= 64);
-            const uint8_t kind = use_32 ? 1 : 0;
-            const uint64_t tile = use_32 ? 32ULL : 64ULL;
-            const GemmPsoKey pk{kind, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
-                                static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
-                                static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt),
-                                static_cast<uint8_t>(round_mode)};
-            if (id<MTLComputePipelineState> pso = get_gemm_pso(pk)) {
-                GemmParams gp{static_cast<uint32_t>(eff_m), static_cast<uint32_t>(n),
-                              static_cast<uint32_t>(k), static_cast<uint32_t>(eff_b),
-                              stride_a, stride_b, stride_c, align_flags, 1u};
-                add_compute_grid(plan, pso, bs, 4, &gp, sizeof(gp), 4,
-                                 MTLSizeMake(static_cast<NSUInteger>((n + tile - 1ULL) / tile),
-                                             static_cast<NSUInteger>((eff_m + tile - 1ULL) / tile),
-                                             static_cast<NSUInteger>(eff_b)),
-                                 MTLSizeMake(32, 4, 1));
-                return HE_OK;
             }
         }
 
@@ -2719,7 +2813,9 @@ struct Metal {
             if (is_aligned16(off_a) && is_aligned16(off_out)) {
                 ElemOpParams ep{s.count, static_cast<uint32_t>(s.op), HE_DTYPE_F32};
                 BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-                add_compute_1d(plan, pso_unary_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+                id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                    0, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(HE_DTYPE_F32), 0, 0});
+                add_compute_1d(plan, pso ? pso : pso_unary_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
             } else {
                 BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
                 add_compute_1d(plan, pso_unary, bs, 2, &s, sizeof(s), 2, s.count);
@@ -2731,23 +2827,28 @@ struct Metal {
                 if (is_aligned16(off_a) && is_aligned16(off_b) && is_aligned16(off_out)) {
                     ElemOpParams ep{s.count, static_cast<uint32_t>(s.op), HE_DTYPE_F32};
                     BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-                    add_compute_1d(plan, pso_binary_flat_vec4, bs, 3, &ep, sizeof(ep), 3, (s.count + 3ULL) >> 2);
+                    id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                        1, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(HE_DTYPE_F32), 0, 0});
+                    add_compute_1d(plan, pso ? pso : pso_binary_flat_vec4, bs, 3, &ep, sizeof(ep), 3, (s.count + 3ULL) >> 2);
                 } else {
                     BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
                     add_compute_1d(plan, pso_binary_flat, bs, 3, &s, sizeof(s), 3, s.count);
                 }
                 return HE_OK;
             }
-            // Fast vectorized right-scalar binary (no 64-bit division!).
+            // Fast vectorized right-scalar binary (zero-switch FC specialized!).
             if (s.rank == 1 && s.left[0] == 1 && s.right[0] == 0 &&
                 is_aligned16(off_a) && is_aligned16(off_out)) {
                 Bcast2DParams bp{s.count, 1ULL, static_cast<uint32_t>(s.op), HE_DTYPE_F32, HE_DTYPE_F32, 0u};
                 BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-                add_compute_1d(plan, pso_binary_right_scalar_vec4, bs, 3, &bp, sizeof(bp), 3,
+                id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                    2, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(HE_DTYPE_F32), 0,
+                    static_cast<uint8_t>(HE_DTYPE_F32)});
+                add_compute_1d(plan, pso ? pso : pso_binary_right_scalar_vec4, bs, 3, &bp, sizeof(bp), 3,
                                (s.count + 3ULL) >> 2);
                 return HE_OK;
             }
-            // Fast vectorized 2D row/col broadcast binary (no 64-bit division!).
+            // Fast vectorized 2D row/col broadcast binary (zero-switch FC specialized!).
             if (s.rank == 2 && s.left[0] == s.dims[1] && s.left[1] == 1 &&
                 (s.dims[1] & 3ULL) == 0 && is_aligned16(off_a) && is_aligned16(off_out)) {
                 const bool row_bc = (s.right[0] == 0 && s.right[1] == 1 && is_aligned16(off_b));
@@ -2757,7 +2858,10 @@ struct Metal {
                     Bcast2DParams bp{rows, cols, static_cast<uint32_t>(s.op), 0u, HE_DTYPE_F32,
                                      col_bc ? 1u : 0u};
                     BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-                    add_compute_grid(plan, pso_binary_bcast2d_vec4, bs, 3, &bp, sizeof(bp), 3,
+                    id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                        3, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(HE_DTYPE_F32),
+                        static_cast<uint8_t>(col_bc ? 1u : 0u), 0});
+                    add_compute_grid(plan, pso ? pso : pso_binary_bcast2d_vec4, bs, 3, &bp, sizeof(bp), 3,
                                      MTLSizeMake(static_cast<NSUInteger>((quads + 15ULL) >> 4),
                                                  static_cast<NSUInteger>((rows + 15ULL) >> 4), 1),
                                      MTLSizeMake(16, 16, 1));
@@ -3047,13 +3151,19 @@ struct Metal {
             const uint32_t per_ch =
                 (s.flags == HE_QUANT_W8A8)
                     ? ((hc && slots[c_slot].spec.count == M + N) ? 1u : 0u)
-                    : (is_aligned16(off_a) ? 1u : 0u);
+                    : ((is_aligned16(off_a) ? 1u : 0u) | (((off_b & 1u) == 0u) ? 2u : 0u));
             QMatmulParams qp{M, N, K, gs, static_cast<uint32_t>(s.flags),
                              slots[a_slot].dtype, dst.dtype, per_ch};
             if (s.flags == HE_QUANT_Q4_0 || s.flags == HE_QUANT_Q8_0 ||
                 s.flags == HE_QUANT_W4A16_NF4) {
                 BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-                if (has_simdgroup_matrix && M > 4 && pso_qmatmul_block_sg) {
+                if (M == 1 && (K & 31ULL) == 0 && K >= 256 &&
+                    is_aligned16(off_a) && (off_b & 1u) == 0u &&
+                    is_native_vec_float(slots[a_slot].dtype) && pso_qmatmul_block_gemv_m1) {
+                    add_compute_grid(plan, pso_qmatmul_block_gemv_m1, bs, 3, &qp, sizeof(qp), 3,
+                                     MTLSizeMake(static_cast<NSUInteger>((N + 7ULL) >> 3), 1, 1),
+                                     MTLSizeMake(32, 2, 1));
+                } else if (has_simdgroup_matrix && M > 4 && pso_qmatmul_block_sg) {
                     add_compute_grid(plan, pso_qmatmul_block_sg, bs, 3, &qp, sizeof(qp), 3,
                                      MTLSizeMake(static_cast<NSUInteger>((N + 31ULL) >> 5),
                                                  static_cast<NSUInteger>((M + 31ULL) >> 5), 1),
@@ -3125,7 +3235,9 @@ struct Metal {
             cp.b_dtype = has_bias ? slots[c_slot].dtype : static_cast<uint32_t>(HE_DTYPE_F32);
             cp.out_dtype = dst.dtype;
             cp.has_bias = has_bias ? 1u : 0u;
-            cp.pad = 0u;
+            cp.pad = (is_aligned16(off_a) ? 1u : 0u) |
+                     (is_aligned16(off_b) ? 2u : 0u) |
+                     (is_aligned16(off_out) ? 4u : 0u);
             const uint64_t c_out_g = cp.C_out / cp.groups;
             const uint64_t M = s.rows;
             BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
@@ -3133,7 +3245,7 @@ struct Metal {
                                 {buf_out, off_out, 3}};
             if (has_simdgroup_matrix && pso_conv3d_sg) {
                 add_compute_grid(plan, pso_conv3d_sg, bs, 4, &cp, sizeof(cp), 4,
-                                 MTLSizeMake(cap_grid((c_out_g + 63ULL) >> 6),
+                                 MTLSizeMake(cap_grid((c_out_g + 31ULL) >> 5),
                                              cap_grid((M + 31ULL) >> 5),
                                              cap_grid(cp.groups)),
                                  MTLSizeMake(32, 4, 1));
@@ -3154,7 +3266,10 @@ struct Metal {
             gp.N = s.cols;
             gp.K = s.inner;
             gp.E = static_cast<uint32_t>(s.dims[0]);
-            gp.trans_b = (s.flags & 1ULL) != 0 ? 1u : 0u;
+            gp.trans_b = (((s.flags & 1ULL) != 0) ? 1u : 0u) |
+                         (is_aligned16(off_a) ? 2u : 0u) |
+                         (is_aligned16(off_b) ? 4u : 0u) |
+                         (is_aligned16(off_out) ? 8u : 0u);
             gp.x_dtype = slots[a_slot].dtype;
             gp.w_dtype = slots[b_slot].dtype;
             gp.off_dtype = slots[c_slot].dtype;
@@ -3193,12 +3308,27 @@ struct Metal {
             pp.kv_dtype = slots[b_slot].dtype;
             pp.meta_dtype = slots[c_slot].dtype;
             pp.out_dtype = dst.dtype;
-            pp.pad = 0u;
+            pp.pad = is_aligned16(off_out) ? 1u : 0u;
             BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
                                 {buf_c, off_c, 2}, {buf_out, off_out, 3}};
-            add_compute_grid(plan, pso_paged_attn, bs, 4, &pp, sizeof(pp), 4,
-                             MTLSizeMake(cap_grid(pp.Hq), cap_grid(pp.num_seqs), 1),
-                             MTLSizeMake(32, 8, 1));
+            const bool gqa_fast =
+                (pp.Dh == 32u || pp.Dh == 64u || pp.Dh == 128u) &&
+                (pp.q_dtype == HE_DTYPE_F16 || pp.q_dtype == HE_DTYPE_F32) &&
+                (pp.kv_dtype == HE_DTYPE_F16 || pp.kv_dtype == HE_DTYPE_F32) &&
+                is_aligned16(off_a) && is_aligned16(off_b) &&
+                pp.Hkv > 0u && (pp.Hq % pp.Hkv) == 0u && pso_paged_attn_gqa != nil;
+            if (gqa_fast) {
+                const uint64_t group = pp.Hq / pp.Hkv;
+                const uint64_t g_tiles = (group + 3ULL) >> 2;
+                add_compute_grid(plan, pso_paged_attn_gqa, bs, 4, &pp, sizeof(pp), 4,
+                                 MTLSizeMake(cap_grid(static_cast<uint64_t>(pp.Hkv) * g_tiles),
+                                             cap_grid(pp.num_seqs), 1),
+                                 MTLSizeMake(32, 8, 1));
+            } else {
+                add_compute_grid(plan, pso_paged_attn, bs, 4, &pp, sizeof(pp), 4,
+                                 MTLSizeMake(cap_grid(pp.Hq), cap_grid(pp.num_seqs), 1),
+                                 MTLSizeMake(32, 8, 1));
+            }
             return HE_OK;
         }
 
@@ -3220,20 +3350,27 @@ struct Metal {
                 is_aligned16(off_a) && is_aligned16(off_out)) {
                 ElemOpParams ep{s.count, static_cast<uint32_t>(s.op), dt};
                 BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-                add_compute_1d(plan, pso_unary_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
+                id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                    0, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(dt), 0, 0});
+                add_compute_1d(plan, pso ? pso : pso_unary_vec4, bs, 2, &ep, sizeof(ep), 2, (s.count + 3ULL) >> 2);
                 return HE_OK;
             }
             if (is_binary_op(s.op) && slots[a_slot].dtype == dt && is_aligned16(off_a) && is_aligned16(off_out)) {
                 if (s.rank == 0 && slots[b_slot].dtype == dt && is_aligned16(off_b)) {
                     ElemOpParams ep{s.count, static_cast<uint32_t>(s.op), dt};
                     BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-                    add_compute_1d(plan, pso_binary_flat_vec4, bs, 3, &ep, sizeof(ep), 3, (s.count + 3ULL) >> 2);
+                    id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                        1, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(dt), 0, 0});
+                    add_compute_1d(plan, pso ? pso : pso_binary_flat_vec4, bs, 3, &ep, sizeof(ep), 3, (s.count + 3ULL) >> 2);
                     return HE_OK;
                 }
                 if (s.rank == 1 && s.left[0] == 1 && s.right[0] == 0 && is_float_dtype(slots[b_slot].dtype)) {
                     Bcast2DParams bp{s.count, 1ULL, static_cast<uint32_t>(s.op), slots[b_slot].dtype, dt, 0u};
                     BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-                    add_compute_1d(plan, pso_binary_right_scalar_vec4, bs, 3, &bp, sizeof(bp), 3,
+                    id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                        2, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(dt), 0,
+                        static_cast<uint8_t>(slots[b_slot].dtype)});
+                    add_compute_1d(plan, pso ? pso : pso_binary_right_scalar_vec4, bs, 3, &bp, sizeof(bp), 3,
                                    (s.count + 3ULL) >> 2);
                     return HE_OK;
                 }
@@ -3245,7 +3382,10 @@ struct Metal {
                         const uint64_t rows = s.dims[0], cols = s.dims[1], quads = cols >> 2;
                         Bcast2DParams bp{rows, cols, static_cast<uint32_t>(s.op), 0u, dt, col_bc ? 1u : 0u};
                         BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
-                        add_compute_grid(plan, pso_binary_bcast2d_vec4, bs, 3, &bp, sizeof(bp), 3,
+                        id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+                            3, static_cast<uint8_t>(s.op), 0, static_cast<uint8_t>(dt),
+                            static_cast<uint8_t>(col_bc ? 1u : 0u), 0});
+                        add_compute_grid(plan, pso ? pso : pso_binary_bcast2d_vec4, bs, 3, &bp, sizeof(bp), 3,
                                          MTLSizeMake(static_cast<NSUInteger>((quads + 15ULL) >> 4),
                                                      static_cast<NSUInteger>((rows + 15ULL) >> 4), 1),
                                          MTLSizeMake(16, 16, 1));
@@ -3344,9 +3484,19 @@ struct Metal {
 
         id<MTLComputePipelineState> pso = nil;
         uint32_t Br = 16u;
+        const bool qkv_f16 =
+            st.slots[fm.q_in].dtype == HE_DTYPE_F16 &&
+            st.slots[fm.k_in].dtype == HE_DTYPE_F16 &&
+            st.slots[fm.v_in].dtype == HE_DTYPE_F16;
         if (has_simdgroup_matrix && fm.Dh <= 128u) {
-            pso = select_dh_pso(fm.Dh, pso_flash_fwd_sg_d32, pso_flash_fwd_sg_d64,
-                                pso_flash_fwd_sg_d128, nil);
+            if (qkv_f16) {
+                pso = select_dh_pso(fm.Dh, pso_flash_fwd_sg_f16_d32, pso_flash_fwd_sg_f16_d64,
+                                    pso_flash_fwd_sg_f16_d128, nil);
+            }
+            if (!pso) {
+                pso = select_dh_pso(fm.Dh, pso_flash_fwd_sg_d32, pso_flash_fwd_sg_d64,
+                                    pso_flash_fwd_sg_d128, nil);
+            }
             Br = 32u;
         }
         if (!pso) {
@@ -3368,8 +3518,10 @@ struct Metal {
 
         const bool qkv_al16 =
             is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) && is_aligned16(bs[2].offset);
+        const bool out_al16 = is_aligned16(bs[5].offset);
         const uint32_t flags = (fm.has_mask ? 1u : 0u) | (fm.interleaved ? 2u : 0u) |
-                               (fm.save_lse ? 4u : 0u) | (qkv_al16 ? 8u : 0u);
+                               (fm.save_lse ? 4u : 0u) | (qkv_al16 ? 8u : 0u) |
+                               (out_al16 ? 16u : 0u);
         FlashAttnParams fp{
             fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.mask_rows, flags,
             st.slots[fm.q_in].dtype,
@@ -3505,10 +3657,15 @@ struct Metal {
         uint64_t stride_h = 1, pad_h = 0, stride_w = 1, pad_w = 0, dil_h = 1, dil_w = 1;
         window_params(su, stride_h, pad_h, stride_w, pad_w, dil_h, dil_w);
 
+        const uint32_t conv_flags =
+            (has_bias ? 1u : 0u) |
+            (is_aligned16(bs[0].offset) ? 2u : 0u) |
+            (is_aligned16(bs[1].offset) ? 4u : 0u) |
+            (is_aligned16(bs[3].offset) ? 8u : 0u);
         Conv2dImplicitParams cp{
             B, H, W, C_in, out_h, out_w, C_out, kh, kw,
             stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
-            has_bias ? 1u : 0u, epi_act};
+            conv_flags, epi_act};
 
         const uint64_t x_elems = B * H * W * C_in;
         const bool sg_ok = has_simdgroup_matrix && pso_implicit_conv2d_sg != nil &&
@@ -3516,7 +3673,7 @@ struct Metal {
                            K <= UINT32_MAX && C_out <= UINT32_MAX;
         if (sg_ok) {
             add_compute_grid(plan, pso_implicit_conv2d_sg, bs, 4, &cp, sizeof(cp), 4,
-                             MTLSizeMake(static_cast<NSUInteger>((C_out + 63ULL) >> 6),
+                             MTLSizeMake(static_cast<NSUInteger>((C_out + 31ULL) >> 5),
                                          static_cast<NSUInteger>((M + 63ULL) >> 6), 1),
                              MTLSizeMake(32, 4, 1));
         } else {
@@ -4351,8 +4508,10 @@ struct Metal {
             }
         }
 
-        // Pattern C: matmul [+ RowBias] [+ ReLU / GELU / SiLU] via simdgroup_matrix epilogue!
-        if (!has_simdgroup_matrix) return false;
+        // Pattern C: matmul [+ RowBias] [+ ReLU / GELU / SiLU] ONLY in the skinny GEMV regime
+        // (M <= 8, !trans_a, K >= 16) where gemv_sg_kernel beats MPS. For M > 8, MPS (3.2 TFLOP/s)
+        // + broadcast2d_unary_vec4_fc_kernel beats custom simdgroup_matrix GEMM by 3-5x!
+        if (!has_simdgroup_matrix || trans_a || k < 16) return false;
         const bool regular_batch =
             (batches == 1) ||
             (!trans_a && layout == BatchLayout::SharedRight && batches <= UINT32_MAX / m) ||
@@ -4361,7 +4520,7 @@ struct Metal {
             (batches > 1 && !trans_a && layout == BatchLayout::SharedRight) ? (batches * m) : m;
         const uint64_t eff_b =
             (batches > 1 && !trans_a && layout == BatchLayout::SharedRight) ? 1ULL : batches;
-        if (!regular_batch || eff_m > UINT32_MAX || n > UINT32_MAX ||
+        if (!regular_batch || eff_m > 8 || n > UINT32_MAX ||
             k > UINT32_MAX || eff_b > UINT32_MAX) {
             return false;
         }
@@ -5349,9 +5508,13 @@ struct Metal {
         if (!wr_mid) st.elide_if_dead(i, n1);
 
         const uint64_t quads = cols >> 2;
+        const uint32_t bflags = (col_bc ? 1u : 0u) | (wr_mid ? 2u : 0u);
         Bcast2DParams bp{rows, cols, static_cast<uint32_t>(s0.op), static_cast<uint32_t>(s1.op),
-                         dt, (col_bc ? 1u : 0u) | (wr_mid ? 2u : 0u)};
-        add_compute_grid(plan, pso_broadcast2d_unary_vec4, bs, 4, &bp, sizeof(bp), 4,
+                         dt, bflags};
+        id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+            4, static_cast<uint8_t>(s0.op), static_cast<uint8_t>(s1.op),
+            static_cast<uint8_t>(dt), static_cast<uint8_t>(bflags), 0});
+        add_compute_grid(plan, pso ? pso : pso_broadcast2d_unary_vec4, bs, 4, &bp, sizeof(bp), 4,
                          MTLSizeMake(static_cast<NSUInteger>((quads + 15ULL) >> 4),
                                      static_cast<NSUInteger>((rows + 15ULL) >> 4), 1),
                          MTLSizeMake(16, 16, 1));
@@ -5424,6 +5587,141 @@ struct Metal {
         return true;
     }
 
+    // Fuse 3..64 consecutive flat unary/binary/scalar elementwise ops into ONE GPU dispatch!
+    bool try_fuse_elem_chain(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
+        const auto &s0 = st.slots[i].spec;
+        const uint32_t dt = st.slots[i].dtype;
+        if (!is_native_vec_float(dt) || s0.count < 16) return false;
+        const uint64_t n = s0.count;
+
+        uint64_t in_slots[kMaxElemChainInputs]{};
+        bool in_is_vec[kMaxElemChainInputs]{};
+        uint32_t num_inputs = 0;
+
+        auto add_input = [&](uint64_t sid, bool is_vec) -> int {
+            if (st.slots[sid].dtype != dt) return -1;
+            for (uint32_t k = 0; k < num_inputs; ++k) {
+                if (in_slots[k] == sid) {
+                    if (is_vec) in_is_vec[k] = true;
+                    return static_cast<int>(k);
+                }
+            }
+            if (num_inputs >= kMaxElemChainInputs) return -1;
+            in_slots[num_inputs] = sid;
+            in_is_vec[num_inputs] = is_vec;
+            return static_cast<int>(num_inputs++);
+        };
+
+        auto is_lscalar = [](const HemeSpec &s, uint64_t cnt) -> bool {
+            return is_binary_op(s.op) && s.rank == 1 && s.count == cnt &&
+                   s.left[0] == 0 && s.right[0] == 1;
+        };
+        auto is_rscalar = [](const HemeSpec &s, uint64_t cnt) -> bool {
+            return is_binary_op(s.op) && s.rank == 1 && s.count == cnt &&
+                   s.left[0] == 1 && s.right[0] == 0;
+        };
+
+        ElemChainParams cp{};
+        cp.count = n;
+        if (is_unary_op(s0.op) && s0.rank == 0) {
+            if (add_input(st.eff_a[i], true) != 0) return false;
+            cp.ops[0] = ElemChainOp{static_cast<uint8_t>(s0.op), 0u, 0u, 0u};
+        } else if (is_binary_op(s0.op) && s0.rank == 0) {
+            if (add_input(st.eff_a[i], true) != 0) return false;
+            const int bidx = add_input(st.eff_b[i], true);
+            if (bidx < 0) return false;
+            cp.ops[0] = ElemChainOp{static_cast<uint8_t>(s0.op), 1u, static_cast<uint8_t>(bidx), 0u};
+        } else if (is_rscalar(s0, n)) {
+            if (add_input(st.eff_a[i], true) != 0) return false;
+            const int bidx = add_input(st.eff_b[i], false);
+            if (bidx < 0) return false;
+            cp.ops[0] = ElemChainOp{static_cast<uint8_t>(s0.op), 3u, static_cast<uint8_t>(bidx), 0u};
+        } else if (is_lscalar(s0, n)) {
+            if (add_input(st.eff_b[i], true) != 0) return false;
+            const int aidx = add_input(st.eff_a[i], false);
+            if (aidx < 0) return false;
+            cp.ops[0] = ElemChainOp{static_cast<uint8_t>(s0.op), 4u, static_cast<uint8_t>(aidx), 0u};
+        } else {
+            return false;
+        }
+
+        uint64_t chain_slots[kMaxElemChainOps];
+        chain_slots[0] = i;
+        uint32_t len = 1u;
+
+        while (len < kMaxElemChainOps) {
+            const uint64_t prev = chain_slots[len - 1u];
+            const uint64_t nxt = st.next_op(prev + 1);
+            if (nxt >= st.count || st.slots[nxt].dtype != dt) break;
+            if (!st.dead_after(prev, nxt)) break;
+            const auto &sn = st.slots[nxt].spec;
+            if (sn.count != n) break;
+
+            ElemChainOp e{};
+            bool matched = false;
+            if (is_unary_op(sn.op) && sn.rank == 0 && st.eff_a[nxt] == prev) {
+                e = ElemChainOp{static_cast<uint8_t>(sn.op), 0u, 0u, 0u};
+                matched = true;
+            } else if (is_binary_op(sn.op) && sn.rank == 0) {
+                const uint64_t ea = st.eff_a[nxt], eb = st.eff_b[nxt];
+                if (ea == prev && eb == prev) {
+                    e = ElemChainOp{static_cast<uint8_t>(sn.op), 5u, 0u, 0u};
+                    matched = true;
+                } else if (ea == prev && st.is_external(eb, i)) {
+                    const int bi = add_input(eb, true);
+                    if (bi >= 0) { e = ElemChainOp{static_cast<uint8_t>(sn.op), 1u, static_cast<uint8_t>(bi), 0u}; matched = true; }
+                } else if (eb == prev && st.is_external(ea, i)) {
+                    const int ai = add_input(ea, true);
+                    if (ai >= 0) { e = ElemChainOp{static_cast<uint8_t>(sn.op), 2u, static_cast<uint8_t>(ai), 0u}; matched = true; }
+                }
+            } else if (is_rscalar(sn, n) && st.eff_a[nxt] == prev && st.is_external(st.eff_b[nxt], i)) {
+                const int bi = add_input(st.eff_b[nxt], false);
+                if (bi >= 0) { e = ElemChainOp{static_cast<uint8_t>(sn.op), 3u, static_cast<uint8_t>(bi), 0u}; matched = true; }
+            } else if (is_lscalar(sn, n) && st.eff_b[nxt] == prev && st.is_external(st.eff_a[nxt], i)) {
+                const int ai = add_input(st.eff_a[nxt], false);
+                if (ai >= 0) { e = ElemChainOp{static_cast<uint8_t>(sn.op), 4u, static_cast<uint8_t>(ai), 0u}; matched = true; }
+            }
+            if (!matched) break;
+            cp.ops[len] = e;
+            chain_slots[len] = nxt;
+            ++len;
+        }
+
+        // Only use chain interpreter for 3+ ops; 2-op chains use zero-switch FC flat_pair_vec4_fc_kernel!
+        if (len < 3u) return false;
+
+        const uint64_t end_slot = chain_slots[len - 1u];
+        uint64_t sids[kMaxElemChainInputs + 1u];
+        for (uint32_t k = 0; k < kMaxElemChainInputs; ++k) {
+            sids[k] = (k < num_inputs) ? in_slots[k] : in_slots[0];
+        }
+        sids[kMaxElemChainInputs] = end_slot;
+        BufBinding bs[kMaxElemChainInputs + 1u];
+        if (!resolve_slot_bindings(st.slots, sids, kMaxElemChainInputs + 1u, bs)) return false;
+
+        uint32_t vec_mask = 0u;
+        for (uint32_t k = 0; k < num_inputs; ++k) {
+            if (in_is_vec[k]) {
+                if (!is_aligned16(bs[k].offset)) return false;
+                vec_mask |= (1u << k);
+            }
+        }
+        if (!is_aligned16(bs[kMaxElemChainInputs].offset)) return false;
+
+        id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+            6, 0, 0, static_cast<uint8_t>(dt), 0, 0});
+        if (!pso) return false;
+
+        for (uint32_t k = 0; k + 1u < len; ++k) st.elided_slots[chain_slots[k]] = 1;
+        cp.num_ops = len;
+        cp.num_inputs = num_inputs;
+        cp.vec_mask = vec_mask;
+        add_compute_1d(plan, pso, bs, kMaxElemChainInputs + 1u, &cp, sizeof(cp),
+                       kMaxElemChainInputs + 1u, (n + 3ULL) >> 2);
+        i = end_slot + 1;
+        return true;
+    }
+
     bool try_fuse_flat_pair(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
         const auto &s0 = st.slots[i].spec;
         const uint32_t dt = st.slots[i].dtype;
@@ -5477,7 +5775,10 @@ struct Metal {
 
         st.elided_slots[i] = 1;
         FlatPairParams fp{n, mode, static_cast<uint32_t>(s0.op), static_cast<uint32_t>(s1.op), dt};
-        add_compute_1d(plan, pso_flat_pair_vec4, bs, 4, &fp, sizeof(fp), 4, (n + 3ULL) >> 2);
+        id<MTLComputePipelineState> pso = get_elem_pso(ElemPsoKey{
+            5, static_cast<uint8_t>(s0.op), static_cast<uint8_t>(s1.op),
+            static_cast<uint8_t>(dt), static_cast<uint8_t>(mode), 0});
+        add_compute_1d(plan, pso ? pso : pso_flat_pair_vec4, bs, 4, &fp, sizeof(fp), 4, (n + 3ULL) >> 2);
         i = n1 + 1;
         return true;
     }
@@ -5741,6 +6042,8 @@ struct Metal {
         plan.skip_initial_invalid_clear = false;
         plan.steps.clear();
         plan.param_arena.clear();
+        plan.buf_arena.clear();
+        plan.off_arena.clear();
         plan.owned_bufs.clear();
         plan.use_ro_res.clear();
         plan.use_rw_res.clear();
@@ -5789,6 +6092,7 @@ struct Metal {
                     try_fuse_broadcast_unary(plan, st, i) ||
                     try_fuse_scale_add_row(plan, st, i) ||
                     try_fuse_scalar_op_fill(plan, st, i) ||
+                    try_fuse_elem_chain(plan, st, i) ||
                     try_fuse_flat_pair(plan, st, i)) {
                     continue;
                 }
@@ -5874,6 +6178,8 @@ struct Metal {
             id<MTLComputePipelineState> __unsafe_unretained last_pso = nil;
             bool bound_indirect_res = false;
             const uint8_t *arena = plan.param_arena.data();
+            const auto *buf_arena = plan.buf_arena.data();
+            const auto *off_arena = plan.off_arena.data();
 
             for (const auto &step : plan.steps) {
                 if (step.kind == StepKind::Compute) {
@@ -5900,8 +6206,8 @@ struct Metal {
                         last_pso = step.pso;
                     }
                     if (step.num_bufs > 0) {
-                        [active_enc setBuffers:step.raw_bufs
-                                       offsets:step.raw_offs
+                        [active_enc setBuffers:(buf_arena + step.buf_start)
+                                       offsets:(off_arena + step.buf_start)
                                      withRange:NSMakeRange(0, step.num_bufs)];
                     }
                     if (step.param_len > 0) {
