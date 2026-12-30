@@ -1,11 +1,51 @@
-// C11 dlopen/dlsym FFI bridge between Blood (`cuda/abi.blood`) and native HAL libraries (ABI v4).
+// Cross-platform C11 dynamic-library FFI bridge between Blood (`cuda/abi.blood`)
+// and native HAL libraries (ABI v4), using POSIX `dlopen`/`dlsym`/`dlclose`
+// and Windows `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`.
 #include "api.h"
 
-#include <dlfcn.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+typedef HMODULE BridgeLibHandle;
+typedef FARPROC BridgeSymbol;
+
+static BridgeLibHandle bridge_lib_open(const char *path) {
+    return LoadLibraryA(path);
+}
+
+static BridgeSymbol bridge_lib_sym(BridgeLibHandle lib, const char *symbol) {
+    return GetProcAddress(lib, symbol);
+}
+
+static void bridge_lib_close(BridgeLibHandle lib) {
+    if (lib) (void)FreeLibrary(lib);
+}
+#else
+#include <dlfcn.h>
+#include <stdatomic.h>
+
+typedef void *BridgeLibHandle;
+typedef void *BridgeSymbol;
+
+static BridgeLibHandle bridge_lib_open(const char *path) {
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+}
+
+static BridgeSymbol bridge_lib_sym(BridgeLibHandle lib, const char *symbol) {
+    return dlsym(lib, symbol);
+}
+
+static void bridge_lib_close(BridgeLibHandle lib) {
+    if (lib) (void)dlclose(lib);
+}
+#endif
 
 enum {
     HEME_LIB_CACHE_MAX = 32,
@@ -13,12 +53,12 @@ enum {
 };
 
 typedef struct PluginLib {
-    void *library;
+    BridgeLibHandle library;
     struct PluginLib *next;
 } PluginLib;
 
 typedef struct {
-    void *library;
+    BridgeLibHandle library;
     bool owned_library;
     const HemeApi *api;
     void *context;
@@ -27,7 +67,7 @@ typedef struct {
 } Session;
 
 typedef struct {
-    void *library;
+    BridgeLibHandle library;
     bool owned_library;
     const HemeApi *api;
     void *comm;
@@ -35,13 +75,27 @@ typedef struct {
 
 typedef struct {
     char *path;
-    void *library;
+    BridgeLibHandle library;
     const HemeApi *api;
 } CachedLib;
 
-static atomic_flag g_lib_cache_lock = ATOMIC_FLAG_INIT;
 static CachedLib g_lib_cache[HEME_LIB_CACHE_MAX];
 static size_t g_lib_cache_count = 0;
+
+#ifdef _WIN32
+static volatile LONG g_lib_cache_lock = 0;
+
+static void lib_cache_lock(void) {
+    while (InterlockedExchange(&g_lib_cache_lock, 1) != 0) {
+        YieldProcessor();
+    }
+}
+
+static void lib_cache_unlock(void) {
+    InterlockedExchange(&g_lib_cache_lock, 0);
+}
+#else
+static atomic_flag g_lib_cache_lock = ATOMIC_FLAG_INIT;
 
 static void lib_cache_lock(void) {
     while (atomic_flag_test_and_set_explicit(&g_lib_cache_lock, memory_order_acquire)) {
@@ -51,13 +105,14 @@ static void lib_cache_lock(void) {
 static void lib_cache_unlock(void) {
     atomic_flag_clear_explicit(&g_lib_cache_lock, memory_order_release);
 }
+#endif
 
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((destructor))
 static void bridge_lib_cache_cleanup(void) {
     lib_cache_lock();
     for (size_t i = 0; i < g_lib_cache_count; ++i) {
-        if (g_lib_cache[i].library) dlclose(g_lib_cache[i].library);
+        if (g_lib_cache[i].library) bridge_lib_close(g_lib_cache[i].library);
         free(g_lib_cache[i].path);
         g_lib_cache[i].library = NULL;
         g_lib_cache[i].path = NULL;
@@ -68,10 +123,12 @@ static void bridge_lib_cache_cleanup(void) {
 }
 #endif
 
-static int load_api_uncached(const char *path, void **out_lib, const HemeApi **out_api) {
-    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+static int load_api_uncached(const char *path, BridgeLibHandle *out_lib, const HemeApi **out_api) {
+    BridgeLibHandle lib = bridge_lib_open(path);
     if (!lib) return HE_LOAD;
-    HemeEntry entry = (HemeEntry)dlsym(lib, "heme_backend_v1");
+    BridgeSymbol sym = bridge_lib_sym(lib, "heme_backend_v1");
+    HemeEntry entry = NULL;
+    if (sym) memcpy(&entry, &sym, sizeof(entry));
     const HemeApi *api = entry ? entry() : NULL;
     if (!api || api->abi != HEME_ABI || api->spec_size != sizeof(HemeSpec) ||
         !api->open || !api->close || !api->append || !api->update ||
@@ -84,7 +141,7 @@ static int load_api_uncached(const char *path, void **out_lib, const HemeApi **o
         !api->collective_broadcast || !api->collective_allgather ||
         !api->collective_reduce_scatter || !api->collective_alltoall ||
         !api->collective_p2p_send || !api->collective_p2p_recv) {
-        dlclose(lib);
+        bridge_lib_close(lib);
         return HE_ABI;
     }
     *out_lib = lib;
@@ -92,7 +149,7 @@ static int load_api_uncached(const char *path, void **out_lib, const HemeApi **o
     return HE_OK;
 }
 
-static int load_api(const char *path, void **out_lib, const HemeApi **out_api, bool *owned_out) {
+static int load_api(const char *path, BridgeLibHandle *out_lib, const HemeApi **out_api, bool *owned_out) {
     lib_cache_lock();
     for (size_t i = 0; i < g_lib_cache_count; ++i) {
         if (strcmp(g_lib_cache[i].path, path) == 0) {
@@ -105,7 +162,7 @@ static int load_api(const char *path, void **out_lib, const HemeApi **out_api, b
     }
     lib_cache_unlock();
 
-    void *lib = NULL;
+    BridgeLibHandle lib = NULL;
     const HemeApi *api = NULL;
     int status = load_api_uncached(path, &lib, &api);
     if (status != HE_OK) return status;
@@ -124,7 +181,7 @@ static int load_api(const char *path, void **out_lib, const HemeApi **out_api, b
                 *owned_out = false;
                 lib_cache_unlock();
                 free(copy);
-                dlclose(lib);
+                bridge_lib_close(lib);
                 return HE_OK;
             }
         }
@@ -178,7 +235,7 @@ static int resolve_comm_arg(uint64_t comm_handle, const HemeApi *expected_api, v
 
 int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle) {
     if (!path || !handle) return HE_INVALID;
-    void *lib = NULL;
+    BridgeLibHandle lib = NULL;
     const HemeApi *api = NULL;
     bool owned_lib = false;
     int status = load_api(path, &lib, &api, &owned_lib);
@@ -186,7 +243,7 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
     const size_t path_len = strlen(path) + 1;
     Session *s = (Session *)malloc(sizeof(*s) + path_len);
     if (!s) {
-        if (owned_lib) dlclose(lib);
+        if (owned_lib) bridge_lib_close(lib);
         return HE_ALLOC;
     }
     s->library = lib;
@@ -198,7 +255,7 @@ int heme_open(const char *path, int32_t device, uint64_t count, uint64_t *handle
     status = api->open(device, count, &s->context);
     if (status != HE_OK) {
         free(s);
-        if (owned_lib) dlclose(lib);
+        if (owned_lib) bridge_lib_close(lib);
         return status;
     }
     *handle = (uintptr_t)s;
@@ -212,11 +269,11 @@ void heme_close(uint64_t handle) {
     PluginLib *pl = s->plugins;
     while (pl) {
         PluginLib *next = pl->next;
-        if (pl->library) dlclose(pl->library);
+        if (pl->library) bridge_lib_close(pl->library);
         free(pl);
         pl = next;
     }
-    if (s->owned_library && s->library) dlclose(s->library);
+    if (s->owned_library && s->library) bridge_lib_close(s->library);
     free(s);
 }
 
@@ -284,25 +341,25 @@ int heme_register_custom_op_lib(
 ) {
     Session *s = (Session *)(uintptr_t)handle;
     if (!s || !name || !lib_path || !symbol || !op_id_out) return HE_INVALID;
-    void *plib = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    BridgeLibHandle plib = bridge_lib_open(lib_path);
     if (!plib) return HE_LOAD;
-    void *sym = dlsym(plib, symbol);
+    BridgeSymbol sym = bridge_lib_sym(plib, symbol);
     if (!sym) {
-        dlclose(plib);
+        bridge_lib_close(plib);
         return HE_LOAD;
     }
     HemeCustomOpFn fn = NULL;
     memcpy(&fn, &sym, sizeof(fn));
     PluginLib *node = (PluginLib *)malloc(sizeof(*node));
     if (!node) {
-        dlclose(plib);
+        bridge_lib_close(plib);
         return HE_ALLOC;
     }
     uint64_t op_id = 0;
     int status = s->api->register_custom_op(s->context, name, fn, NULL, &op_id);
     if (status != HE_OK) {
         free(node);
-        dlclose(plib);
+        bridge_lib_close(plib);
         return status;
     }
     node->library = plib;
@@ -314,13 +371,13 @@ int heme_register_custom_op_lib(
 
 int heme_device_count(const char *path, int32_t *out) {
     if (!path || !out) return HE_INVALID;
-    void *lib = NULL;
+    BridgeLibHandle lib = NULL;
     const HemeApi *api = NULL;
     bool owned_lib = false;
     int status = load_api(path, &lib, &api, &owned_lib);
     if (status != HE_OK) return status;
     status = api->device_count(out);
-    if (owned_lib) dlclose(lib);
+    if (owned_lib) bridge_lib_close(lib);
     return status;
 }
 
@@ -336,7 +393,7 @@ int heme_device_info(
     uint64_t *name_len
 ) {
     if (!path) return HE_INVALID;
-    void *lib = NULL;
+    BridgeLibHandle lib = NULL;
     const HemeApi *api = NULL;
     bool owned_lib = false;
     int status = load_api(path, &lib, &api, &owned_lib);
@@ -344,7 +401,7 @@ int heme_device_info(
     HemeDeviceInfo info;
     memset(&info, 0, sizeof(info));
     status = api->device_info(device, &info);
-    if (owned_lib) dlclose(lib);
+    if (owned_lib) bridge_lib_close(lib);
     if (status != HE_OK) return status;
     *kind = info.kind;
     *memory_bytes = info.memory_bytes;
@@ -420,14 +477,14 @@ int heme_allreduce_mean(const uint64_t *handles, size_t count, uint64_t slot) {
 
 int heme_comm_unique_id(const char *path, uint8_t *id_out, size_t id_cap, uint64_t *len_out) {
     if (!path || !id_out || !len_out || id_cap == 0) return HE_INVALID;
-    void *lib = NULL;
+    BridgeLibHandle lib = NULL;
     const HemeApi *api = NULL;
     bool owned_lib = false;
     int status = load_api(path, &lib, &api, &owned_lib);
     if (status != HE_OK) return status;
     size_t len = id_cap;
     status = api->comm_unique_id(id_out, &len);
-    if (owned_lib) dlclose(lib);
+    if (owned_lib) bridge_lib_close(lib);
     if (status != HE_OK) return status;
     *len_out = (uint64_t)len;
     return HE_OK;
@@ -445,7 +502,7 @@ int heme_comm_init_rank(
     if (!s || !unique_id || id_len == 0 || !comm_handle_out) return HE_INVALID;
     CommHandle *ch = (CommHandle *)calloc(1, sizeof(*ch));
     if (!ch) return HE_ALLOC;
-    void *lib = NULL;
+    BridgeLibHandle lib = NULL;
     const HemeApi *api = NULL;
     bool owned_lib = false;
     int status = load_api(s->path, &lib, &api, &owned_lib);
@@ -455,7 +512,7 @@ int heme_comm_init_rank(
     }
     status = s->api->comm_init_rank(s->context, world_size, rank, unique_id, id_len, &ch->comm);
     if (status != HE_OK) {
-        if (owned_lib) dlclose(lib);
+        if (owned_lib) bridge_lib_close(lib);
         free(ch);
         return status;
     }
@@ -470,7 +527,7 @@ int heme_comm_destroy(uint64_t comm_handle) {
     if (comm_handle == 0) return HE_OK;
     CommHandle *ch = (CommHandle *)(uintptr_t)comm_handle;
     int status = ch->api->comm_destroy(ch->comm);
-    if (ch->owned_library && ch->library) dlclose(ch->library);
+    if (ch->owned_library && ch->library) bridge_lib_close(ch->library);
     free(ch);
     return status;
 }

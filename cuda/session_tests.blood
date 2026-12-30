@@ -1,0 +1,206 @@
+/// Unit tests for `heme.cuda.Error.message` and scoped linear RAII helpers
+/// (`Session.with_open`, `Session.with_options`, `Comm.try_close`, `Comm.with_init`).
+namespace heme.cuda
+
+@derive(Copy, Eq, Show)
+priv struct BodyBoom {
+    priv tag: u32
+}
+
+priv linear struct ScopedProbe {
+    priv fail_close: bool
+}
+
+priv fn ScopedProbe.close(move p: ScopedProbe, mut closed: u64) fails { Error } {
+    let ScopedProbe { fail_close } = move p
+    closed += 1
+    if fail_close { fail Error.InvalidPlan }
+}
+
+@inline
+priv fn with_probe<T>(
+    fail_close: bool,
+    mut closed: u64,
+    body: ScopedProbe -> T from { body } fails E,
+) -> T fails { Error, E } {
+    let p = ScopedProbe { fail_close }
+    defer ScopedProbe.close(move p, mut closed)?
+    body(p)?
+}
+
+test "cuda Error.message formats every variant cleanly with payloads" {
+    let runtime_err = Error.Runtime(42)
+    let runtime_copy = runtime_err
+    assert runtime_err == runtime_copy
+    assert runtime_err.message().contains("42")
+
+    let rank_err = Error.RankLimit(20)
+    assert rank_err.message().contains("20")
+    assert rank_err.message().contains("16")
+
+    let unit_errs: [Error; 7] = [
+        .Load,
+        .IncompatibleBackend,
+        .NoDevice,
+        .Allocation,
+        .InvalidPlan,
+        .NonFinite,
+        .Blas,
+    ]
+    let seen: Set<str> = Set.new()
+    for err in unit_errs {
+        let msg = err.message()
+        assert !msg.is_empty()
+        assert !seen.contains(msg)
+        let _ = seen.insert(msg)
+    }
+    assert seen.len() == unit_errs.len()
+}
+
+test "scoped defer-close semantics clean up on every exit and preserve body errors" {
+    let closed: u64 = 0
+
+    let v = with_probe<u32>(false, mut closed) { _ => 7u32 }?
+    assert v == 7u32
+    assert closed == 1
+
+    // Close failure propagates when the body succeeds.
+    let close_err = try {
+        let _ = with_probe<u32>(true, mut closed) { _ => 11u32 }?
+        false
+    } catch {
+        Error.InvalidPlan => true
+        _ => ?
+    }
+    assert close_err
+    assert closed == 2
+
+    // Body error wins when BOTH body and close fail, and close still executes.
+    let body_won = try {
+        let _ = with_probe<u32>(true, mut closed) { _ => fail BodyBoom { tag: 99u32 } }?
+        false
+    } catch {
+        BodyBoom { tag } => tag == 99u32
+        Error.InvalidPlan => false
+        _ => ?
+    }
+    assert body_won
+    assert closed == 3
+}
+
+test "Session.with_open and Session.with_options report missing libraries cleanly" {
+    provide { Native } {
+        let g = heme.Graph.new()
+        let _ = g.scalar(1.0)
+
+        let open_failed = try {
+            let _ = Session.with_open<u32>(g, "/no/such/hal.so", 0) { _ => 1u32 }?
+            false
+        } catch {
+            Error.Load => true
+            _ => ?
+        }
+        assert open_failed
+
+        let opts = SessionOptions { math_mode: .Tf32, enable_buffer_pool: true }
+        let opts_failed = try {
+            let _ = Session.with_options<u32>(g, "/no/such/hal.so", 0, opts) { _ => 1u32 }?
+            false
+        } catch {
+            Error.Load => true
+            _ => ?
+        }
+        assert opts_failed
+    }
+}
+
+test "Session.with_open, Session.with_options, and Comm.with_init run against reference backend" {
+    provide { Native } {
+        let ref_path = "./build/libheme_reference.so"
+        if !has_ref_backend(ref_path)? { return }
+
+        let g = heme.Graph.new()
+        let x = g.input(heme.Tensor.new([2, 2], [1.0, -2.0, 3.0, 0.5])?)
+        let y = g.silu(x)?
+        g.forward()?
+        let expected = g.read(y)?
+
+        // 1. Session.with_open normal execution and automatic linear close.
+        let out_default = Session.with_open<heme.Tensor>(g, ref_path, 0) { sess =>
+            sess.forward()?
+            sess.read(y)?
+        }?
+        cuda_assert_close(out_default, expected, 0.0001)
+
+        // 2. Session.with_options applies explicit options and closes cleanly.
+        let fp16_opts = SessionOptions {
+            math_mode: .Fp16,
+            enable_buffer_pool: true,
+            storage_dtype: .F16,
+        }
+        let out_fp16 = Session.with_options<heme.Tensor>(g, ref_path, 0, fp16_opts) { sess =>
+            assert sess.storage_dtype() == .F16
+            sess.forward()?
+            sess.read(y)?
+        }?
+        cuda_assert_close(out_fp16, expected, 0.01)
+
+        // 3. Body error propagates unchanged while Session is still closed cleanly.
+        let sess_body_err = try {
+            let _ = Session.with_open<u32>(g, ref_path, 0) { sess =>
+                sess.forward()?
+                fail BodyBoom { tag: 77u32 }
+            }?
+            false
+        } catch {
+            BodyBoom { tag } => tag == 77u32
+            _ => ?
+        }
+        assert sess_body_err
+
+        // 4. Comm.with_init normal path, invalid rank path, and body error path.
+        let cid = CommId.generate(ref_path)?
+        let rank_seen = Session.with_open<i32>(g, ref_path, 0) { sess =>
+            sess.forward()?
+            Comm.with_init<i32>(sess, 1, 0, cid) { comm =>
+                assert comm.world_size() == 1
+                comm.rank()
+            }?
+        }?
+        assert rank_seen == 0
+
+        let bad_rank = Session.with_open<bool>(g, ref_path, 0) { sess =>
+            let _ = sess.options()
+            try {
+                let _ = Comm.with_init<i32>(sess, 1, 5, cid) { comm => comm.rank() }?
+                false
+            } catch {
+                Error.InvalidPlan => true
+                _ => ?
+            }
+        }?
+        assert bad_rank
+
+        let comm_body_err = Session.with_open<bool>(g, ref_path, 0) { sess =>
+            let _ = sess.options()
+            try {
+                let _ = Comm.with_init<u32>(sess, 1, 0, cid) { comm =>
+                    assert comm.rank() == 0
+                    fail BodyBoom { tag: 55u32 }
+                }?
+                false
+            } catch {
+                BodyBoom { tag } => tag == 55u32
+                _ => ?
+            }
+        }?
+        assert comm_body_err
+
+        // 5. Explicit Comm.try_close succeeds cleanly on a valid communicator.
+        Session.with_open<()>(g, ref_path, 0) { sess =>
+            let _ = sess.options()
+            let c = Comm.init_rank(sess, 1, 0, cid)?
+            Comm.try_close(move c)?
+        }?
+    }
+}
