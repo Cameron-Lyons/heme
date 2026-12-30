@@ -1,0 +1,953 @@
+/// Extended spatial operations: `Upsample1d`/`Upsample3d`, `Bicubic`/`Area`/`Antialias`
+/// interpolation with `scale_factor` and `align_corners`, 2D bicubic & 3D `grid_sample`,
+/// 2D/3D `affine_grid`, `roi_align`, `roi_pool`, and `nms`/`batched_nms`.
+namespace heme
+
+// =========================================================================
+// 1. Extended Interpolation & Upsampling (1D, 2D, 3D)
+// =========================================================================
+
+/// Full interpolation mode selector covering 1D/2D/3D upsampling and antialiasing.
+@derive(Copy, Eq, Show)
+pub enum InterpolateMode {
+    Nearest
+    Linear
+    Bilinear
+    Bicubic
+    Trilinear
+    Area
+}
+
+/// Configuration for `Graph.interpolate*` and `Upsample*` layers.
+@derive(Copy, Show)
+pub struct InterpolateOptions {
+    pub mode: InterpolateMode = .Bilinear
+    pub align_corners: bool = false
+    pub antialias: bool = false
+}
+
+priv fn vsp_linear_axis_weights(
+    in_len: u64,
+    out_len: u64,
+    align_corners: bool,
+    antialias: bool,
+) -> (Vec<Vec<i64>>, Vec<Vec<f32>>) fails { Error } {
+    if in_len == 0 || out_len == 0 { fail .InvalidHyperparameter }
+    // General 1D resampling matrix represented as compact per-output tap lists.
+    let tap_indices: Vec<Vec<i64>> = Vec.with_capacity(out_len)
+    let tap_weights: Vec<Vec<f32>> = Vec.with_capacity(out_len)
+    let scale = if align_corners && out_len > 1 {
+        (in_len - 1).to_f64() / (out_len - 1).to_f64()
+    } else {
+        in_len.to_f64() / out_len.to_f64()
+    }
+    let support = if antialias && scale > 1.0 { scale } else { 1.0 }
+    let inv_sup = 1.0 / support
+    let max_coord = (in_len - 1).to_f64()
+    for j in 0..out_len {
+        let center = if in_len == 1 {
+            0.0
+        } else if align_corners {
+            if out_len == 1 { 0.0 } else { j.to_f64() * scale }
+        } else {
+            (j.to_f64() + 0.5) * scale - 0.5
+        }
+        let lo = std.num.max((center - support).floor().to_i64(), 0i64)
+        let hi = std.num.min((center + support).ceil().to_i64(), (in_len - 1).to_i64())
+        let idxs: Vec<i64> = []
+        let wts: Vec<f32> = []
+        let wsum: f64 = 0.0
+        for k in lo..=hi {
+            let d = (k.to_f64() - std.f64.max(0.0, std.f64.min(center, max_coord))).abs() * inv_sup
+            let w = std.f64.max(0.0, 1.0 - d)
+            if w > 0.0 {
+                idxs.push(k)
+                wts.push(w.to_f32())
+                wsum += w
+            }
+        }
+        if wsum <= 0.0 {
+            let clamped = std.num.clamp(center.round().to_i64(), 0i64, (in_len - 1).to_i64())
+            idxs.push(clamped)
+            wts.push(1.0)
+        } else {
+            for m in 0..wts.len() { wts[m] = (wts[m].to_f64() / wsum).to_f32() }
+        }
+        tap_indices.push(move idxs)
+        tap_weights.push(move wts)
+    }
+    (move tap_indices, move tap_weights)
+}
+
+priv fn vsp_cubic_kernel(x: f64) -> f64 {
+    // Keys' bicubic kernel with a = -0.75 (PyTorch convention).
+    let a = -0.75
+    let ax = x.abs()
+    if ax <= 1.0 {
+        ((a + 2.0) * ax - (a + 3.0)) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        (((a * ax - 5.0 * a) * ax + 8.0 * a) * ax) - 4.0 * a
+    } else {
+        0.0
+    }
+}
+
+priv fn vsp_build_1d_resample_matrix(
+    in_len: u64,
+    out_len: u64,
+    mode: InterpolateMode,
+    align_corners: bool,
+    antialias: bool,
+) -> Tensor fails { Error } {
+    if in_len == 0 || out_len == 0 { fail .InvalidHyperparameter }
+    let mat = Vec.filled(out_len * in_len, 0.0f32)
+    match mode {
+        .Nearest => {
+            for j in 0..out_len {
+                let idx = std.num.min((j * in_len) / out_len, in_len - 1)
+                mat[j * in_len + idx] = 1.0
+            }
+        }
+        .Area => {
+            let scale = in_len.to_f64() / out_len.to_f64()
+            for j in 0..out_len {
+                let start = j.to_f64() * scale
+                let end = (j + 1).to_f64() * scale
+                let lo = start.floor().to_u64()
+                let hi = std.num.min(end.ceil().to_u64(), in_len)
+                let total_w: f64 = 0.0
+                for k in lo..hi {
+                    let ov_lo = std.f64.max(start, k.to_f64())
+                    let ov_hi = std.f64.min(end, (k + 1).to_f64())
+                    let w = std.f64.max(0.0, ov_hi - ov_lo)
+                    mat[j * in_len + k] = w.to_f32()
+                    total_w += w
+                }
+                if total_w > 0.0 {
+                    for k in lo..hi {
+                        mat[j * in_len + k] = (mat[j * in_len + k].to_f64() / total_w).to_f32()
+                    }
+                }
+            }
+        }
+        .Linear | .Bilinear | .Trilinear => {
+            let (idxs, wts) = vsp_linear_axis_weights(in_len, out_len, align_corners, antialias)?
+            for j in 0..out_len {
+                for m in 0..idxs[j].len() {
+                    let k = idxs[j][m].to_u64()
+                    mat[j * in_len + k] += wts[j][m]
+                }
+            }
+        }
+        .Bicubic => {
+            let scale = if align_corners && out_len > 1 {
+                (in_len - 1).to_f64() / (out_len - 1).to_f64()
+            } else {
+                in_len.to_f64() / out_len.to_f64()
+            }
+            let support = if antialias && scale > 1.0 { 2.0 * scale } else { 2.0 }
+            let inv_s = if antialias && scale > 1.0 { 1.0 / scale } else { 1.0 }
+            for j in 0..out_len {
+                let center = if in_len == 1 {
+                    0.0
+                } else if align_corners {
+                    if out_len == 1 { 0.0 } else { j.to_f64() * scale }
+                } else {
+                    (j.to_f64() + 0.5) * scale - 0.5
+                }
+                let lo = (center - support).floor().to_i64()
+                let hi = (center + support).ceil().to_i64()
+                let wsum: f64 = 0.0
+                let row = Vec.filled(in_len, 0.0f64)
+                for k in lo..=hi {
+                    let w = vsp_cubic_kernel((k.to_f64() - center) * inv_s)
+                    if w != 0.0 {
+                        let ck = std.num.clamp(k, 0i64, (in_len - 1).to_i64()).to_u64()
+                        row[ck] += w
+                        wsum += w
+                    }
+                }
+                if wsum.abs() > 1.0e-12 {
+                    for k in 0..in_len { mat[j * in_len + k] = (row[k] / wsum).to_f32() }
+                } else {
+                    let ck = std.num.clamp(center.round().to_i64(), 0i64, (in_len - 1).to_i64()).to_u64()
+                    mat[j * in_len + ck] = 1.0
+                }
+            }
+        }
+    }
+    Tensor.from_vec([out_len, in_len], move mat)?
+}
+
+// Applies a precomputed 1D resampling matrix `[out_len, in_len]` along `axis` of `x`.
+priv fn vsp_apply_axis_resample_graph(
+    mut g: Graph,
+    x: Node,
+    axis: u64,
+    out_len: u64,
+    mode: InterpolateMode,
+    align_corners: bool,
+    antialias: bool,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    let in_len = sh[axis]
+    if in_len == out_len { return x }
+    let mat = g.constant(vsp_build_1d_resample_matrix(in_len, out_len, mode, align_corners, antialias)?)
+    let outer = if axis == 0 { 1u64 } else { elements(sh[0..axis])? }
+    let inner = if axis + 1 >= sh.len() { 1u64 } else { elements(sh[axis + 1..sh.len()])? }
+    // Reshape [outer, in_len, inner] -> matmul [out_len, in_len] @ [outer, in_len, inner]
+    let x3 = g.reshape(x, [outer, in_len, inner])?
+    let y3 = g.matmul(mat, x3)?
+    let out_sh = sh
+    out_sh[axis] = out_len
+    g.reshape(y3, out_sh)?
+}
+
+priv fn vsp_resolve_scaled_dim(
+    in_len: u64,
+    size: Option<u64>,
+    scale_factor: Option<f32>,
+) -> u64 fails { Error } {
+    match (size, scale_factor) {
+        (.Some(s), .None) => {
+            if s == 0 { fail .InvalidHyperparameter }
+            s
+        }
+        (.None, .Some(sf)) => {
+            if !sf.is_finite() || sf <= 0.0 { fail .InvalidHyperparameter }
+            let out = (in_len.to_f64() * sf.to_f64()).floor().to_u64()
+            if out == 0 { fail .InvalidHyperparameter }
+            out
+        }
+        _ => fail .InvalidHyperparameter
+    }
+}
+
+/// Differentiable 1D NLC interpolation (`[N, L, C]`) supporting `Nearest`, `Linear`, `Bicubic`, `Area`,
+/// `scale_factor`, `align_corners`, and `antialias`.
+pub fn Graph.interpolate1d(
+    mut g: Graph,
+    x: Node,
+    out_len: Option<u64>,
+    scale_factor: Option<f32>,
+    options: InterpolateOptions,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 3 { fail .RankMismatch { expected: 3, actual: sh.len() } }
+    let target = vsp_resolve_scaled_dim(sh[1], out_len, scale_factor)?
+    vsp_apply_axis_resample_graph(
+        mut g, x, 1, target, options.mode, options.align_corners, options.antialias,
+    )?
+}
+
+/// Differentiable 2D NHWC interpolation (`[N, H, W, C]`) supporting `Nearest`, `Bilinear`,
+/// `Bicubic`, `Area`, `scale_factor`, `align_corners`, and `antialias`.
+pub fn Graph.interpolate2d(
+    mut g: Graph,
+    x: Node,
+    out_size: Option<[u64; 2]>,
+    scale_factor: Option<[f32; 2]>,
+    options: InterpolateOptions,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 4 { fail .RankMismatch { expected: 4, actual: sh.len() } }
+    let oh_opt: Option<u64> = match out_size { .Some(s) => .Some(s[0]), .None => .None }
+    let ow_opt: Option<u64> = match out_size { .Some(s) => .Some(s[1]), .None => .None }
+    let sh_opt: Option<f32> = match scale_factor { .Some(s) => .Some(s[0]), .None => .None }
+    let sw_opt: Option<f32> = match scale_factor { .Some(s) => .Some(s[1]), .None => .None }
+    let out_h = vsp_resolve_scaled_dim(sh[1], oh_opt, sh_opt)?
+    let out_w = vsp_resolve_scaled_dim(sh[2], ow_opt, sw_opt)?
+    let a = vsp_apply_axis_resample_graph(
+        mut g, x, 1, out_h, options.mode, options.align_corners, options.antialias,
+    )?
+    vsp_apply_axis_resample_graph(
+        mut g, a, 2, out_w, options.mode, options.align_corners, options.antialias,
+    )?
+}
+
+/// Differentiable 3D NDHWC interpolation (`[N, D, H, W, C]`) supporting `Nearest`, `Trilinear`,
+/// `Area`, `scale_factor`, `align_corners`, and `antialias`.
+pub fn Graph.interpolate3d(
+    mut g: Graph,
+    x: Node,
+    out_size: Option<[u64; 3]>,
+    scale_factor: Option<[f32; 3]>,
+    options: InterpolateOptions,
+) -> Node fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 5 { fail .RankMismatch { expected: 5, actual: sh.len() } }
+    let od_opt: Option<u64> = match out_size { .Some(s) => .Some(s[0]), .None => .None }
+    let oh_opt: Option<u64> = match out_size { .Some(s) => .Some(s[1]), .None => .None }
+    let ow_opt: Option<u64> = match out_size { .Some(s) => .Some(s[2]), .None => .None }
+    let sd_opt: Option<f32> = match scale_factor { .Some(s) => .Some(s[0]), .None => .None }
+    let sh_opt: Option<f32> = match scale_factor { .Some(s) => .Some(s[1]), .None => .None }
+    let sw_opt: Option<f32> = match scale_factor { .Some(s) => .Some(s[2]), .None => .None }
+    let out_d = vsp_resolve_scaled_dim(sh[1], od_opt, sd_opt)?
+    let out_h = vsp_resolve_scaled_dim(sh[2], oh_opt, sh_opt)?
+    let out_w = vsp_resolve_scaled_dim(sh[3], ow_opt, sw_opt)?
+    let a = vsp_apply_axis_resample_graph(
+        mut g, x, 1, out_d, options.mode, options.align_corners, options.antialias,
+    )?
+    let b = vsp_apply_axis_resample_graph(
+        mut g, a, 2, out_h, options.mode, options.align_corners, options.antialias,
+    )?
+    vsp_apply_axis_resample_graph(
+        mut g, b, 3, out_w, options.mode, options.align_corners, options.antialias,
+    )?
+}
+
+/// NLC 1D upsampling layer supporting explicit size or `scale_factor`, `Linear`/`Nearest`/`Area`, and `align_corners`.
+@derive(Copy, Show)
+pub struct Upsample1d {
+    pub out_len: Option<u64> = .None
+    pub scale_factor: Option<f32> = .None
+    pub options: InterpolateOptions = InterpolateOptions { mode: .Linear }
+}
+
+/// Resamples NLC `[N, L, C]` input `x`.
+pub fn Upsample1d.forward(layer: Upsample1d, mut g: Graph, x: Node) -> Node fails { Error } {
+    g.interpolate1d(x, layer.out_len, layer.scale_factor, layer.options)?
+}
+
+/// NDHWC 3D upsampling layer supporting explicit size or `scale_factor`, `Trilinear`/`Nearest`/`Area`, and `align_corners`.
+@derive(Copy)
+pub struct Upsample3d {
+    pub out_size: Option<[u64; 3]> = .None
+    pub scale_factor: Option<[f32; 3]> = .None
+    pub options: InterpolateOptions = InterpolateOptions { mode: .Trilinear }
+}
+
+/// Resamples NDHWC `[N, D, H, W, C]` volume `x`.
+pub fn Upsample3d.forward(layer: Upsample3d, mut g: Graph, x: Node) -> Node fails { Error } {
+    g.interpolate3d(x, layer.out_size, layer.scale_factor, layer.options)?
+}
+
+// =========================================================================
+// 2. Bicubic 2D Grid Sample + 3D Grid Sample + Affine Grid
+// =========================================================================
+
+/// Extended grid sampling interpolation mode including 2D `Bicubic`.
+@derive(Copy, Eq, Show)
+pub enum GridSampleModeEx {
+    Bilinear
+    Nearest
+    Bicubic
+}
+
+priv fn vsp_cubic_weight_graph(mut g: Graph, t: Node, coeff_idx: u64) -> Node fails { Error } {
+    // Keys bicubic basis (a = -0.75) for fractional offset t in [0, 1] at offsets {-1, 0, +1, +2}:
+    // w(-1) = a * (t^3 - 2*t^2 + t)
+    // w(0)  = (a + 2)*t^3 - (a + 3)*t^2 + 1
+    // w(1)  = -(a + 2)*t^3 + (2*a + 3)*t^2 - a*t
+    // w(2)  = -a*t^3 + a*t^2
+    let t2 = g.square(t)?
+    let t3 = g.mul(t2, t)?
+    if coeff_idx == 0 {
+        let p = g.add(g.sub(t3, g.mul(t2, g.scalar(2.0))?)?, t)?
+        return g.mul(p, g.scalar(-0.75))?
+    }
+    if coeff_idx == 1 {
+        let c1 = g.mul(t3, g.scalar(1.25))?
+        let c2 = g.mul(t2, g.scalar(-2.25))?
+        return g.add(g.add(c1, c2)?, g.scalar(1.0))?
+    }
+    if coeff_idx == 2 {
+        let c1 = g.mul(t3, g.scalar(-1.25))?
+        let c2 = g.mul(t2, g.scalar(1.5))?
+        let c3 = g.mul(t, g.scalar(0.75))?
+        return g.add(g.add(c1, c2)?, c3)?
+    }
+    let c1 = g.mul(t3, g.scalar(0.75))?
+    let c2 = g.mul(t2, g.scalar(-0.75))?
+    g.add(c1, c2)?
+}
+
+/// Differentiable 2D NHWC spatial sampling supporting `Bilinear`, `Nearest`, and `Bicubic`
+/// interpolation with `Zeros`, `Border`, or `Reflection` padding.
+pub fn Graph.grid_sample_ex(
+    mut g: Graph,
+    input: Node,
+    grid: Node,
+    mode: GridSampleModeEx,
+    padding: GridPadding,
+    align_corners: bool,
+) -> Node fails { Error } {
+    match mode {
+        .Bilinear => return g.grid_sample(input, grid, .Bilinear, padding, align_corners)?
+        .Nearest => return g.grid_sample(input, grid, .Nearest, padding, align_corners)?
+        .Bicubic => {}
+    }
+    let is = g.shape(input)?.to_vec()
+    let gs = g.shape(grid)?.to_vec()
+    if is.len() != 4 { fail .RankMismatch { expected: 4, actual: is.len() } }
+    if gs.len() != 4 { fail .RankMismatch { expected: 4, actual: gs.len() } }
+    if is[0] != gs[0] || gs[3] != 2 { fail .IncompatibleShapes }
+    let n = is[0]
+    let in_h = is[1]
+    let in_w = is[2]
+    let c = is[3]
+    let spatial_total = elements([n, in_h, in_w])?
+    let _ = elements([n, gs[1], gs[2], c])?
+
+    let gx_in = g.squeeze(g.narrow(grid, 3, 0, 1)?, 3)?
+    let gy_in = g.squeeze(g.narrow(grid, 3, 1, 1)?, 3)?
+    let ix_raw = vx_unnormalize_coord_graph(mut g, gx_in, in_w, align_corners)?
+    let iy_raw = vx_unnormalize_coord_graph(mut g, gy_in, in_h, align_corners)?
+    let ix = match padding {
+        .Border => g.clamp(ix_raw, 0.0, (in_w - 1).to_f32())?
+        .Reflection => vx_reflect_coord_graph(mut g, ix_raw, in_w, align_corners)?
+        .Zeros => ix_raw
+    }
+    let iy = match padding {
+        .Border => g.clamp(iy_raw, 0.0, (in_h - 1).to_f32())?
+        .Reflection => vx_reflect_coord_graph(mut g, iy_raw, in_h, align_corners)?
+        .Zeros => iy_raw
+    }
+
+    let ix0 = g.floor(ix)?
+    let iy0 = g.floor(iy)?
+    let tx = g.sub(ix, ix0)?
+    let ty = g.sub(iy, iy0)?
+
+    let wx: Vec<Node> = Vec.with_capacity(4)
+    let wy: Vec<Node> = Vec.with_capacity(4)
+    for k in 0..4 {
+        wx.push(vsp_cubic_weight_graph(mut g, tx, k)?)
+        wy.push(vsp_cubic_weight_graph(mut g, ty, k)?)
+    }
+
+    let input_flat = g.reshape(input, [spatial_total, c])?
+    let plane = in_h * in_w
+    let bo_vals = Vec.from_fn(n) { b => (b * plane).to_f32() }
+    let batch_offsets = g.constant(Tensor.from_vec([n, 1, 1], move bo_vals)?)
+
+    let acc: Option<Node> = .None
+    let offsets: [f32; 4] = [-1.0, 0.0, 1.0, 2.0]
+    for ky in 0..4 {
+        let cy = g.add(iy0, g.scalar(offsets[ky]))?
+        let row_acc: Option<Node> = .None
+        for kx in 0..4 {
+            let cx = g.add(ix0, g.scalar(offsets[kx]))?
+            let pix = vx_gather_corner_graph(
+                mut g, input_flat, batch_offsets, cx, cy, in_h, in_w, padding,
+            )?
+            let term = g.mul(pix, g.unsqueeze(wx[kx], 3)?)?
+            row_acc = match row_acc {
+                .None => .Some(term)
+                .Some(prev) => .Some(g.add(prev, term)?)
+            }
+        }
+        let .Some(row_val) = row_acc else { fail .InvalidHyperparameter }
+        let weighted_row = g.mul(row_val, g.unsqueeze(wy[ky], 3)?)?
+        acc = match acc {
+            .None => .Some(weighted_row)
+            .Some(prev) => .Some(g.add(prev, weighted_row)?)
+        }
+    }
+    let .Some(out) = acc else { fail .InvalidHyperparameter }
+    out
+}
+
+priv fn vsp_gather_voxel_graph(
+    mut g: Graph,
+    input_flat: Node,
+    batch_offsets: Node,
+    cx: Node,
+    cy: Node,
+    cz: Node,
+    in_d: u64,
+    in_h: u64,
+    in_w: u64,
+    padding: GridPadding,
+) -> Node fails { Error } {
+    let cx_det = g.detach(cx)?
+    let cy_det = g.detach(cy)?
+    let cz_det = g.detach(cz)?
+    let cx_safe = g.clamp(cx_det, 0.0, (in_w - 1).to_f32())?
+    let cy_safe = g.clamp(cy_det, 0.0, (in_h - 1).to_f32())?
+    let cz_safe = g.clamp(cz_det, 0.0, (in_d - 1).to_f32())?
+    let d_off = g.mul(cz_safe, g.scalar((in_h * in_w).to_f32()))?
+    let h_off = g.mul(cy_safe, g.scalar(in_w.to_f32()))?
+    let flat_idx = g.add(batch_offsets, g.add(d_off, g.add(h_off, cx_safe)?)?)?
+    let gathered = g.index_select(input_flat, flat_idx, 0)?
+    if padding is .Zeros {
+        let zero = g.scalar(0.0)
+        let vx = g.mul(g.ge(cx_det, zero)?, g.lt(cx_det, g.scalar(in_w.to_f32()))?)?
+        let vy = g.mul(g.ge(cy_det, zero)?, g.lt(cy_det, g.scalar(in_h.to_f32()))?)?
+        let vz = g.mul(g.ge(cz_det, zero)?, g.lt(cz_det, g.scalar(in_d.to_f32()))?)?
+        let valid = g.unsqueeze(g.mul(g.mul(vx, vy)?, vz)?, 4)?
+        return g.mul(gathered, valid)?
+    }
+    gathered
+}
+
+/// Differentiable 3D NDHWC spatial sampling (`input: [N, D_in, H_in, W_in, C]`,
+/// `grid: [N, D_out, H_out, W_out, 3]` with `(x, y, z)` in `[-1, 1]` corresponding to `(W, H, D)`).
+/// Supports `Nearest` and `Bilinear` (trilinear) modes and `Zeros`, `Border`, `Reflection` padding.
+pub fn Graph.grid_sample3d(
+    mut g: Graph,
+    input: Node,
+    grid: Node,
+    mode: GridSampleMode,
+    padding: GridPadding,
+    align_corners: bool,
+) -> Node fails { Error } {
+    let is = g.shape(input)?.to_vec()
+    let gs = g.shape(grid)?.to_vec()
+    if is.len() != 5 { fail .RankMismatch { expected: 5, actual: is.len() } }
+    if gs.len() != 5 { fail .RankMismatch { expected: 5, actual: gs.len() } }
+    if is[0] != gs[0] || gs[4] != 3 { fail .IncompatibleShapes }
+    let n = is[0]
+    let in_d = is[1]
+    let in_h = is[2]
+    let in_w = is[3]
+    let c = is[4]
+    let spatial_total = elements([n, in_d, in_h, in_w])?
+    let _ = elements([n, gs[1], gs[2], gs[3], c])?
+
+    let gx_in = g.squeeze(g.narrow(grid, 4, 0, 1)?, 4)?
+    let gy_in = g.squeeze(g.narrow(grid, 4, 1, 1)?, 4)?
+    let gz_in = g.squeeze(g.narrow(grid, 4, 2, 1)?, 4)?
+    let ix_raw = vx_unnormalize_coord_graph(mut g, gx_in, in_w, align_corners)?
+    let iy_raw = vx_unnormalize_coord_graph(mut g, gy_in, in_h, align_corners)?
+    let iz_raw = vx_unnormalize_coord_graph(mut g, gz_in, in_d, align_corners)?
+
+    let ix = match padding {
+        .Border => g.clamp(ix_raw, 0.0, (in_w - 1).to_f32())?
+        .Reflection => vx_reflect_coord_graph(mut g, ix_raw, in_w, align_corners)?
+        .Zeros => ix_raw
+    }
+    let iy = match padding {
+        .Border => g.clamp(iy_raw, 0.0, (in_h - 1).to_f32())?
+        .Reflection => vx_reflect_coord_graph(mut g, iy_raw, in_h, align_corners)?
+        .Zeros => iy_raw
+    }
+    let iz = match padding {
+        .Border => g.clamp(iz_raw, 0.0, (in_d - 1).to_f32())?
+        .Reflection => vx_reflect_coord_graph(mut g, iz_raw, in_d, align_corners)?
+        .Zeros => iz_raw
+    }
+
+    let input_flat = g.reshape(input, [spatial_total, c])?
+    let vol = in_d * in_h * in_w
+    let bo_vals = Vec.from_fn(n) { b => (b * vol).to_f32() }
+    let batch_offsets = g.constant(Tensor.from_vec([n, 1, 1, 1], move bo_vals)?)
+
+    match mode {
+        .Nearest => {
+            vsp_gather_voxel_graph(
+                mut g, input_flat, batch_offsets,
+                g.round(ix)?, g.round(iy)?, g.round(iz)?,
+                in_d, in_h, in_w, padding,
+            )?
+        }
+        .Bilinear => {
+            let one = g.scalar(1.0)
+            let ix0 = g.floor(ix)?
+            let iy0 = g.floor(iy)?
+            let iz0 = g.floor(iz)?
+            let ix1 = g.add(ix0, one)?
+            let iy1 = g.add(iy0, one)?
+            let iz1 = g.add(iz0, one)?
+
+            let wx1 = g.sub(ix, ix0)?
+            let wy1 = g.sub(iy, iy0)?
+            let wz1 = g.sub(iz, iz0)?
+            let wx0 = g.sub(one, wx1)?
+            let wy0 = g.sub(one, wy1)?
+            let wz0 = g.sub(one, wz1)?
+
+            let xs: [Node; 2] = [ix0, ix1]
+            let ys: [Node; 2] = [iy0, iy1]
+            let zs: [Node; 2] = [iz0, iz1]
+            let wxs: [Node; 2] = [wx0, wx1]
+            let wys: [Node; 2] = [wy0, wy1]
+            let wzs: [Node; 2] = [wz0, wz1]
+
+            let acc: Option<Node> = .None
+            for dz in 0..2 {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let w = g.unsqueeze(g.mul(g.mul(wxs[dx], wys[dy])?, wzs[dz])?, 4)?
+                        let v = vsp_gather_voxel_graph(
+                            mut g, input_flat, batch_offsets,
+                            xs[dx], ys[dy], zs[dz],
+                            in_d, in_h, in_w, padding,
+                        )?
+                        let term = g.mul(v, w)?
+                        acc = match acc {
+                            .None => .Some(term)
+                            .Some(prev) => .Some(g.add(prev, term)?)
+                        }
+                    }
+                }
+            }
+            let .Some(out) = acc else { fail .InvalidHyperparameter }
+            out
+        }
+    }
+}
+
+priv fn vsp_linspace_grid_coords(len: u64, align_corners: bool) -> Vec<f32> {
+    if len == 1 { return [0.0f32] }
+    Vec.from_fn(len) { i =>
+        let v = -1.0 + 2.0 * (i.to_f64() / (len - 1).to_f64())
+        let scaled = if align_corners { v } else { v * ((len - 1).to_f64() / len.to_f64()) }
+        scaled.to_f32()
+    }
+}
+
+/// Generates a 2D affine sampling grid `[N, out_h, out_w, 2]` from affine matrices `theta: [N, 2, 3]`
+/// (differentiable with respect to `theta`).
+pub fn Graph.affine_grid2d(
+    mut g: Graph,
+    theta: Node,
+    out_h: u64,
+    out_w: u64,
+    align_corners: bool = false,
+) -> Node fails { Error } {
+    let ts = g.shape(theta)?.to_vec()
+    if ts.len() != 3 || ts[1] != 2 || ts[2] != 3 { fail .IncompatibleShapes }
+    if out_h == 0 || out_w == 0 { fail .InvalidHyperparameter }
+    let n = ts[0]
+    let xs = vsp_linspace_grid_coords(out_w, align_corners)
+    let ys = vsp_linspace_grid_coords(out_h, align_corners)
+    let base_vals = Vec.filled(out_h * out_w * 3, 1.0f32)
+    for h in 0..out_h {
+        for w in 0..out_w {
+            let off = (h * out_w + w) * 3
+            base_vals[off] = xs[w]
+            base_vals[off + 1] = ys[h]
+        }
+    }
+    let base = g.constant(Tensor.from_vec([1, out_h * out_w, 3], move base_vals)?)
+    let theta_t = g.permute(theta, [0, 2, 1])?
+    let grid_flat = g.matmul(base, theta_t)?
+    g.reshape(grid_flat, [n, out_h, out_w, 2])?
+}
+
+/// Generates a 3D affine sampling grid `[N, out_d, out_h, out_w, 3]` from affine matrices
+/// `theta: [N, 3, 4]` (differentiable with respect to `theta`).
+pub fn Graph.affine_grid3d(
+    mut g: Graph,
+    theta: Node,
+    out_d: u64,
+    out_h: u64,
+    out_w: u64,
+    align_corners: bool = false,
+) -> Node fails { Error } {
+    let ts = g.shape(theta)?.to_vec()
+    if ts.len() != 3 || ts[1] != 3 || ts[2] != 4 { fail .IncompatibleShapes }
+    if out_d == 0 || out_h == 0 || out_w == 0 { fail .InvalidHyperparameter }
+    let n = ts[0]
+    let xs = vsp_linspace_grid_coords(out_w, align_corners)
+    let ys = vsp_linspace_grid_coords(out_h, align_corners)
+    let zs = vsp_linspace_grid_coords(out_d, align_corners)
+    let vol = out_d * out_h * out_w
+    let base_vals = Vec.filled(vol * 4, 1.0f32)
+    for d in 0..out_d {
+        for h in 0..out_h {
+            for w in 0..out_w {
+                let off = ((d * out_h + h) * out_w + w) * 4
+                base_vals[off] = xs[w]
+                base_vals[off + 1] = ys[h]
+                base_vals[off + 2] = zs[d]
+            }
+        }
+    }
+    let base = g.constant(Tensor.from_vec([1, vol, 4], move base_vals)?)
+    let theta_t = g.permute(theta, [0, 2, 1])?
+    let grid_flat = g.matmul(base, theta_t)?
+    g.reshape(grid_flat, [n, out_d, out_h, out_w, 3])?
+}
+
+// =========================================================================
+// 3. Detection Ops: RoIAlign, RoIPool, NMS, Batched NMS
+// =========================================================================
+
+/// Differentiable NHWC `roi_align` extracting `[K, out_h, out_w, C]` pooled features from
+/// `input: [N, H, W, C]` given `rois: Tensor` of shape `[K, 5]` with rows `(batch_idx, x1, y1, x2, y2)`.
+/// Differentiable with respect to `input` via exact bilinear interpolation over sub-bin sample points.
+pub fn Graph.roi_align(
+    mut g: Graph,
+    input: Node,
+    rois: Tensor,
+    out_h: u64,
+    out_w: u64,
+    spatial_scale: f32 = 1.0,
+    sampling_ratio: i64 = 0,
+    aligned: bool = false,
+) -> Node fails { Error } {
+    let is = g.shape(input)?.to_vec()
+    if is.len() != 4 { fail .RankMismatch { expected: 4, actual: is.len() } }
+    if rois.rank() != 2 || rois.shape()[1] != 5 { fail .IncompatibleShapes }
+    if out_h == 0 || out_w == 0 || !spatial_scale.is_finite() || spatial_scale <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let n = is[0]
+    let in_h = is[1]
+    let in_w = is[2]
+    let c = is[3]
+    let num_rois = rois.shape()[0]
+    let rdata = rois.data()
+    let spatial_total = elements([n, in_h, in_w])?
+    let input_flat = g.reshape(input, [spatial_total, c])?
+    let plane = in_h * in_w
+
+    // Build exact sparse bilinear gather indices & weights for all K * out_h * out_w output slots.
+    let offset = if aligned { 0.5f64 } else { 0.0f64 }
+    let roi_nodes: Vec<Node> = Vec.with_capacity(num_rois)
+    for k in 0..num_rois {
+        let base = k * 5
+        let b_idx = rdata[base].round().to_i64()
+        if b_idx < 0 || b_idx.to_u64() >= n {
+            fail .OutOfBounds { axis: 0, index: std.num.max(b_idx, 0i64).to_u64() }
+        }
+        let batch_off = b_idx.to_u64() * plane
+        let x1 = rdata[base + 1].to_f64() * spatial_scale.to_f64() - offset
+        let y1 = rdata[base + 2].to_f64() * spatial_scale.to_f64() - offset
+        let x2 = rdata[base + 3].to_f64() * spatial_scale.to_f64() - offset
+        let y2 = rdata[base + 4].to_f64() * spatial_scale.to_f64() - offset
+        let roi_w = if aligned { x2 - x1 } else { std.f64.max(x2 - x1, 1.0) }
+        let roi_h = if aligned { y2 - y1 } else { std.f64.max(y2 - y1, 1.0) }
+        let bin_h = roi_h / out_h.to_f64()
+        let bin_w = roi_w / out_w.to_f64()
+        let grid_h: u64 = if sampling_ratio > 0 {
+            sampling_ratio.to_u64()
+        } else {
+            std.num.max(bin_h.ceil().to_i64(), 1i64).to_u64()
+        }
+        let grid_w: u64 = if sampling_ratio > 0 {
+            sampling_ratio.to_u64()
+        } else {
+            std.num.max(bin_w.ceil().to_i64(), 1i64).to_u64()
+        }
+        let inv_count = 1.0 / (grid_h * grid_w).to_f64()
+        let num_pts = out_h * out_w * grid_h * grid_w
+        let i00: Vec<i64> = Vec.with_capacity(num_pts)
+        let i01: Vec<i64> = Vec.with_capacity(num_pts)
+        let i10: Vec<i64> = Vec.with_capacity(num_pts)
+        let i11: Vec<i64> = Vec.with_capacity(num_pts)
+        let w00: Vec<f32> = Vec.with_capacity(num_pts)
+        let w01: Vec<f32> = Vec.with_capacity(num_pts)
+        let w10: Vec<f32> = Vec.with_capacity(num_pts)
+        let w11: Vec<f32> = Vec.with_capacity(num_pts)
+        for ph in 0..out_h {
+            for pw in 0..out_w {
+                for iy in 0..grid_h {
+                    let y = y1 + ph.to_f64() * bin_h + (iy.to_f64() + 0.5) * bin_h / grid_h.to_f64()
+                    for ix in 0..grid_w {
+                        let x = x1 + pw.to_f64() * bin_w + (ix.to_f64() + 0.5) * bin_w / grid_w.to_f64()
+                        if y < -1.0 || y > in_h.to_f64() || x < -1.0 || x > in_w.to_f64() {
+                            i00.push(batch_off.to_i64())
+                            i01.push(batch_off.to_i64())
+                            i10.push(batch_off.to_i64())
+                            i11.push(batch_off.to_i64())
+                            w00.push(0.0)
+                            w01.push(0.0)
+                            w10.push(0.0)
+                            w11.push(0.0)
+                        } else {
+                            let yc = std.f64.max(0.0, std.f64.min(y, (in_h - 1).to_f64()))
+                            let xc = std.f64.max(0.0, std.f64.min(x, (in_w - 1).to_f64()))
+                            let y_lo = yc.floor().to_u64()
+                            let x_lo = xc.floor().to_u64()
+                            let y_hi = std.num.min(y_lo + 1, in_h - 1)
+                            let x_hi = std.num.min(x_lo + 1, in_w - 1)
+                            let ly = yc - y_lo.to_f64()
+                            let lx = xc - x_lo.to_f64()
+                            let hy = 1.0 - ly
+                            let hx = 1.0 - lx
+                            i00.push((batch_off + y_lo * in_w + x_lo).to_i64())
+                            i01.push((batch_off + y_lo * in_w + x_hi).to_i64())
+                            i10.push((batch_off + y_hi * in_w + x_lo).to_i64())
+                            i11.push((batch_off + y_hi * in_w + x_hi).to_i64())
+                            w00.push((hy * hx * inv_count).to_f32())
+                            w01.push((hy * lx * inv_count).to_f32())
+                            w10.push((ly * hx * inv_count).to_f32())
+                            w11.push((ly * lx * inv_count).to_f32())
+                        }
+                    }
+                }
+            }
+        }
+        let g00 = g.index_select(input_flat, g.index_constant(IndexTensor.from_vec([num_pts], move i00)?)?, 0)?
+        let g01 = g.index_select(input_flat, g.index_constant(IndexTensor.from_vec([num_pts], move i01)?)?, 0)?
+        let g10 = g.index_select(input_flat, g.index_constant(IndexTensor.from_vec([num_pts], move i10)?)?, 0)?
+        let g11 = g.index_select(input_flat, g.index_constant(IndexTensor.from_vec([num_pts], move i11)?)?, 0)?
+        let v00 = g.mul(g00, g.constant(Tensor.from_vec([num_pts, 1], move w00)?))?
+        let v01 = g.mul(g01, g.constant(Tensor.from_vec([num_pts, 1], move w01)?))?
+        let v10 = g.mul(g10, g.constant(Tensor.from_vec([num_pts, 1], move w10)?))?
+        let v11 = g.mul(g11, g.constant(Tensor.from_vec([num_pts, 1], move w11)?))?
+        let interp = g.add(g.add(v00, v01)?, g.add(v10, v11)?)?
+        let binned = g.reshape(interp, [out_h, out_w, grid_h * grid_w, c])?
+        let pooled = g.reshape(g.sum_axis(binned, 2)?, [1, out_h, out_w, c])?
+        roi_nodes.push(pooled)
+    }
+    g.concat(roi_nodes, 0)?
+}
+
+/// Differentiable NHWC `roi_pool` extracting `[K, out_h, out_w, C]` max-pooled features from
+/// `input: [N, H, W, C]` given `rois: Tensor` (`[K, 5]`: `(batch_idx, x1, y1, x2, y2)`).
+pub fn Graph.roi_pool(
+    mut g: Graph,
+    input: Node,
+    rois: Tensor,
+    out_h: u64,
+    out_w: u64,
+    spatial_scale: f32 = 1.0,
+) -> Node fails { Error } {
+    let is = g.shape(input)?.to_vec()
+    if is.len() != 4 { fail .RankMismatch { expected: 4, actual: is.len() } }
+    if rois.rank() != 2 || rois.shape()[1] != 5 { fail .IncompatibleShapes }
+    if out_h == 0 || out_w == 0 || !spatial_scale.is_finite() || spatial_scale <= 0.0 {
+        fail .InvalidHyperparameter
+    }
+    let n = is[0]
+    let in_h = is[1]
+    let in_w = is[2]
+    let c = is[3]
+    let num_rois = rois.shape()[0]
+    let rdata = rois.data()
+    let roi_nodes: Vec<Node> = Vec.with_capacity(num_rois)
+    for k in 0..num_rois {
+        let base = k * 5
+        let b_idx = rdata[base].round().to_i64()
+        if b_idx < 0 || b_idx.to_u64() >= n {
+            fail .OutOfBounds { axis: 0, index: std.num.max(b_idx, 0i64).to_u64() }
+        }
+        let x1 = (rdata[base + 1].to_f64() * spatial_scale.to_f64()).round().to_i64()
+        let y1 = (rdata[base + 2].to_f64() * spatial_scale.to_f64()).round().to_i64()
+        let x2 = (rdata[base + 3].to_f64() * spatial_scale.to_f64()).round().to_i64()
+        let y2 = (rdata[base + 4].to_f64() * spatial_scale.to_f64()).round().to_i64()
+        let roi_w = std.num.max(x2 - x1 + 1, 1i64).to_f64()
+        let roi_h = std.num.max(y2 - y1 + 1, 1i64).to_f64()
+        let bin_h = roi_h / out_h.to_f64()
+        let bin_w = roi_w / out_w.to_f64()
+
+        let img = g.narrow(input, 0, b_idx.to_u64(), 1)?
+        let row_nodes: Vec<Node> = Vec.with_capacity(out_h)
+        for ph in 0..out_h {
+            let h_start = std.num.clamp(y1 + (ph.to_f64() * bin_h).floor().to_i64(), 0i64, in_h.to_i64())
+            let h_end = std.num.clamp(y1 + ((ph + 1).to_f64() * bin_h).ceil().to_i64(), 0i64, in_h.to_i64())
+            let col_nodes: Vec<Node> = Vec.with_capacity(out_w)
+            for pw in 0..out_w {
+                let w_start = std.num.clamp(x1 + (pw.to_f64() * bin_w).floor().to_i64(), 0i64, in_w.to_i64())
+                let w_end = std.num.clamp(x1 + ((pw + 1).to_f64() * bin_w).ceil().to_i64(), 0i64, in_w.to_i64())
+                if h_end <= h_start || w_end <= w_start {
+                    col_nodes.push(g.constant(Tensor.zeros([1, 1, 1, c])?))
+                } else {
+                    let sub_h = (h_end - h_start).to_u64()
+                    let sub_w = (w_end - w_start).to_u64()
+                    let patch = g.narrow(g.narrow(img, 1, h_start.to_u64(), sub_h)?, 2, w_start.to_u64(), sub_w)?
+                    let flat = g.reshape(patch, [1, sub_h * sub_w, c])?
+                    let mx = g.reshape(g.max_axis(flat, 1)?, [1, 1, 1, c])?
+                    col_nodes.push(mx)
+                }
+            }
+            row_nodes.push(g.concat(col_nodes, 2)?)
+        }
+        roi_nodes.push(g.concat(row_nodes, 1)?)
+    }
+    g.concat(roi_nodes, 0)?
+}
+
+priv fn vsp_box_iou(
+    ax1: f64, ay1: f64, ax2: f64, ay2: f64,
+    bx1: f64, by1: f64, bx2: f64, by2: f64,
+) -> f64 {
+    let ix1 = std.f64.max(ax1, bx1)
+    let iy1 = std.f64.max(ay1, by1)
+    let ix2 = std.f64.min(ax2, bx2)
+    let iy2 = std.f64.min(ay2, by2)
+    let inter = std.f64.max(0.0, ix2 - ix1) * std.f64.max(0.0, iy2 - iy1)
+    if inter <= 0.0 { return 0.0 }
+    let area_a = std.f64.max(0.0, ax2 - ax1) * std.f64.max(0.0, ay2 - ay1)
+    let area_b = std.f64.max(0.0, bx2 - bx1) * std.f64.max(0.0, by2 - by1)
+    let union = area_a + area_b - inter
+    if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+/// Non-Maximum Suppression (`NMS`) over axis-aligned bounding `boxes: [N, 4]` `(x1, y1, x2, y2)`
+/// and confidence `scores: [N]`, returning kept box indices ordered by decreasing score.
+pub fn nms(boxes: Tensor, scores: Tensor, iou_threshold: f32) -> Vec<u64> fails { Error } {
+    if boxes.rank() != 2 || boxes.shape()[1] != 4 || scores.rank() != 1
+        || boxes.shape()[0] != scores.shape()[0] {
+        fail .IncompatibleShapes
+    }
+    if !iou_threshold.is_finite() || iou_threshold < 0.0 || iou_threshold > 1.0 {
+        fail .InvalidHyperparameter
+    }
+    let n = boxes.shape()[0]
+    let bdata = boxes.data()
+    let sdata = scores.data()
+    let order: Vec<u64> = Vec.from_fn(n) { i => i }
+    // Stable descending sort by score.
+    for i in 1..n {
+        let key = order[i]
+        let ks = sdata[key]
+        let pos = i
+        while pos > 0 && sdata[order[pos - 1]] < ks {
+            order[pos] = order[pos - 1]
+            pos -= 1
+        }
+        order[pos] = key
+    }
+    let suppressed = Vec.filled(n, false)
+    let keep: Vec<u64> = []
+    let thresh = iou_threshold.to_f64()
+    for oi in 0..n {
+        let idx = order[oi]
+        if suppressed[idx] { continue }
+        keep.push(idx)
+        let ab = idx * 4
+        let ax1 = bdata[ab].to_f64()
+        let ay1 = bdata[ab + 1].to_f64()
+        let ax2 = bdata[ab + 2].to_f64()
+        let ay2 = bdata[ab + 3].to_f64()
+        for oj in (oi + 1)..n {
+            let jdx = order[oj]
+            if suppressed[jdx] { continue }
+            let bb = jdx * 4
+            let iou = vsp_box_iou(
+                ax1, ay1, ax2, ay2,
+                bdata[bb].to_f64(), bdata[bb + 1].to_f64(),
+                bdata[bb + 2].to_f64(), bdata[bb + 3].to_f64(),
+            )
+            if iou > thresh { suppressed[jdx] = true }
+        }
+    }
+    keep
+}
+
+/// Class-aware batched Non-Maximum Suppression running independent NMS per class `idxs[i]`
+/// (via coordinate offsetting) and returning kept box indices ordered by decreasing score.
+pub fn batched_nms(
+    boxes: Tensor,
+    scores: Tensor,
+    idxs: [u64],
+    iou_threshold: f32,
+) -> Vec<u64> fails { Error } {
+    if boxes.rank() != 2 || boxes.shape()[1] != 4 || scores.rank() != 1
+        || boxes.shape()[0] != scores.shape()[0] || idxs.len() != boxes.shape()[0] {
+        fail .IncompatibleShapes
+    }
+    let n = boxes.shape()[0]
+    let bdata = boxes.data()
+    let max_coord: f32 = 0.0
+    for v in bdata {
+        let av = v.abs()
+        if av > max_coord { max_coord = av }
+    }
+    let step = max_coord + 1.0
+    let shifted = Vec.filled(n * 4, 0.0f32)
+    for i in 0..n {
+        let off = idxs[i].to_f32() * step
+        let base = i * 4
+        shifted[base] = bdata[base] + off
+        shifted[base + 1] = bdata[base + 1] + off
+        shifted[base + 2] = bdata[base + 2] + off
+        shifted[base + 3] = bdata[base + 3] + off
+    }
+    nms(Tensor.from_vec([n, 4], move shifted)?, scores, iou_threshold)?
+}

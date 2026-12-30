@@ -1,0 +1,769 @@
+/// Extended RNN utilities: `PackedSequence` (skipping padded timesteps), `Graph.scan`-based
+/// non-unrolled RNN/GRU/LSTM execution, and `Initializer`-accepting constructors.
+namespace heme
+
+// =========================================================================
+// 1. PackedSequence (True Padded-Timestep Skipping)
+// =========================================================================
+
+/// Packed variable-length sequence container storing only valid non-padded timesteps sorted
+/// by descending sequence length. At step `t`, only `batch_sizes[t]` active sequences are processed.
+pub struct PackedSequence {
+    /// Flattened valid token features of shape `[sum(lengths), F]`.
+    pub data: Node
+    /// Number of active sequences at each timestep `t in 0..max_len` (non-increasing).
+    pub batch_sizes: Vec<u64>
+    /// Permutation mapping packed batch order -> original batch index.
+    pub sorted_indices: Vec<u64>
+    /// Inverse permutation mapping original batch index -> packed batch index.
+    pub unsorted_indices: Vec<u64>
+    /// Original per-sample sequence lengths (in original batch order).
+    pub lengths: Vec<u64>
+    /// Original `batch_first` layout flag.
+    pub batch_first: bool
+}
+
+/// Packs a padded sequence node `x` (`[B, T, F]` when `batch_first`, else `[T, B, F]`)
+/// with per-sample `lengths` (`1 <= lengths[b] <= T`) into a compact `PackedSequence` containing
+/// zero padded timesteps (differentiable via `index_select` + `concat`).
+pub fn pack_padded_sequence(
+    mut g: Graph,
+    x: Node,
+    lengths: [u64],
+    batch_first: bool = true,
+) -> PackedSequence fails { Error } {
+    let sh = g.shape(x)?.to_vec()
+    if sh.len() != 3 { fail .RankMismatch { expected: 3, actual: sh.len() } }
+    let batch = if batch_first { sh[0] } else { sh[1] }
+    let max_t = if batch_first { sh[1] } else { sh[0] }
+    let feat = sh[2]
+    if lengths.len() != batch || batch == 0 { fail .IncompatibleShapes }
+    let max_len: u64 = 0
+    for len in lengths {
+        if len == 0 || len > max_t { fail .InvalidHyperparameter }
+        if len > max_len { max_len = len }
+    }
+
+    // Stable descending sort of batch indices by sequence length.
+    let sorted: Vec<u64> = Vec.from_fn(batch) { b => b }
+    for i in 1..batch {
+        let key = sorted[i]
+        let kl = lengths[key]
+        let pos = i
+        while pos > 0 && lengths[sorted[pos - 1]] < kl {
+            sorted[pos] = sorted[pos - 1]
+            pos -= 1
+        }
+        sorted[pos] = key
+    }
+    let unsorted = Vec.filled(batch, 0u64)
+    for pos in 0..batch { unsorted[sorted[pos]] = pos }
+
+    // Reorder batch axis to sorted order.
+    let x_tbf = if batch_first { g.permute(x, [1, 0, 2])? } else { x }
+    let sort_i64 = Vec.from_fn(batch) { i => sorted[i].to_i64() }
+    let sort_idx = g.index_constant(IndexTensor.from_vec([batch], move sort_i64)?)?
+    let x_sorted = g.index_select(x_tbf, sort_idx, 1)?
+
+    let batch_sizes: Vec<u64> = Vec.with_capacity(max_len)
+    let chunks: Vec<Node> = Vec.with_capacity(max_len)
+    for t in 0..max_len {
+        let active: u64 = 0
+        while active < batch && lengths[sorted[active]] > t { active += 1 }
+        batch_sizes.push(active)
+        let step_slice = g.reshape(g.narrow(x_sorted, 0, t, 1)?, [batch, feat])?
+        let active_rows = if active == batch {
+            step_slice
+        } else {
+            g.narrow(step_slice, 0, 0, active)?
+        }
+        chunks.push(active_rows)
+    }
+    let data = g.concat(chunks, 0)?
+    PackedSequence {
+        data,
+        batch_sizes,
+        sorted_indices: sorted,
+        unsorted_indices: unsorted,
+        lengths: lengths.to_vec(),
+        batch_first,
+    }
+}
+
+/// Unpacks a `PackedSequence` back into a padded tensor (`[B, T, F]` when `batch_first`,
+/// else `[T, B, F]`) restoring the original unsorted batch order, filling positions past
+/// each sample's length with `padding_value`.
+pub fn pad_packed_sequence(
+    mut g: Graph,
+    packed: PackedSequence,
+    batch_first: bool = true,
+    padding_value: f32 = 0.0,
+    total_length: Option<u64> = .None,
+) -> (Node, Vec<u64>) fails { Error } {
+    let ds = g.shape(packed.data)?.to_vec()
+    if ds.len() != 2 { fail .RankMismatch { expected: 2, actual: ds.len() } }
+    let feat = ds[1]
+    let batch = packed.sorted_indices.len()
+    let max_t = packed.batch_sizes.len()
+    let target_t = match total_length {
+        .Some(tl) => {
+            if tl < max_t { fail .InvalidHyperparameter }
+            tl
+        }
+        .None => max_t
+    }
+
+    let step_nodes: Vec<Node> = Vec.with_capacity(target_t)
+    let offset: u64 = 0
+    for t in 0..max_t {
+        let active = packed.batch_sizes[t]
+        let slice = g.narrow(packed.data, 0, offset, active)?
+        offset += active
+        let full = if active < batch {
+            let pad_rows = g.constant(Tensor.full([batch - active, feat], padding_value)?)
+            g.concat([slice, pad_rows], 0)?
+        } else {
+            slice
+        }
+        step_nodes.push(full)
+    }
+    for _ in max_t..target_t {
+        step_nodes.push(g.constant(Tensor.full([batch, feat], padding_value)?))
+    }
+    let sorted_tbf = g.stack(step_nodes, 0)?
+    let unsort_i64 = Vec.from_fn(batch) { i => packed.unsorted_indices[i].to_i64() }
+    let unsort_idx = g.index_constant(IndexTensor.from_vec([batch], move unsort_i64)?)?
+    let restored_tbf = g.index_select(sorted_tbf, unsort_idx, 1)?
+    let out = if batch_first { g.permute(restored_tbf, [1, 0, 2])? } else { restored_tbf }
+    (out, packed.lengths.clone())
+}
+
+priv fn rnnx_slice_packed_steps(
+    mut g: Graph,
+    data: Node,
+    batch_sizes: [u64],
+) -> Vec<Node> fails { Error } {
+    let steps: Vec<Node> = Vec.with_capacity(batch_sizes.len())
+    let off: u64 = 0
+    for bs in batch_sizes {
+        steps.push(g.narrow(data, 0, off, bs)?)
+        off += bs
+    }
+    steps
+}
+
+priv fn rnnx_run_packed_single(
+    mut g: Graph,
+    packed: PackedSequence,
+    input_dim: u64,
+    hidden_dim: u64,
+    num_layers: u64,
+    bidirectional: bool,
+    dropouts: [Dropout],
+    initial_hidden: Option<Node>,
+    step_cell: (mut Graph, u64, bool, Node, Node) -> Node fails E,
+) -> (PackedSequence, Node) fails { Error, E } {
+    let ds = g.shape(packed.data)?.to_vec()
+    if ds.len() != 2 || ds[1] != input_dim { fail .IncompatibleShapes }
+    let batch = packed.sorted_indices.len()
+    let max_t = packed.batch_sizes.len()
+    let dirs: u64 = if bidirectional { 2 } else { 1 }
+    if initial_hidden is .Some(h0) {
+        rnn_validate_hidden_stack(g, h0, num_layers * dirs, batch, hidden_dim)?
+    }
+    let sort_i64 = Vec.from_fn(batch) { i => packed.sorted_indices[i].to_i64() }
+    let unsort_i64 = Vec.from_fn(batch) { i => packed.unsorted_indices[i].to_i64() }
+    let sort_idx = g.index_constant(IndexTensor.from_vec([batch], move sort_i64)?)?
+    let unsort_idx = g.index_constant(IndexTensor.from_vec([batch], move unsort_i64)?)?
+
+    let cur_data = packed.data
+    let final_hs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
+    for l in 0..num_layers {
+        let step_in = rnnx_slice_packed_steps(mut g, cur_data, packed.batch_sizes)?
+        let fwd_chunks: Vec<Node> = []
+        let rev_chunks: Vec<Node> = []
+
+        // Forward direction: shrink active hidden prefix as sequences finish (never stepping padded tokens!).
+        let h0_fwd = if initial_hidden is .Some(h0) {
+            let sl = g.reshape(g.narrow(h0, 0, l * dirs, 1)?, [batch, hidden_dim])?
+            g.index_select(sl, sort_idx, 0)?
+        } else {
+            g.constant(Tensor.zeros([batch, hidden_dim])?)
+        }
+        let finished_segs: Vec<Node> = []
+        let h_active = h0_fwd
+        let prev_bs = batch
+        for t in 0..max_t {
+            let bs = packed.batch_sizes[t]
+            if bs < prev_bs {
+                finished_segs.push(g.narrow(h_active, 0, bs, prev_bs - bs)?)
+                h_active = g.narrow(h_active, 0, 0, bs)?
+                prev_bs = bs
+            }
+            h_active = step_cell(mut g, l, false, step_in[t], h_active)?
+            fwd_chunks.push(h_active)
+        }
+        // Reassemble final hidden state in sorted order: [h_active (still alive at max_t), finished_segs reversed].
+        let h_parts: Vec<Node> = [h_active]
+        let fi = finished_segs.len()
+        while fi > 0 {
+            fi -= 1
+            h_parts.push(finished_segs[fi])
+        }
+        let h_final_sorted = if h_parts.len() == 1 { h_parts[0] } else { g.concat(h_parts, 0)? }
+        final_hs.push(g.index_select(h_final_sorted, unsort_idx, 0)?)
+
+        if bidirectional {
+            let h0_rev = if initial_hidden is .Some(h0) {
+                let sl = g.reshape(g.narrow(h0, 0, l * dirs + 1, 1)?, [batch, hidden_dim])?
+                g.index_select(sl, sort_idx, 0)?
+            } else {
+                g.constant(Tensor.zeros([batch, hidden_dim])?)
+            }
+            let rev_list: Vec<Node> = Vec.filled(max_t, h0_rev)
+            let h_rev_active = g.narrow(h0_rev, 0, 0, packed.batch_sizes[max_t - 1])?
+            let cur_bs = packed.batch_sizes[max_t - 1]
+            let step: u64 = 0
+            while step < max_t {
+                let t = max_t - 1 - step
+                let bs = packed.batch_sizes[t]
+                if bs > cur_bs {
+                    let newly_active = g.narrow(h0_rev, 0, cur_bs, bs - cur_bs)?
+                    h_rev_active = g.concat([h_rev_active, newly_active], 0)?
+                    cur_bs = bs
+                }
+                h_rev_active = step_cell(mut g, l, true, step_in[t], h_rev_active)?
+                rev_list[t] = h_rev_active
+                step += 1
+            }
+            final_hs.push(g.index_select(h_rev_active, unsort_idx, 0)?)
+            rev_chunks = move rev_list
+        }
+
+        let merged_chunks: Vec<Node> = Vec.with_capacity(max_t)
+        for t in 0..max_t {
+            if bidirectional {
+                merged_chunks.push(g.concat([fwd_chunks[t], rev_chunks[t]], 1)?)
+            } else {
+                merged_chunks.push(fwd_chunks[t])
+            }
+        }
+        cur_data = g.concat(merged_chunks, 0)?
+        if l + 1 < num_layers && !dropouts.is_empty() {
+            cur_data = dropouts[l].forward(mut g, cur_data)?
+        }
+    }
+
+    let out_packed = PackedSequence {
+        data: cur_data,
+        batch_sizes: packed.batch_sizes.clone(),
+        sorted_indices: packed.sorted_indices.clone(),
+        unsorted_indices: packed.unsorted_indices.clone(),
+        lengths: packed.lengths.clone(),
+        batch_first: packed.batch_first,
+    }
+    (move out_packed, g.stack(final_hs, 0)?)
+}
+
+/// Runs `RNN` directly on a `PackedSequence`, skipping all padded timesteps.
+pub fn RNN.forward_packed(
+    layer: RNN,
+    mut g: Graph,
+    packed: PackedSequence,
+    initial_hidden: Option<Node> = .None,
+) -> (PackedSequence, Node) fails { Error } {
+    rnnx_run_packed_single(
+        mut g, packed, layer.input_size(), layer.hidden_size(), layer.cells.len(),
+        layer.bidirectional, layer.dropouts, initial_hidden,
+    ) { mut gr, l, rev, x_t, h =>
+        if rev { layer.reverse_cells[l].forward(mut gr, x_t, h)? }
+        else { layer.cells[l].forward(mut gr, x_t, h)? }
+    }?
+}
+
+/// Runs `GRU` directly on a `PackedSequence`, skipping all padded timesteps.
+pub fn GRU.forward_packed(
+    layer: GRU,
+    mut g: Graph,
+    packed: PackedSequence,
+    initial_hidden: Option<Node> = .None,
+) -> (PackedSequence, Node) fails { Error } {
+    rnnx_run_packed_single(
+        mut g, packed, layer.input_size(), layer.hidden_size(), layer.cells.len(),
+        layer.bidirectional, layer.dropouts, initial_hidden,
+    ) { mut gr, l, rev, x_t, h =>
+        if rev { layer.reverse_cells[l].forward(mut gr, x_t, h)? }
+        else { layer.cells[l].forward(mut gr, x_t, h)? }
+    }?
+}
+
+/// Runs `LSTM` directly on a `PackedSequence` (supporting `proj_size` and bidirectional),
+/// skipping all padded timesteps.
+pub fn LSTM.forward_packed(
+    layer: LSTM,
+    mut g: Graph,
+    packed: PackedSequence,
+    initial_state: Option<(Node, Node)> = .None,
+) -> (PackedSequence, Node, Node) fails { Error } {
+    let ds = g.shape(packed.data)?.to_vec()
+    if ds.len() != 2 || ds[1] != layer.input_size() { fail .IncompatibleShapes }
+    let batch = packed.sorted_indices.len()
+    let max_t = packed.batch_sizes.len()
+    let num_layers = layer.cells.len()
+    let dirs = layer.num_directions()
+    let real_h = layer.real_hidden_size()
+    let cell_h = layer.hidden_size()
+    let init_h: Option<Node> = .None
+    let init_c: Option<Node> = .None
+    if initial_state is .Some(pair) {
+        rnn_validate_hidden_stack(g, pair.0, num_layers * dirs, batch, real_h)?
+        rnn_validate_hidden_stack(g, pair.1, num_layers * dirs, batch, cell_h)?
+        init_h = .Some(pair.0)
+        init_c = .Some(pair.1)
+    }
+    let sort_i64 = Vec.from_fn(batch) { i => packed.sorted_indices[i].to_i64() }
+    let unsort_i64 = Vec.from_fn(batch) { i => packed.unsorted_indices[i].to_i64() }
+    let sort_idx = g.index_constant(IndexTensor.from_vec([batch], move sort_i64)?)?
+    let unsort_idx = g.index_constant(IndexTensor.from_vec([batch], move unsort_i64)?)?
+
+    let cur_data = packed.data
+    let final_hs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
+    let final_cs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
+    for l in 0..num_layers {
+        let step_in = rnnx_slice_packed_steps(mut g, cur_data, packed.batch_sizes)?
+        let fwd_chunks: Vec<Node> = []
+        let rev_chunks: Vec<Node> = []
+
+        let h0_f = if init_h is .Some(h0) {
+            g.index_select(g.reshape(g.narrow(h0, 0, l * dirs, 1)?, [batch, real_h])?, sort_idx, 0)?
+        } else {
+            g.constant(Tensor.zeros([batch, real_h])?)
+        }
+        let c0_f = if init_c is .Some(c0) {
+            g.index_select(g.reshape(g.narrow(c0, 0, l * dirs, 1)?, [batch, cell_h])?, sort_idx, 0)?
+        } else {
+            g.constant(Tensor.zeros([batch, cell_h])?)
+        }
+        let fin_h: Vec<Node> = []
+        let fin_c: Vec<Node> = []
+        let ha = h0_f
+        let ca = c0_f
+        let prev_bs = batch
+        for t in 0..max_t {
+            let bs = packed.batch_sizes[t]
+            if bs < prev_bs {
+                fin_h.push(g.narrow(ha, 0, bs, prev_bs - bs)?)
+                fin_c.push(g.narrow(ca, 0, bs, prev_bs - bs)?)
+                ha = g.narrow(ha, 0, 0, bs)?
+                ca = g.narrow(ca, 0, 0, bs)?
+                prev_bs = bs
+            }
+            let (hn, cn) = layer.cells[l].forward(mut g, step_in[t], ha, ca)?
+            ha = hn
+            ca = cn
+            fwd_chunks.push(ha)
+        }
+        let hp: Vec<Node> = [ha]
+        let cp: Vec<Node> = [ca]
+        let fi = fin_h.len()
+        while fi > 0 {
+            fi -= 1
+            hp.push(fin_h[fi])
+            cp.push(fin_c[fi])
+        }
+        let h_fs = if hp.len() == 1 { hp[0] } else { g.concat(hp, 0)? }
+        let c_fs = if cp.len() == 1 { cp[0] } else { g.concat(cp, 0)? }
+        final_hs.push(g.index_select(h_fs, unsort_idx, 0)?)
+        final_cs.push(g.index_select(c_fs, unsort_idx, 0)?)
+
+        if layer.bidirectional {
+            let h0_r = if init_h is .Some(h0) {
+                g.index_select(g.reshape(g.narrow(h0, 0, l * dirs + 1, 1)?, [batch, real_h])?, sort_idx, 0)?
+            } else {
+                g.constant(Tensor.zeros([batch, real_h])?)
+            }
+            let c0_r = if init_c is .Some(c0) {
+                g.index_select(g.reshape(g.narrow(c0, 0, l * dirs + 1, 1)?, [batch, cell_h])?, sort_idx, 0)?
+            } else {
+                g.constant(Tensor.zeros([batch, cell_h])?)
+            }
+            let rev_list: Vec<Node> = Vec.filled(max_t, h0_r)
+            let cur_bs = packed.batch_sizes[max_t - 1]
+            let hr = g.narrow(h0_r, 0, 0, cur_bs)?
+            let cr = g.narrow(c0_r, 0, 0, cur_bs)?
+            let step: u64 = 0
+            while step < max_t {
+                let t = max_t - 1 - step
+                let bs = packed.batch_sizes[t]
+                if bs > cur_bs {
+                    hr = g.concat([hr, g.narrow(h0_r, 0, cur_bs, bs - cur_bs)?], 0)?
+                    cr = g.concat([cr, g.narrow(c0_r, 0, cur_bs, bs - cur_bs)?], 0)?
+                    cur_bs = bs
+                }
+                let (hn, cn) = layer.reverse_cells[l].forward(mut g, step_in[t], hr, cr)?
+                hr = hn
+                cr = cn
+                rev_list[t] = hr
+                step += 1
+            }
+            final_hs.push(g.index_select(hr, unsort_idx, 0)?)
+            final_cs.push(g.index_select(cr, unsort_idx, 0)?)
+            rev_chunks = move rev_list
+        }
+
+        let merged: Vec<Node> = Vec.with_capacity(max_t)
+        for t in 0..max_t {
+            if layer.bidirectional {
+                merged.push(g.concat([fwd_chunks[t], rev_chunks[t]], 1)?)
+            } else {
+                merged.push(fwd_chunks[t])
+            }
+        }
+        cur_data = g.concat(merged, 0)?
+        if l + 1 < num_layers && !layer.dropouts.is_empty() {
+            cur_data = layer.dropouts[l].forward(mut g, cur_data)?
+        }
+    }
+
+    let out_packed = PackedSequence {
+        data: cur_data,
+        batch_sizes: packed.batch_sizes.clone(),
+        sorted_indices: packed.sorted_indices.clone(),
+        unsorted_indices: packed.unsorted_indices.clone(),
+        lengths: packed.lengths.clone(),
+        batch_first: packed.batch_first,
+    }
+    (move out_packed, g.stack(final_hs, 0)?, g.stack(final_cs, 0)?)
+}
+
+// =========================================================================
+// 2. Scan-Based Non-Unrolled RNN / GRU / LSTM (`Graph.scan`)
+// =========================================================================
+
+/// Executes `RNN` without unrolling across sequence length `T` by lowering each layer/direction
+/// to a single compact `Op.Scan` node (O(1) graph size independent of `T`).
+pub fn RNN.forward_scan(
+    layer: RNN,
+    mut g: Graph,
+    x: Node,
+    initial_hidden: Option<Node> = .None,
+) -> (Node, Node) fails { Error } {
+    let (batch, _seq_len) = cw_rnn_validate_sequence(g, x, layer.input_size(), layer.batch_first)?
+    let num_layers = layer.cells.len()
+    let dirs = layer.num_directions()
+    let hidden_dim = layer.hidden_size()
+    if initial_hidden is .Some(h0) {
+        rnn_validate_hidden_stack(g, h0, num_layers * dirs, batch, hidden_dim)?
+    }
+    let cur = if layer.batch_first { g.permute(x, [1, 0, 2])? } else { x }
+    let final_hs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
+    for l in 0..num_layers {
+        let h0_f = rnn_layer_init(mut g, initial_hidden, l * dirs, batch, hidden_dim)?
+        let cell_f = layer.cells[l]
+        let (hf, yf) = g.scan(h0_f, cur, 0) { mut sub, h, xt =>
+            let hn = cell_f.forward(mut sub, xt, h)?
+            (hn, hn)
+        }?
+        final_hs.push(hf)
+        if layer.bidirectional {
+            let cur_rev = g.flip(cur, [0])?
+            let h0_r = rnn_layer_init(mut g, initial_hidden, l * dirs + 1, batch, hidden_dim)?
+            let cell_r = layer.reverse_cells[l]
+            let (hr, yr_rev) = g.scan(h0_r, cur_rev, 0) { mut sub, h, xt =>
+                let hn = cell_r.forward(mut sub, xt, h)?
+                (hn, hn)
+            }?
+            final_hs.push(hr)
+            let yr = g.flip(yr_rev, [0])?
+            cur = g.concat([yf, yr], 2)?
+        } else {
+            cur = yf
+        }
+        if l + 1 < num_layers && !layer.dropouts.is_empty() {
+            cur = layer.dropouts[l].forward(mut g, cur)?
+        }
+    }
+    let out = if layer.batch_first { g.permute(cur, [1, 0, 2])? } else { cur }
+    (out, g.stack(final_hs, 0)?)
+}
+
+/// Executes `GRU` without unrolling across sequence length `T` via `Graph.scan`.
+pub fn GRU.forward_scan(
+    layer: GRU,
+    mut g: Graph,
+    x: Node,
+    initial_hidden: Option<Node> = .None,
+) -> (Node, Node) fails { Error } {
+    let (batch, _seq_len) = cw_rnn_validate_sequence(g, x, layer.input_size(), layer.batch_first)?
+    let num_layers = layer.cells.len()
+    let dirs = layer.num_directions()
+    let hidden_dim = layer.hidden_size()
+    if initial_hidden is .Some(h0) {
+        rnn_validate_hidden_stack(g, h0, num_layers * dirs, batch, hidden_dim)?
+    }
+    let cur = if layer.batch_first { g.permute(x, [1, 0, 2])? } else { x }
+    let final_hs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
+    for l in 0..num_layers {
+        let h0_f = rnn_layer_init(mut g, initial_hidden, l * dirs, batch, hidden_dim)?
+        let (hf, yf) = g.scan(h0_f, cur, 0) { mut sub, h, xt =>
+            let hn = layer.cells[l].forward(mut sub, xt, h)?
+            (hn, hn)
+        }?
+        final_hs.push(hf)
+        if layer.bidirectional {
+            let cur_rev = g.flip(cur, [0])?
+            let h0_r = rnn_layer_init(mut g, initial_hidden, l * dirs + 1, batch, hidden_dim)?
+            let (hr, yr_rev) = g.scan(h0_r, cur_rev, 0) { mut sub, h, xt =>
+                let hn = layer.reverse_cells[l].forward(mut sub, xt, h)?
+                (hn, hn)
+            }?
+            final_hs.push(hr)
+            let yr = g.flip(yr_rev, [0])?
+            cur = g.concat([yf, yr], 2)?
+        } else {
+            cur = yf
+        }
+        if l + 1 < num_layers && !layer.dropouts.is_empty() {
+            cur = layer.dropouts[l].forward(mut g, cur)?
+        }
+    }
+    let out = if layer.batch_first { g.permute(cur, [1, 0, 2])? } else { cur }
+    (out, g.stack(final_hs, 0)?)
+}
+
+/// Executes `LSTM` without unrolling across sequence length `T` via `Graph.scan`
+/// (concatenating `(h, c)` into the scan carry so both `proj_size` and standard LSTM work in O(1) graph size).
+pub fn LSTM.forward_scan(
+    layer: LSTM,
+    mut g: Graph,
+    x: Node,
+    initial_state: Option<(Node, Node)> = .None,
+) -> (Node, Node, Node) fails { Error } {
+    let (batch, _seq_len) = cw_rnn_validate_sequence(g, x, layer.input_size(), layer.batch_first)?
+    let num_layers = layer.cells.len()
+    let dirs = layer.num_directions()
+    let real_h = layer.real_hidden_size()
+    let cell_h = layer.hidden_size()
+    let init_h: Option<Node> = .None
+    let init_c: Option<Node> = .None
+    if initial_state is .Some(pair) {
+        rnn_validate_hidden_stack(g, pair.0, num_layers * dirs, batch, real_h)?
+        rnn_validate_hidden_stack(g, pair.1, num_layers * dirs, batch, cell_h)?
+        init_h = .Some(pair.0)
+        init_c = .Some(pair.1)
+    }
+    let cur = if layer.batch_first { g.permute(x, [1, 0, 2])? } else { x }
+    let final_hs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
+    let final_cs: Vec<Node> = Vec.with_capacity(num_layers * dirs)
+    for l in 0..num_layers {
+        let h0_f = rnn_layer_init(mut g, init_h, l * dirs, batch, real_h)?
+        let c0_f = rnn_layer_init(mut g, init_c, l * dirs, batch, cell_h)?
+        let carry0_f = g.concat([h0_f, c0_f], 1)?
+        let (carry_f, yf) = g.scan(carry0_f, cur, 0) { mut sub, carry, xt =>
+            let h = sub.narrow(carry, 1, 0, real_h)?
+            let c = sub.narrow(carry, 1, real_h, cell_h)?
+            let (hn, cn) = layer.cells[l].forward(mut sub, xt, h, c)?
+            (sub.concat([hn, cn], 1)?, hn)
+        }?
+        final_hs.push(g.narrow(carry_f, 1, 0, real_h)?)
+        final_cs.push(g.narrow(carry_f, 1, real_h, cell_h)?)
+        if layer.bidirectional {
+            let cur_rev = g.flip(cur, [0])?
+            let h0_r = rnn_layer_init(mut g, init_h, l * dirs + 1, batch, real_h)?
+            let c0_r = rnn_layer_init(mut g, init_c, l * dirs + 1, batch, cell_h)?
+            let carry0_r = g.concat([h0_r, c0_r], 1)?
+            let (carry_r, yr_rev) = g.scan(carry0_r, cur_rev, 0) { mut sub, carry, xt =>
+                let h = sub.narrow(carry, 1, 0, real_h)?
+                let c = sub.narrow(carry, 1, real_h, cell_h)?
+                let (hn, cn) = layer.reverse_cells[l].forward(mut sub, xt, h, c)?
+                (sub.concat([hn, cn], 1)?, hn)
+            }?
+            final_hs.push(g.narrow(carry_r, 1, 0, real_h)?)
+            final_cs.push(g.narrow(carry_r, 1, real_h, cell_h)?)
+            let yr = g.flip(yr_rev, [0])?
+            cur = g.concat([yf, yr], 2)?
+        } else {
+            cur = yf
+        }
+        if l + 1 < num_layers && !layer.dropouts.is_empty() {
+            cur = layer.dropouts[l].forward(mut g, cur)?
+        }
+    }
+    let out = if layer.batch_first { g.permute(cur, [1, 0, 2])? } else { cur }
+    (out, g.stack(final_hs, 0)?, g.stack(final_cs, 0)?)
+}
+
+// =========================================================================
+// 3. Initializer-Accepting Constructors for RNN / GRU / LSTM
+// =========================================================================
+
+priv fn rnnx_reinit_node(
+    mut g: Graph,
+    node: Node,
+    init: Initializer,
+    mut rng: std.rand.Rng,
+) fails { Error } {
+    let sh = g.shape(node)?.to_vec()
+    g.assign(node, init.sample(sh, mut rng)?)?
+}
+
+/// Constructs an `RNNCell` with explicit `weight_ih_init`, `weight_hh_init`, and optional `bias_init`.
+pub fn RNNCell.new_with_init(
+    mut g: Graph,
+    input_size: u64,
+    hidden_size: u64,
+    options: RnnOptions,
+    weight_ih_init: Initializer,
+    weight_hh_init: Initializer,
+    bias_init: Option<Initializer>,
+    mut rng: std.rand.Rng,
+) -> RNNCell fails { Error } {
+    let opts = RnnOptions { bias: bias_init.is_some(), ..options }
+    let cell = RNNCell.new_with(mut g, input_size, hidden_size, opts, mut rng)?
+    rnnx_reinit_node(mut g, cell.weight_ih, weight_ih_init, mut rng)?
+    rnnx_reinit_node(mut g, cell.weight_hh, weight_hh_init, mut rng)?
+    if bias_init is .Some(bi) { rnnx_reinit_node(mut g, cell.bias, bi, mut rng)? }
+    cell
+}
+
+/// Constructs a multi-layer `RNN` initialized with explicit input/hidden weight and optional bias `Initializer`s.
+pub fn RNN.new_with_init(
+    mut g: Graph,
+    input_size: u64,
+    hidden_size: u64,
+    num_layers: u64,
+    options: RnnOptions,
+    weight_ih_init: Initializer,
+    weight_hh_init: Initializer,
+    bias_init: Option<Initializer>,
+    mut rng: std.rand.Rng,
+) -> RNN fails { Error } {
+    let opts = RnnOptions { bias: bias_init.is_some(), ..options }
+    let layer = RNN.new_with(mut g, input_size, hidden_size, num_layers, opts, mut rng)?
+    for c in layer.cells {
+        rnnx_reinit_node(mut g, c.weight_ih, weight_ih_init, mut rng)?
+        rnnx_reinit_node(mut g, c.weight_hh, weight_hh_init, mut rng)?
+        if bias_init is .Some(bi) { rnnx_reinit_node(mut g, c.bias, bi, mut rng)? }
+    }
+    for c in layer.reverse_cells {
+        rnnx_reinit_node(mut g, c.weight_ih, weight_ih_init, mut rng)?
+        rnnx_reinit_node(mut g, c.weight_hh, weight_hh_init, mut rng)?
+        if bias_init is .Some(bi) { rnnx_reinit_node(mut g, c.bias, bi, mut rng)? }
+    }
+    layer
+}
+
+/// Constructs a `GRUCell` with explicit `weight_ih_init`, `weight_hh_init`, and optional `bias_init`.
+pub fn GRUCell.new_with_init(
+    mut g: Graph,
+    input_size: u64,
+    hidden_size: u64,
+    options: RecurrentOptions,
+    weight_ih_init: Initializer,
+    weight_hh_init: Initializer,
+    bias_init: Option<Initializer>,
+    mut rng: std.rand.Rng,
+) -> GRUCell fails { Error } {
+    let opts = RecurrentOptions { bias: bias_init.is_some(), ..options }
+    let cell = GRUCell.new_with(mut g, input_size, hidden_size, opts, mut rng)?
+    rnnx_reinit_node(mut g, cell.weight_ih, weight_ih_init, mut rng)?
+    rnnx_reinit_node(mut g, cell.weight_hh, weight_hh_init, mut rng)?
+    if bias_init is .Some(bi) {
+        rnnx_reinit_node(mut g, cell.bias_ih, bi, mut rng)?
+        rnnx_reinit_node(mut g, cell.bias_hh, bi, mut rng)?
+    }
+    cell
+}
+
+/// Constructs a multi-layer `GRU` with explicit `weight_ih_init`, `weight_hh_init`, and optional `bias_init`.
+pub fn GRU.new_with_init(
+    mut g: Graph,
+    input_size: u64,
+    hidden_size: u64,
+    num_layers: u64,
+    options: RecurrentOptions,
+    weight_ih_init: Initializer,
+    weight_hh_init: Initializer,
+    bias_init: Option<Initializer>,
+    mut rng: std.rand.Rng,
+) -> GRU fails { Error } {
+    let opts = RecurrentOptions { bias: bias_init.is_some(), ..options }
+    let layer = GRU.new_with(mut g, input_size, hidden_size, num_layers, opts, mut rng)?
+    for c in layer.cells {
+        rnnx_reinit_node(mut g, c.weight_ih, weight_ih_init, mut rng)?
+        rnnx_reinit_node(mut g, c.weight_hh, weight_hh_init, mut rng)?
+        if bias_init is .Some(bi) {
+            rnnx_reinit_node(mut g, c.bias_ih, bi, mut rng)?
+            rnnx_reinit_node(mut g, c.bias_hh, bi, mut rng)?
+        }
+    }
+    for c in layer.reverse_cells {
+        rnnx_reinit_node(mut g, c.weight_ih, weight_ih_init, mut rng)?
+        rnnx_reinit_node(mut g, c.weight_hh, weight_hh_init, mut rng)?
+        if bias_init is .Some(bi) {
+            rnnx_reinit_node(mut g, c.bias_ih, bi, mut rng)?
+            rnnx_reinit_node(mut g, c.bias_hh, bi, mut rng)?
+        }
+    }
+    layer
+}
+
+/// Constructs an `LSTMCell` with explicit `weight_ih_init`, `weight_hh_init`, and optional `bias_init`.
+pub fn LSTMCell.new_with_init(
+    mut g: Graph,
+    input_size: u64,
+    hidden_size: u64,
+    options: RecurrentOptions,
+    weight_ih_init: Initializer,
+    weight_hh_init: Initializer,
+    bias_init: Option<Initializer>,
+    mut rng: std.rand.Rng,
+) -> LSTMCell fails { Error } {
+    let opts = RecurrentOptions { bias: bias_init.is_some(), ..options }
+    let cell = LSTMCell.new_with(mut g, input_size, hidden_size, opts, mut rng)?
+    rnnx_reinit_node(mut g, cell.weight_ih, weight_ih_init, mut rng)?
+    rnnx_reinit_node(mut g, cell.weight_hh, weight_hh_init, mut rng)?
+    if bias_init is .Some(bi) {
+        rnnx_reinit_node(mut g, cell.bias_ih, bi, mut rng)?
+        rnnx_reinit_node(mut g, cell.bias_hh, bi, mut rng)?
+    }
+    if cell.weight_hr is .Some(whr) {
+        rnnx_reinit_node(mut g, whr, weight_hh_init, mut rng)?
+    }
+    cell
+}
+
+/// Constructs a multi-layer `LSTM` with explicit `weight_ih_init`, `weight_hh_init`, and optional `bias_init`.
+pub fn LSTM.new_with_init(
+    mut g: Graph,
+    input_size: u64,
+    hidden_size: u64,
+    num_layers: u64,
+    options: RecurrentOptions,
+    weight_ih_init: Initializer,
+    weight_hh_init: Initializer,
+    bias_init: Option<Initializer>,
+    mut rng: std.rand.Rng,
+) -> LSTM fails { Error } {
+    let opts = RecurrentOptions { bias: bias_init.is_some(), ..options }
+    let layer = LSTM.new_with(mut g, input_size, hidden_size, num_layers, opts, mut rng)?
+    for c in layer.cells {
+        rnnx_reinit_node(mut g, c.weight_ih, weight_ih_init, mut rng)?
+        rnnx_reinit_node(mut g, c.weight_hh, weight_hh_init, mut rng)?
+        if bias_init is .Some(bi) {
+            rnnx_reinit_node(mut g, c.bias_ih, bi, mut rng)?
+            rnnx_reinit_node(mut g, c.bias_hh, bi, mut rng)?
+        }
+        if c.weight_hr is .Some(whr) { rnnx_reinit_node(mut g, whr, weight_hh_init, mut rng)? }
+    }
+    for c in layer.reverse_cells {
+        rnnx_reinit_node(mut g, c.weight_ih, weight_ih_init, mut rng)?
+        rnnx_reinit_node(mut g, c.weight_hh, weight_hh_init, mut rng)?
+        if bias_init is .Some(bi) {
+            rnnx_reinit_node(mut g, c.bias_ih, bi, mut rng)?
+            rnnx_reinit_node(mut g, c.bias_hh, bi, mut rng)?
+        }
+        if c.weight_hr is .Some(whr) { rnnx_reinit_node(mut g, whr, weight_hh_init, mut rng)? }
+    }
+    layer
+}
