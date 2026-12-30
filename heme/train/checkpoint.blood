@@ -1,10 +1,12 @@
-/// SafeTensors checkpoint encoding, validated decoding, and host state transfer.
+/// SafeTensors checkpoint encoding, validated multi-dtype decoding, stable named parameter keys,
+/// relaxed optimizer-config resume, streaming `ByteSink` checkpoint writer, async background
+/// checkpoint task helpers (`needs { std.tasks.Tasks }`), and rolling top-K checkpoint manager.
 namespace heme
 
 priv const MAX_HEADER_BYTES: u64 = 100_000_000
 
-// The file is a SafeTensors container. Only F32 parameter and optimizer
-// tensors are stored. Inputs, constants, temporaries and graph code stay local.
+// The file is a SafeTensors container storing parameters, model buffers, and (for full
+// training checkpoints) optimizer state tensors in their native `DType`s.
 @derive(std.Json)
 priv struct TensorInfo {
     priv dtype: str
@@ -17,6 +19,19 @@ priv struct Metadata {
     priv heme_version: str
     priv optimizer: str
     priv crc32: str
+}
+
+/// Controls how `Graph.restore_with` checks optimizer compatibility when loading a checkpoint.
+@derive(Copy, Eq, Show)
+pub enum CheckpointRestorePolicy {
+    /// Require an exact byte-identical optimizer configuration match (default for `Graph.restore`).
+    Strict
+    /// Allow scalar hyperparameter overrides (such as learning rate, weight decay, clip norms)
+    /// while still enforcing matching optimizer algorithm families, state layouts, group counts,
+    /// parameter counts, and gradient accumulation steps.
+    RelaxedHyperparams
+    /// Restore only parameters and persistent model buffers, leaving optimizer state untouched.
+    WeightsOnly
 }
 
 priv fn single_optimizer_id(config: Optimizer) -> str {
@@ -100,6 +115,96 @@ priv fn graph_optimizer_id(g: Graph, optimizer: Option<Optimizer>) -> str {
     id
 }
 
+// Extracts structural signature of one encoded optimizer descriptor so LR/WD/clip can vary
+// while state-layout-affecting flags (family, momentum presence, amsgrad, centered, param count) stay locked.
+priv fn ckpt_structural_single_id(seg: str) -> str {
+    let parts: Vec<str> = [p.to_owned() for p in std.text.split_views(seg, "/")]
+    if parts.is_empty() { return "" }
+    let alg = parts[0]
+    if alg == "sgd" {
+        let has_mom = parts.len() > 2 && parts[2] != "0"
+        let has_nest = parts.len() > 4 && parts[4] == "nesterov"
+        "sgd:$has_mom:$has_nest"
+    } else if alg == "adam" {
+        let has_ams = parts.len() > 6 && parts[6] == "amsgrad"
+        "adam:$has_ams"
+    } else if alg == "rmsprop" {
+        let has_mom = parts.len() > 4 && parts[4] != "0"
+        let has_cen = parts.len() > 6 && parts[6] != "0"
+        "rmsprop:$has_mom:$has_cen"
+    } else if alg == "muon" {
+        let has_mom = parts.len() > 2 && parts[2] != "0"
+        "muon:$has_mom"
+    } else if alg == "lars" {
+        let has_mom = parts.len() > 2 && parts[2] != "0"
+        "lars:$has_mom"
+    } else {
+        alg.clone()
+    }
+}
+
+priv fn ckpt_strip_clip_and_split_accum(id: str) -> (str, str) {
+    let accum = ""
+    let base = id.clone()
+    let b: [u8] = base
+    let acc_pat: [u8] = "/accum("
+    let acc_pos = std.bytes.find(b, 0, b.len(), acc_pat)
+    if acc_pos < b.len() {
+        accum = base[acc_pos..base.len()].clone()
+        base = base[0..acc_pos].clone()
+    }
+    let b2: [u8] = base
+    let clip_pat: [u8] = "/clip("
+    let clip_pos = std.bytes.find(b2, 0, b2.len(), clip_pat)
+    if clip_pos < b2.len() {
+        base = base[0..clip_pos].clone()
+    }
+    (move base, move accum)
+}
+
+priv fn ckpt_structural_optimizer_id(id: str) -> str {
+    if id == "none" { return "none" }
+    let (body, accum) = ckpt_strip_clip_and_split_accum(id)
+    let out = if sd_starts_with(body, "groups(") && body.len() > 8 {
+        let inner = body[7..body.len() - 1].clone()
+        let acc = "groups("
+        let first = true
+        for seg_v in std.text.split_views(inner, ";") {
+            let seg = seg_v.to_owned()
+            if !first { acc.push(";") }
+            first = false
+            let sb: [u8] = seg
+            let hash_pos = std.bytes.find_byte(sb, 0, sb.len(), '#')
+            if hash_pos < sb.len() {
+                let left = seg[0..hash_pos].clone()
+                let cnt = seg[hash_pos..seg.len()].clone()
+                acc.push(ckpt_structural_single_id(left))
+                acc.push(cnt)
+            } else {
+                acc.push(ckpt_structural_single_id(seg))
+            }
+        }
+        acc.push(")")
+        acc
+    } else {
+        ckpt_structural_single_id(body)
+    }
+    out.push(accum)
+    out
+}
+
+priv fn ckpt_optimizer_compatible(saved: str, expected: str, policy: CheckpointRestorePolicy) -> bool {
+    match policy {
+        .Strict => saved == expected
+        .RelaxedHyperparams => {
+            if saved == expected { return true }
+            if saved == "none" || expected == "none" { return false }
+            ckpt_structural_optimizer_id(saved) == ckpt_structural_optimizer_id(expected)
+        }
+        .WeightsOnly => true
+    }
+}
+
 priv fn state_layout(g: Graph, optimizer: Option<Optimizer>) -> (Vec<Node>, u64, u64) {
     let nodes = g.parameters()
     let parameters = nodes.len()
@@ -131,6 +236,34 @@ priv fn state_name(i: u64, parameters: u64, buffers: u64) -> str {
     }
 }
 
+// Computes stable named keys for all checkpoint nodes: registered parameter/buffer names
+// when present (and non-colliding), falling back to legacy positional keys (`parameter.$i`,
+// `buffer.$j`, `optimizer.$k`).
+priv fn ckpt_state_keys(g: Graph, nodes: [Node], parameters: u64, buffers: u64) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(nodes.len())
+    let used: Set<str> = Set.new()
+    let _ = used.insert("__metadata__")
+    for i in 0..nodes.len() {
+        let fallback = state_name(i, parameters, buffers)
+        let key = if i < parameters + buffers {
+            if g.node_name(nodes[i]) is .Some(nm)
+                && !nm.is_empty()
+                && !sd_starts_with(nm, "optimizer.")
+                && !used.contains(nm)
+            {
+                nm
+            } else {
+                fallback
+            }
+        } else {
+            fallback
+        }
+        let _ = used.insert(key.clone())
+        keys.push(move key)
+    }
+    keys
+}
+
 /// Parameter leaves followed by persistent model buffers and (when configured) optimizer history.
 pub fn Graph.state_nodes(g: Graph) -> Vec<Node> {
     let (nodes, _, _) = state_layout(g, g.optimizer)
@@ -152,10 +285,128 @@ priv fn replace_state(mut g: Graph, nodes: [Node], move values: Vec<Tensor>) fai
     }
     let index: u64 = 0
     for tensor in move values {
-        g.values[nodes[index].slot] = .Some(move tensor)
+        let slot = nodes[index].slot
+        let dt = g.steps[slot].dtype
+        if dt != .F32 {
+            let tt = TypedTensor.from_tensor(tensor, dt)
+            set_typed_value(mut g, slot, move tt)
+        }
+        g.values[slot] = .Some(move tensor)
         index += 1
     }
     g.ready = 0
+}
+
+priv fn replace_typed_state(
+    mut g: Graph,
+    nodes: [Node],
+    move values: Vec<(Tensor, Option<TypedTensor>)>,
+) fails { Error } {
+    if nodes.len() != values.len() { fail .IncompatibleCheckpoint }
+    for i in 0..nodes.len() {
+        let slot = nodes[i].slot
+        let dt = g.steps[slot].dtype
+        if !values[i].0.shape().eq(g.shape(nodes[i])?) { fail .IncompatibleCheckpoint }
+        if dt.is_floating() {
+            if values[i].1 is .Some(tt) {
+                sd_validate_typed_finite(tt)?
+            } else if !all_finite_simd(values[i].0.data()) {
+                fail .NonFinite
+            }
+        }
+    }
+    let idx: u64 = 0
+    for pair in move values {
+        let slot = nodes[idx].slot
+        g.values[slot] = .Some(move pair.0)
+        match move pair.1 {
+            .Some(tt) => set_typed_value(mut g, slot, move tt)
+            .None => {
+                if slot < g.typed_values.len() {
+                    g.typed_values[slot] = .None
+                }
+            }
+        }
+        idx += 1
+    }
+    g.ready = 0
+}
+
+// --- Incremental IEEE 802.3 CRC32 (matches `std.hash.crc32` byte-for-byte) ---
+
+@derive(Copy)
+priv struct Crc32Hasher {
+    priv state: u32
+}
+
+priv fn Crc32Hasher.new() -> Crc32Hasher {
+    Crc32Hasher { state: 0xFFFF_FFFFu32 }
+}
+
+@overflow(wrap)
+priv fn Crc32Hasher.update(mut h: Crc32Hasher, bytes: [u8]) {
+    let crc = h.state
+    for b in bytes {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1u32)
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask)
+        }
+    }
+    h.state = crc
+}
+
+priv fn Crc32Hasher.finish(h: Crc32Hasher) -> u32 {
+    h.state ^ 0xFFFF_FFFFu32
+}
+
+// --- Streaming ByteSink abstraction (`caps: []`) ---
+
+/// Pure-Blood (`caps: []`) streaming byte destination for zero-full-copy checkpoint writing
+/// to files, object stores, sockets, or in-memory buffers.
+pub trait ByteSink {
+    /// Appends the next contiguous chunk of bytes to the sink.
+    fn write_chunk(mut sink: Self, bytes: [u8]) fails { Error }
+    /// Flushes and finalizes the stream after all chunks have been written.
+    fn finish(mut sink: Self) fails { Error }
+}
+
+/// In-memory `ByteSink` collecting streamed chunks and recording chunk telemetry.
+pub struct VecByteSink {
+    priv buf: Vec<u8>
+    priv chunk_count: u64
+    priv finished: bool
+}
+
+/// Creates an empty `VecByteSink`.
+pub fn VecByteSink.new() -> VecByteSink {
+    VecByteSink { buf: [], chunk_count: 0, finished: false }
+}
+
+/// Creates a `VecByteSink` with pre-allocated capacity `cap`.
+pub fn VecByteSink.with_capacity(cap: u64) -> VecByteSink {
+    VecByteSink { buf: Vec.with_capacity(cap), chunk_count: 0, finished: false }
+}
+
+/// Consumes `sink` and returns the accumulated bytes.
+pub fn VecByteSink.into_bytes(move sink: VecByteSink) -> Vec<u8> { sink.buf }
+/// Borrows the accumulated bytes written so far.
+pub fn VecByteSink.bytes(sink: VecByteSink) -> [u8] { sink.buf.view_of() }
+/// Returns the total number of bytes written so far.
+pub fn VecByteSink.bytes_written(sink: VecByteSink) -> u64 { sink.buf.len() }
+/// Returns the total number of `write_chunk` calls received.
+pub fn VecByteSink.chunk_count(sink: VecByteSink) -> u64 { sink.chunk_count }
+/// Returns `true` once `finish()` has been invoked.
+pub fn VecByteSink.is_finished(sink: VecByteSink) -> bool { sink.finished }
+
+impl ByteSink for VecByteSink {
+    fn write_chunk(mut sink: VecByteSink, bytes: [u8]) fails { Error } {
+        sink.buf.push_bytes(bytes)
+        sink.chunk_count += 1
+    }
+    fn finish(mut sink: VecByteSink) fails { Error } {
+        sink.finished = true
+    }
 }
 
 // --- Encoding ---
@@ -190,36 +441,52 @@ priv fn ckpt_load_f32_le(src: [u8], base: u64, mut dst: [f32]) {
     }
 }
 
-priv fn encode_state(g: Graph, optimizer: Option<Optimizer>) -> Vec<u8> fails { Error } {
-    let (nodes, parameters, buffers) = state_layout(g, optimizer)
-    let total_payload: u64 = 0
-    for i in 0..nodes.len() {
-        let tensor = g.read(nodes[i])?
+priv fn ckpt_node_byte_len(g: Graph, node: Node) -> u64 fails { Error } {
+    let dt = g.steps[node.slot].dtype
+    let numel = elements(g.shape(node)?)?
+    numel * dt.byte_size()
+}
+
+priv fn ckpt_validate_node(g: Graph, node: Node) fails { Error } {
+    let dt = g.steps[node.slot].dtype
+    if dt == .F32 {
+        let tensor = g.read(node)?
         if !all_finite_simd(tensor.data()) { fail .NonFinite }
-        total_payload += tensor.numel() * 4
+    } else if dt.is_floating() {
+        let tt = g.typed_read(node)?
+        sd_validate_typed_finite(tt)?
+    } else {
+        let _ = g.typed_read(node)?
     }
-    let payload: Vec<u8> = Vec.filled(total_payload, 0u8)
+}
+
+priv fn ckpt_build_header(
+    keys: [str],
+    dtypes: [DType],
+    shapes: [Vec<u64>],
+    byte_lens: [u64],
+    opt_id: str,
+    checksum: u32,
+) -> str fails { Error } {
     let header = "{"
     let offset: u64 = 0
-    for i in 0..nodes.len() {
-        let tensor = g.read(nodes[i])?
-        let blen = tensor.numel() * 4
-        ckpt_store_f32_le(tensor.data(), mut payload.view_of_mut(), offset)
+    for i in 0..keys.len() {
+        let blen = byte_lens[i]
         let info = TensorInfo {
-            dtype: "F32",
-            shape: tensor.shape().to_vec(),
+            dtype: dtypes[i].safetensors_name(),
+            shape: shapes[i].clone(),
             data_offsets: [offset, offset + blen],
         }
-        let name = state_name(i, parameters, buffers)
-        header.push("\"$name\":")
+        let name_json = std.json.encode(keys[i])
+        header.push(name_json)
+        header.push(":")
         header.push(std.json.encode(info))
         header.push(",")
         offset += blen
     }
-    let checksum = std.hash.crc32(payload)
     let meta = Metadata {
         heme_version: "1",
-        optimizer: graph_optimizer_id(g, optimizer),
+        optimizer: opt_id.clone(),
         crc32: "$checksum",
     }
     header.push(r#""__metadata__":"#)
@@ -227,11 +494,140 @@ priv fn encode_state(g: Graph, optimizer: Option<Optimizer>) -> Vec<u8> fails { 
     header.push("}")
     while header.len() % 8 != 0 { header.push(" ") }
     if header.len() > MAX_HEADER_BYTES { fail .BadCheckpoint }
+    header
+}
+
+priv fn encode_state(g: Graph, optimizer: Option<Optimizer>) -> Vec<u8> fails { Error } {
+    let (nodes, parameters, buffers) = state_layout(g, optimizer)
+    let keys = ckpt_state_keys(g, nodes, parameters, buffers)
+    let dtypes: Vec<DType> = Vec.with_capacity(nodes.len())
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(nodes.len())
+    let byte_lens: Vec<u64> = Vec.with_capacity(nodes.len())
+    let total_payload: u64 = 0
+    for i in 0..nodes.len() {
+        ckpt_validate_node(g, nodes[i])?
+        let dt = g.steps[nodes[i].slot].dtype
+        let blen = ckpt_node_byte_len(g, nodes[i])?
+        dtypes.push(dt)
+        shapes.push(g.shape(nodes[i])?.to_vec())
+        byte_lens.push(blen)
+        total_payload += blen
+    }
+    let payload: Vec<u8> = Vec.filled(total_payload, 0u8)
+    let offset: u64 = 0
+    for i in 0..nodes.len() {
+        let blen = byte_lens[i]
+        if dtypes[i] == .F32 {
+            let tensor = g.read(nodes[i])?
+            ckpt_store_f32_le(tensor.data(), mut payload.view_of_mut(), offset)
+        } else {
+            let tt = g.typed_read(nodes[i])?
+            let dst = payload.slice_mut(offset, offset + blen)
+            let _ = std.slice.copy_from(mut dst, tt.bytes())
+        }
+        offset += blen
+    }
+    let checksum = std.hash.crc32(payload)
+    let header = ckpt_build_header(
+        keys, dtypes, shapes, byte_lens, graph_optimizer_id(g, optimizer), checksum,
+    )?
     let out: Vec<u8> = Vec.with_capacity(8 + header.len() + payload.len())
     out.push_u64_le(header.len())
     out.push_str(header)
     out.push_bytes(payload)
     out
+}
+
+priv fn stream_state_to_sink<S: ByteSink>(
+    g: Graph,
+    optimizer: Option<Optimizer>,
+    mut sink: S,
+    chunk_bytes: u64,
+) -> u64 fails { Error } {
+    let eff_chunk = if chunk_bytes < 64 { 64u64 } else { chunk_bytes }
+    let (nodes, parameters, buffers) = state_layout(g, optimizer)
+    let keys = ckpt_state_keys(g, nodes, parameters, buffers)
+    let dtypes: Vec<DType> = Vec.with_capacity(nodes.len())
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(nodes.len())
+    let byte_lens: Vec<u64> = Vec.with_capacity(nodes.len())
+
+    // Pass 1: validate finiteness and compute incremental CRC32 in bounded `eff_chunk` scratch memory.
+    let crc = Crc32Hasher.new()
+    let scratch: Vec<u8> = Vec.filled(eff_chunk, 0u8)
+    for i in 0..nodes.len() {
+        ckpt_validate_node(g, nodes[i])?
+        let dt = g.steps[nodes[i].slot].dtype
+        let blen = ckpt_node_byte_len(g, nodes[i])?
+        dtypes.push(dt)
+        shapes.push(g.shape(nodes[i])?.to_vec())
+        byte_lens.push(blen)
+        if dt == .F32 {
+            let data = g.read(nodes[i])?.data()
+            let elems_per_chunk = std.num.max(1u64, eff_chunk / 4)
+            let pos: u64 = 0
+            while pos < data.len() {
+                let take = std.num.min(elems_per_chunk, data.len() - pos)
+                let slice_bytes = take * 4
+                ckpt_store_f32_le(data[pos..pos + take], mut scratch.view_of_mut(), 0)
+                crc.update(scratch.view_of()[0..slice_bytes])
+                pos += take
+            }
+        } else {
+            let tt = g.typed_read(nodes[i])?
+            let raw = tt.bytes()
+            let pos: u64 = 0
+            while pos < raw.len() {
+                let take = std.num.min(eff_chunk, raw.len() - pos)
+                crc.update(raw[pos..pos + take])
+                pos += take
+            }
+        }
+    }
+
+    let checksum = crc.finish()
+    let header = ckpt_build_header(
+        keys, dtypes, shapes, byte_lens, graph_optimizer_id(g, optimizer), checksum,
+    )?
+    let len_hdr: Vec<u8> = Vec.with_capacity(8)
+    len_hdr.push_u64_le(header.len())
+    sink.write_chunk(len_hdr)?
+    let hdr_bytes: [u8] = header
+    let hpos: u64 = 0
+    while hpos < hdr_bytes.len() {
+        let take = std.num.min(eff_chunk, hdr_bytes.len() - hpos)
+        sink.write_chunk(hdr_bytes[hpos..hpos + take])?
+        hpos += take
+    }
+
+    // Pass 2: stream tensor payloads in bounded chunks without allocating a monolithic payload buffer.
+    let written: u64 = 8 + hdr_bytes.len()
+    for i in 0..nodes.len() {
+        if dtypes[i] == .F32 {
+            let data = g.read(nodes[i])?.data()
+            let elems_per_chunk = std.num.max(1u64, eff_chunk / 4)
+            let pos: u64 = 0
+            while pos < data.len() {
+                let take = std.num.min(elems_per_chunk, data.len() - pos)
+                let slice_bytes = take * 4
+                ckpt_store_f32_le(data[pos..pos + take], mut scratch.view_of_mut(), 0)
+                sink.write_chunk(scratch.view_of()[0..slice_bytes])?
+                written += slice_bytes
+                pos += take
+            }
+        } else {
+            let tt = g.typed_read(nodes[i])?
+            let raw = tt.bytes()
+            let pos: u64 = 0
+            while pos < raw.len() {
+                let take = std.num.min(eff_chunk, raw.len() - pos)
+                sink.write_chunk(raw[pos..pos + take])?
+                written += take
+                pos += take
+            }
+        }
+    }
+    sink.finish()?
+    written
 }
 
 /// Full training state for resuming a graph with the same optimizer settings.
@@ -244,11 +640,214 @@ pub fn Graph.weights(g: Graph) -> Vec<u8> fails { Error } {
     encode_state(g, .None)?
 }
 
+/// Streams a full training checkpoint into `sink` in chunks of at most `chunk_bytes` bytes
+/// (byte-for-byte identical to `Graph.checkpoint()`), returning total bytes written.
+pub fn Graph.write_checkpoint_streaming<S: ByteSink>(
+    g: Graph,
+    mut sink: S,
+    chunk_bytes: u64,
+) -> u64 fails { Error } {
+    stream_state_to_sink(g, g.optimizer, mut sink, chunk_bytes)?
+}
+
+/// Streams a weights-only SafeTensors checkpoint into `sink` in chunks of at most `chunk_bytes`,
+/// returning total bytes written.
+pub fn Graph.write_weights_streaming<S: ByteSink>(
+    g: Graph,
+    mut sink: S,
+    chunk_bytes: u64,
+) -> u64 fails { Error } {
+    stream_state_to_sink(g, .None, mut sink, chunk_bytes)?
+}
+
+// --- Async Background Checkpoint Task Helpers (`needs { std.tasks.Tasks }`) ---
+
+/// Lightweight, self-contained snapshot of a graph's checkpointable state captured synchronously
+/// on the training thread so serialization/CRC32/streaming can execute asynchronously in a
+/// background task without blocking subsequent training steps.
+pub struct CheckpointSnapshot {
+    priv keys: Vec<str>
+    priv tensors: Vec<TypedTensor>
+    priv optimizer_id: str
+}
+
+priv fn ckpt_capture_snapshot(
+    g: Graph,
+    optimizer: Option<Optimizer>,
+) -> CheckpointSnapshot fails { Error } {
+    let (nodes, parameters, buffers) = state_layout(g, optimizer)
+    let keys = ckpt_state_keys(g, nodes, parameters, buffers)
+    let tensors: Vec<TypedTensor> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        ckpt_validate_node(g, nodes[i])?
+        tensors.push(g.typed_read(nodes[i])?)
+    }
+    CheckpointSnapshot {
+        keys,
+        tensors,
+        optimizer_id: graph_optimizer_id(g, optimizer),
+    }
+}
+
+/// Captures a lightweight in-memory snapshot of `g`'s full training state for background encoding.
+pub fn Graph.snapshot_checkpoint(g: Graph) -> CheckpointSnapshot fails { Error } {
+    ckpt_capture_snapshot(g, g.optimizer)?
+}
+
+/// Captures a lightweight in-memory snapshot of `g`'s weights and persistent model buffers.
+pub fn Graph.snapshot_weights(g: Graph) -> CheckpointSnapshot fails { Error } {
+    ckpt_capture_snapshot(g, .None)?
+}
+
+/// Encodes `snap` into a complete CRC32-verified SafeTensors byte vector (byte-identical to `Graph.checkpoint`).
+pub fn CheckpointSnapshot.encode(snap: CheckpointSnapshot) -> Vec<u8> fails { Error } {
+    let n = snap.tensors.len()
+    let dtypes: Vec<DType> = Vec.with_capacity(n)
+    let shapes: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let byte_lens: Vec<u64> = Vec.with_capacity(n)
+    let total_payload: u64 = 0
+    for i in 0..n {
+        let tt = snap.tensors[i]
+        dtypes.push(tt.dtype())
+        shapes.push(tt.shape().to_vec())
+        let blen = tt.bytes().len()
+        byte_lens.push(blen)
+        total_payload += blen
+    }
+    let payload: Vec<u8> = Vec.with_capacity(total_payload)
+    for i in 0..n {
+        payload.push_bytes(snap.tensors[i].bytes())
+    }
+    let checksum = std.hash.crc32(payload)
+    let header = ckpt_build_header(
+        snap.keys, dtypes, shapes, byte_lens, snap.optimizer_id, checksum,
+    )?
+    let out: Vec<u8> = Vec.with_capacity(8 + header.len() + payload.len())
+    out.push_u64_le(header.len())
+    out.push_str(header)
+    out.push_bytes(payload)
+    out
+}
+
+/// Serializes `snap` on a background worker task (`needs { std.tasks.Tasks }`) concurrently
+/// while `while_saving()` runs on the caller thread (e.g., executing the next training steps),
+/// then joins the background checkpoint task and returns `(encoded_bytes, caller_result)`.
+pub fn save_checkpoint_async<R>(
+    move snap: CheckpointSnapshot,
+    while_saving: () -> Result<R, Error>,
+) -> (Vec<u8>, R) needs { std.tasks.Tasks } fails { Error } {
+    let encoded_res: Option<Result<Vec<u8>, Error>> = .None
+    let caller_res: Option<Result<R, Error>> = .None
+    scope {
+        let bg = fork {
+            try snap.encode()
+        }
+        caller_res = .Some(while_saving())
+        encoded_res = .Some(std.tasks.Task.join_ok(move bg))
+    }
+    let out_r = match move caller_res {
+        .Some(.Ok(v)) => move v
+        .Some(.Err(e)) => fail e
+        .None => fail .BadCheckpoint
+    }
+    let bytes = match move encoded_res {
+        .Some(.Ok(b)) => move b
+        .Some(.Err(e)) => fail e
+        .None => fail .BadCheckpoint
+    }
+    (move bytes, move out_r)
+}
+
+/// Active handle yielded inside `with_async_checkpoint_worker`, allowing training loops
+/// to submit `CheckpointSnapshot`s to a bounded background encoder channel without blocking.
+@derive(Copy)
+pub struct AsyncCheckpointQueue {
+    priv tx: view std.sync.Channel<(u64, CheckpointSnapshot)>
+    priv submitted: u64
+}
+
+/// Submits a `CheckpointSnapshot` tagged with `tag` (e.g. step number) to the background
+/// encoding worker. Blocks only when the bounded channel is full.
+pub fn AsyncCheckpointQueue.submit(
+    mut q: AsyncCheckpointQueue,
+    tag: u64,
+    move snap: CheckpointSnapshot,
+) fails { Error } {
+    if q.tx.send((tag, move snap)) is .Err(_) {
+        fail Error.BadCheckpoint
+    }
+    q.submitted += 1
+}
+
+/// Returns the number of snapshots submitted to this queue so far.
+pub fn AsyncCheckpointQueue.submitted_count(q: AsyncCheckpointQueue) -> u64 { q.submitted }
+
+/// Runs a structured background checkpoint serialization worker (`needs { std.tasks.Tasks }`)
+/// connected to `body` via a bounded `AsyncCheckpointQueue` of depth `queue_depth`.
+/// While `body` runs, submitted snapshots are encoded concurrently on the background worker;
+/// on exit, the worker is drained and joined cleanly, returning `(body_result, encoded_checkpoints)`.
+pub fn with_async_checkpoint_worker<R>(
+    queue_depth: u64,
+    body: (mut AsyncCheckpointQueue) -> Result<R, Error>,
+) -> (R, Vec<(u64, Vec<u8>)>) needs { std.tasks.Tasks } fails { Error } {
+    let cap = if queue_depth == 0 { 1u64 } else { queue_depth }
+    let req_ch = std.sync.Channel.new<(u64, CheckpointSnapshot)>(cap)
+    let res_ch = std.sync.Channel.new<(u64, Result<Vec<u8>, Error>)>(0)
+    let body_res: Option<Result<R, Error>> = .None
+    let results: Vec<(u64, Result<Vec<u8>, Error>)> = []
+    scope {
+        let worker = fork {
+            loop {
+                let item_opt: Option<(u64, CheckpointSnapshot)> = try {
+                    .Some(req_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed => .None
+                }
+                let .Some(item) = move item_opt else { break }
+                let tag = item.0
+                let enc = try item.1.encode()
+                let _ = res_ch.send((tag, move enc))
+            }
+            std.sync.Channel.close(res_ch)
+        }
+        let q = AsyncCheckpointQueue { tx: req_ch, submitted: 0 }
+        body_res = .Some(body(mut q))
+        std.sync.Channel.close(req_ch)
+        loop {
+            let done_opt: Option<(u64, Result<Vec<u8>, Error>)> = try {
+                .Some(res_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed => .None
+            }
+            let .Some(done_item) = move done_opt else { break }
+            results.push(move done_item)
+        }
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move req_ch)
+    std.sync.Channel.release(move res_ch)
+    let ret = match move body_res {
+        .Some(.Ok(v)) => move v
+        .Some(.Err(e)) => fail e
+        .None => fail .BadCheckpoint
+    }
+    let encoded: Vec<(u64, Vec<u8>)> = Vec.with_capacity(results.len())
+    for item in move results {
+        let (tag, enc_res) = move item
+        match move enc_res {
+            .Ok(bytes) => encoded.push((tag, move bytes))
+            .Err(e) => fail e
+        }
+    }
+    (move ret, move encoded)
+}
+
 // --- Decoding ---
 
 priv fn parse_header(
     bytes: [u8],
     expected_tensors: u64,
+    allow_extra_tensors: bool,
 ) -> (Metadata, Map<str, TensorInfo>) fails { Error, std.json.Bad } {
     let header = std.json.Cursor.new(bytes)
     let descriptors: Map<str, TensorInfo> = []
@@ -260,13 +859,28 @@ priv fn parse_header(
         } else {
             let name = field.key_str()?
             if descriptors.contains(name) { fail Error.BadCheckpoint }
-            if descriptors.len() >= expected_tensors { fail Error.IncompatibleCheckpoint }
+            if !allow_extra_tensors && descriptors.len() >= expected_tensors {
+                fail Error.IncompatibleCheckpoint
+            }
             descriptors.insert(move name, field.value.decode<TensorInfo>()?)
         }
     }
     if !header.at_end() { fail Error.BadCheckpoint }
     let .Some(meta) = metadata else { fail Error.BadCheckpoint }
     (move meta, move descriptors)
+}
+
+priv fn ckpt_validate_coverage(ranges: [(u64, u64)], payload_len: u64) fails { Error } {
+    let sorted = ranges.to_vec()
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+    let expected_pos: u64 = 0
+    for r in sorted {
+        if r.0 != expected_pos || r.1 < r.0 || r.1 > payload_len {
+            fail .BadCheckpoint
+        }
+        expected_pos = r.1
+    }
+    if expected_pos != payload_len { fail .BadCheckpoint }
 }
 
 priv fn decode_payload(
@@ -276,27 +890,97 @@ priv fn decode_payload(
     buffers: u64,
     mut descriptors: Map<str, TensorInfo>,
     payload: [u8],
-) -> Vec<Tensor> fails { Error } {
-    let values: Vec<Tensor> = Vec.with_capacity(nodes.len())
-    let pos: u64 = 0
+    check_full_coverage: bool,
+) -> Vec<(Tensor, Option<TypedTensor>)> fails { Error } {
+    let stable_keys = ckpt_state_keys(g, nodes, parameters, buffers)
+    let values: Vec<(Tensor, Option<TypedTensor>)> = Vec.with_capacity(nodes.len())
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(nodes.len())
+
     for i in 0..nodes.len() {
-        let name = state_name(i, parameters, buffers)
-        let .Some(info) = descriptors.remove(name) else { fail Error.IncompatibleCheckpoint }
-        let tensor = g.read(nodes[i])?
-        if info.dtype != "F32" || !tensor.shape().eq(info.shape) {
+        let primary = stable_keys[i]
+        let legacy = state_name(i, parameters, buffers)
+        let info_opt = descriptors.remove(primary)
+        let info = if info_opt is .Some(found) {
+            move found
+        } else if legacy != primary {
+            let .Some(found_legacy) = descriptors.remove(legacy) else {
+                fail Error.IncompatibleCheckpoint
+            }
+            move found_legacy
+        } else {
             fail Error.IncompatibleCheckpoint
         }
-        let n = tensor.numel()
-        if n > (payload.len() - pos) / 4 { fail Error.BadCheckpoint }
-        let end = pos + 4 * n
-        if !info.data_offsets.view_of().eq([pos, end]) { fail Error.BadCheckpoint }
-        let buffer = Vec.filled(n, 0.0f32)
-        ckpt_load_f32_le(payload, pos, mut buffer.view_of_mut())
-        values.push(Tensor { dims: move info.shape, values: buffer })
-        pos = end
+
+        let node = nodes[i]
+        let expected_shape = g.shape(node)?
+        let expected_dt = g.steps[node.slot].dtype
+        let .Some(file_dt) = DType.from_safetensors_name(info.dtype) else {
+            fail Error.IncompatibleCheckpoint
+        }
+        if file_dt != expected_dt || !expected_shape.eq(info.shape) {
+            fail Error.IncompatibleCheckpoint
+        }
+        if info.data_offsets.len() != 2 { fail Error.BadCheckpoint }
+        let start = info.data_offsets[0]
+        let end = info.data_offsets[1]
+        let n = elements(expected_shape)?
+        let elem_sz = file_dt.byte_size()
+        if start > end || end > payload.len() { fail Error.BadCheckpoint }
+        if end - start != n * elem_sz { fail Error.BadCheckpoint }
+        ranges.push((start, end))
+
+        if file_dt == .F32 {
+            let buffer = Vec.filled(n, 0.0f32)
+            ckpt_load_f32_le(payload, start, mut buffer.view_of_mut())
+            values.push((Tensor { dims: move info.shape, values: buffer }, .None))
+        } else {
+            let raw = payload[start..end].to_vec()
+            let tt = TypedTensor.from_bytes(info.shape, file_dt, move raw)?
+            let f32_t = tt.to_tensor()
+            values.push((move f32_t, .Some(move tt)))
+        }
     }
-    if pos != payload.len() { fail Error.BadCheckpoint }
+
+    if check_full_coverage {
+        if !descriptors.is_empty() { fail .IncompatibleCheckpoint }
+        ckpt_validate_coverage(ranges, payload.len())?
+    }
     values
+}
+
+priv fn decode_state_with_policy(
+    mut g: Graph,
+    data: [u8],
+    optimizer: Option<Optimizer>,
+    policy: CheckpointRestorePolicy,
+) fails { Error } {
+    let reader = std.bytes.Reader.new(data)
+    let .Some(length) = reader.u64_le() else { fail .BadCheckpoint }
+    if length == 0 || length > MAX_HEADER_BYTES || length > reader.remaining() {
+        fail .BadCheckpoint
+    }
+    let effective_opt: Option<Optimizer> = match policy {
+        .WeightsOnly => .None
+        .Strict | .RelaxedHyperparams => optimizer
+    }
+    let (nodes, parameters, buffers) = state_layout(g, effective_opt)
+    let allow_extra = policy is .WeightsOnly
+    let (meta, descriptors) = parse_header(data[8..8 + length], nodes.len(), allow_extra) catch {
+        std.json.Bad => fail Error.BadCheckpoint
+        _ => ?
+    }
+    let payload = data[8 + length..data.len()]
+    if meta.heme_version != "1" { fail .IncompatibleCheckpoint }
+    let expected_opt_id = graph_optimizer_id(g, effective_opt)
+    if !ckpt_optimizer_compatible(meta.optimizer, expected_opt_id, policy) {
+        fail .IncompatibleCheckpoint
+    }
+    let checksum = std.hash.crc32(payload)
+    if meta.crc32 != "$checksum" { fail .BadCheckpoint }
+    let values = decode_payload(
+        g, nodes, parameters, buffers, mut descriptors, payload, !allow_extra,
+    )?
+    replace_typed_state(mut g, nodes, move values)?
 }
 
 priv fn decode_state(
@@ -304,28 +988,239 @@ priv fn decode_state(
     data: [u8],
     optimizer: Option<Optimizer>,
 ) fails { Error } {
-    let reader = std.bytes.Reader.new(data)
-    let .Some(length) = reader.u64_le() else { fail .BadCheckpoint }
-    if length == 0 || length > MAX_HEADER_BYTES || length > reader.remaining() {
-        fail .BadCheckpoint
-    }
-    let (nodes, parameters, buffers) = state_layout(g, optimizer)
-    let (meta, descriptors) = parse_header(data[8..8 + length], nodes.len()) catch {
-        std.json.Bad => fail Error.BadCheckpoint
-        _ => ?
-    }
-    let payload = data[8 + length..data.len()]
-    if meta.heme_version != "1" || meta.optimizer != graph_optimizer_id(g, optimizer) {
-        fail .IncompatibleCheckpoint
-    }
-    let checksum = std.hash.crc32(payload)
-    if meta.crc32 != "$checksum" { fail .BadCheckpoint }
-    let values = decode_payload(g, nodes, parameters, buffers, mut descriptors, payload)?
-    replace_state(mut g, nodes, move values)?
+    decode_state_with_policy(mut g, data, optimizer, .Strict)?
 }
 
 /// Loads a matching Heme SafeTensors checkpoint. The graph and its inputs
 /// stay unchanged if any descriptor, shape, checksum, or value fails validation.
 pub fn Graph.restore(mut g: Graph, bytes: [u8]) fails { Error } {
-    decode_state(mut g, bytes, g.optimizer)?
+    decode_state_with_policy(mut g, bytes, g.optimizer, .Strict)?
 }
+
+/// Loads a Heme SafeTensors checkpoint under `policy`:
+/// - `.Strict`: exact optimizer-config match (same as `Graph.restore`).
+/// - `.RelaxedHyperparams`: restores full parameters, buffers, and optimizer moments while
+///   allowing LR, weight decay, and gradient clipping overrides on `g`.
+/// - `.WeightsOnly`: restores parameters and persistent model buffers from either a weights
+///   snapshot or a full training checkpoint while leaving optimizer state intact.
+pub fn Graph.restore_with(
+    mut g: Graph,
+    bytes: [u8],
+    policy: CheckpointRestorePolicy,
+) fails { Error } {
+    decode_state_with_policy(mut g, bytes, g.optimizer, policy)?
+}
+
+/// Convenience alias for `Graph.restore_with(mut g, bytes, .RelaxedHyperparams)`.
+pub fn Graph.restore_relaxed(mut g: Graph, bytes: [u8]) fails { Error } {
+    g.restore_with(bytes, .RelaxedHyperparams)?
+}
+
+// --- Rolling Top-K Checkpoint Manager ---
+
+/// One retained checkpoint entry managed by `TopKCheckpointManager`.
+pub struct TopKCheckpointEntry {
+    /// Monotonically increasing checkpoint identifier assigned on save.
+    pub id: u64
+    /// Global training step at which this checkpoint was captured.
+    pub step: u64
+    /// Epoch index at which this checkpoint was captured.
+    pub epoch: u64
+    /// Monitored validation/training metric value.
+    pub metric: f32
+    /// Raw SafeTensors checkpoint bytes.
+    pub bytes: Vec<u8>
+}
+
+/// Retains the top `top_k` checkpoints ranked by monitored `metric` (`Min` or `Max`),
+/// plus optionally up to `keep_last_n` most recent checkpoints for crash recovery,
+/// automatically pruning displaced entries.
+pub struct TopKCheckpointManager {
+    priv top_k: u64
+    priv keep_last_n: u64
+    priv mode: MonitorMode
+    priv kind: CheckpointKind
+    priv next_id: u64
+    priv top_entries: Vec<TopKCheckpointEntry>
+    priv recent_entries: Vec<TopKCheckpointEntry>
+    priv evicted: u64
+}
+
+/// Creates a `TopKCheckpointManager` retaining the best `top_k` checkpoints (at least 1 when
+/// `keep_last_n == 0`) and up to `keep_last_n` most recent checkpoints.
+pub fn TopKCheckpointManager.new(
+    top_k: u64,
+    keep_last_n: u64,
+    mode: MonitorMode,
+    kind: CheckpointKind,
+) -> TopKCheckpointManager fails { Error } {
+    if top_k == 0 && keep_last_n == 0 { fail .InvalidHyperparameter }
+    TopKCheckpointManager {
+        top_k,
+        keep_last_n,
+        mode,
+        kind,
+        next_id: 1,
+        top_entries: [],
+        recent_entries: [],
+        evicted: 0,
+    }
+}
+
+priv fn topk_is_better(mode: MonitorMode, a: f32, b: f32) -> bool {
+    match mode {
+        .Min => a < b
+        .Max => a > b
+    }
+}
+
+priv fn topk_sort_entries(mut entries: Vec<TopKCheckpointEntry>, mode: MonitorMode) {
+    let n = entries.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && topk_is_better(mode, entries[j].metric, entries[j - 1].metric) {
+            entries.swap(j, j - 1)
+            j -= 1
+        }
+    }
+}
+
+/// Considers pre-encoded checkpoint `bytes` at `(step, epoch, metric)` for retention in top-K
+/// and/or recent rolling pools. Returns `true` if retained in either pool.
+pub fn TopKCheckpointManager.save_bytes(
+    mut mgr: TopKCheckpointManager,
+    step: u64,
+    epoch: u64,
+    metric: f32,
+    move bytes: Vec<u8>,
+) -> bool {
+    let id = mgr.next_id
+    mgr.next_id += 1
+    let retained = false
+
+    if mgr.top_k > 0 && metric.is_finite() {
+        let qualifies = mgr.top_entries.len() < mgr.top_k
+            || topk_is_better(mgr.mode, metric, mgr.top_entries[mgr.top_entries.len() - 1].metric)
+        if qualifies {
+            let entry = TopKCheckpointEntry {
+                id,
+                step,
+                epoch,
+                metric,
+                bytes: bytes.clone(),
+            }
+            mgr.top_entries.push(move entry)
+            topk_sort_entries(mut mgr.top_entries, mgr.mode)
+            if mgr.top_entries.len() > mgr.top_k {
+                mgr.evicted += mgr.top_entries.len() - mgr.top_k
+                mgr.top_entries.truncate(mgr.top_k)
+            }
+            retained = true
+        }
+    }
+
+    if mgr.keep_last_n > 0 {
+        let entry = TopKCheckpointEntry { id, step, epoch, metric, bytes: move bytes }
+        mgr.recent_entries.push(move entry)
+        if mgr.recent_entries.len() > mgr.keep_last_n {
+            let drop_n = mgr.recent_entries.len() - mgr.keep_last_n
+            let kept: Vec<TopKCheckpointEntry> = Vec.with_capacity(mgr.keep_last_n)
+            for idx in drop_n..mgr.recent_entries.len() {
+                let e = mgr.recent_entries[idx]
+                kept.push(TopKCheckpointEntry {
+                    id: e.id,
+                    step: e.step,
+                    epoch: e.epoch,
+                    metric: e.metric,
+                    bytes: e.bytes.clone(),
+                })
+            }
+            mgr.recent_entries = move kept
+            mgr.evicted += drop_n
+        }
+        retained = true
+    }
+
+    retained
+}
+
+/// Encodes `g` (per `kind`) only if `(metric)` qualifies for top-K or `keep_last_n > 0`,
+/// storing it in the manager. Returns `true` when saved.
+pub fn TopKCheckpointManager.save(
+    mut mgr: TopKCheckpointManager,
+    g: Graph,
+    step: u64,
+    epoch: u64,
+    metric: f32,
+) -> bool fails { Error } {
+    let needs_top = mgr.top_k > 0 && metric.is_finite() && (
+        mgr.top_entries.len() < mgr.top_k
+            || topk_is_better(mgr.mode, metric, mgr.top_entries[mgr.top_entries.len() - 1].metric)
+    )
+    if !needs_top && mgr.keep_last_n == 0 { return false }
+    let bytes = match mgr.kind {
+        .Full => g.checkpoint()?
+        .WeightsOnly => g.weights()?
+    }
+    mgr.save_bytes(step, epoch, metric, move bytes)
+}
+
+/// Borrows the current top-K retained entries sorted best-first.
+pub fn TopKCheckpointManager.top_entries(mgr: TopKCheckpointManager) -> [TopKCheckpointEntry] {
+    mgr.top_entries.view_of()
+}
+
+/// Borrows the current rolling latest entries sorted oldest-to-newest.
+pub fn TopKCheckpointManager.recent_entries(mgr: TopKCheckpointManager) -> [TopKCheckpointEntry] {
+    mgr.recent_entries.view_of()
+}
+
+/// Borrows the single best retained checkpoint entry, if any.
+pub fn TopKCheckpointManager.best(
+    mgr: TopKCheckpointManager,
+) -> Option<view TopKCheckpointEntry> from { mgr } {
+    if mgr.top_entries.is_empty() { .None } else { .Some(mgr.top_entries[0]) }
+}
+
+/// Borrows the most recently retained checkpoint entry (preferring `recent_entries`,
+/// falling back to the highest-id entry in `top_entries`).
+pub fn TopKCheckpointManager.latest(
+    mgr: TopKCheckpointManager,
+) -> Option<view TopKCheckpointEntry> from { mgr } {
+    if !mgr.recent_entries.is_empty() {
+        return .Some(mgr.recent_entries[mgr.recent_entries.len() - 1])
+    }
+    if mgr.top_entries.is_empty() { return .None }
+    let best_i: u64 = 0
+    for i in 1..mgr.top_entries.len() {
+        if mgr.top_entries[i].id > mgr.top_entries[best_i].id { best_i = i }
+    }
+    .Some(mgr.top_entries[best_i])
+}
+
+/// Restores the best top-K checkpoint onto `g` under `policy`.
+pub fn TopKCheckpointManager.restore_best(
+    mgr: TopKCheckpointManager,
+    mut g: Graph,
+    policy: CheckpointRestorePolicy,
+) fails { Error } {
+    let .Some(entry) = mgr.best() else { fail .BadCheckpoint }
+    g.restore_with(entry.bytes, policy)?
+}
+
+/// Restores the most recent retained checkpoint onto `g` under `policy`.
+pub fn TopKCheckpointManager.restore_latest(
+    mgr: TopKCheckpointManager,
+    mut g: Graph,
+    policy: CheckpointRestorePolicy,
+) fails { Error } {
+    let .Some(entry) = mgr.latest() else { fail .BadCheckpoint }
+    g.restore_with(entry.bytes, policy)?
+}
+
+/// Returns the number of displaced checkpoints evicted so far.
+pub fn TopKCheckpointManager.evicted_count(mgr: TopKCheckpointManager) -> u64 { mgr.evicted }
+/// Returns the number of currently retained top-K checkpoints.
+pub fn TopKCheckpointManager.top_len(mgr: TopKCheckpointManager) -> u64 { mgr.top_entries.len() }
+/// Returns the number of currently retained recent rolling checkpoints.
+pub fn TopKCheckpointManager.recent_len(mgr: TopKCheckpointManager) -> u64 { mgr.recent_entries.len() }

@@ -1,0 +1,754 @@
+/// Distributed / Reshardable Checkpoints (`DistributedCheckpoint` / DCP) with N-dimensional
+/// shard planning (`DcpShardPlanner`) and arbitrary `M -> N` world-size / axis resharding
+/// across parameters, optimizer state, buffers, RNG states, scheduler JSON, and epoch/step.
+namespace heme
+
+priv const DCP_ARCHIVE_MAGIC: u64 = 0x484d_4443_5030_3031u64
+
+/// Semantic category of a tensor recorded inside a `DistributedCheckpoint`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DcpTensorCategory {
+    Parameter
+    Buffer
+    OptimizerState
+    Custom
+}
+
+/// Describes one rank's N-dimensional slice (shard) of a global tensor.
+@derive(Eq, Show, std.Json)
+pub struct TensorShardSpec {
+    /// Logical tensor key (e.g. `"encoder.weight"`, `"optimizer.0"`).
+    pub key: str
+    /// Unsharded global tensor shape.
+    pub global_shape: Vec<u64>
+    /// SafeTensors canonical dtype name (e.g. `"F32"`, `"BF16"`, `"I64"`).
+    pub dtype_name: str
+    /// Starting coordinate offset along each dimension (`len == global_shape.len()`).
+    pub shard_offsets: Vec<u64>
+    /// Local shard extent along each dimension (`len == global_shape.len()`).
+    pub shard_shape: Vec<u64>
+    /// Tensor role category.
+    pub category: DcpTensorCategory = .Parameter
+}
+
+/// Global tensor registry entry stored in `DcpMetadata`.
+@derive(Eq, Show, std.Json)
+pub struct DcpGlobalTensorMeta {
+    pub key: str
+    pub global_shape: Vec<u64>
+    pub dtype_name: str
+    pub category: DcpTensorCategory
+}
+
+/// Storage location of one rank's tensor chunk inside its rank blob.
+@derive(Eq, Show, std.Json)
+pub struct DcpShardChunkMeta {
+    pub rank: u64
+    pub key: str
+    pub shard_offsets: Vec<u64>
+    pub shard_shape: Vec<u64>
+    pub byte_offset: u64
+    pub byte_len: u64
+    pub crc32: u32
+}
+
+/// Serializable manifest describing all global tensors, sharded chunk placements,
+/// training progress (`epoch`, `step`), optimizer ID, RNG states, and scheduler snapshot.
+@derive(Show, std.Json)
+pub struct DcpMetadata {
+    pub version: u64
+    pub world_size: u64
+    pub epoch: u64
+    pub step: u64
+    pub optimizer_id: str
+    pub tensors: Vec<DcpGlobalTensorMeta>
+    pub chunks: Vec<DcpShardChunkMeta>
+    pub rng_states: Vec<u64>
+    pub scheduler_json: str
+    pub extra_keys: Vec<str>
+    pub extra_values: Vec<str>
+}
+
+/// One rank's local tensor shards submitted during `DistributedCheckpoint.save_shards`.
+pub struct DcpRankShard {
+    pub rank: u64
+    pub world_size: u64
+    pub specs: Vec<TensorShardSpec>
+    pub tensors: Vec<TypedTensor>
+    pub rng_state: u64
+}
+
+/// Single rectangular slice copy planned by `DcpShardPlanner.plan_load`.
+@derive(Eq, Show)
+pub struct DcpCopyOp {
+    pub source_rank: u64
+    pub chunk_index: u64
+    pub key: str
+    /// Coordinate offset within the source stored chunk.
+    pub src_offset: Vec<u64>
+    /// Coordinate offset within the destination requested shard.
+    pub dst_offset: Vec<u64>
+    /// Extent copied along every dimension.
+    pub copy_shape: Vec<u64>
+}
+
+/// Complete read plan assembling a target rank's requested `TensorShardSpec`s from source chunks.
+pub struct DcpReadPlan {
+    pub ops: Vec<DcpCopyOp>
+}
+
+/// Restored non-tensor training metadata returned by `DistributedCheckpoint.reshard_graph`.
+@derive(Show)
+pub struct DcpResumeMetadata {
+    pub source_world_size: u64
+    pub epoch: u64
+    pub step: u64
+    pub rng_states: Vec<u64>
+    pub scheduler_json: Option<str>
+    pub extra_meta: Map<str, str>
+}
+
+/// Complete distributed checkpoint holding the JSON metadata manifest and per-rank raw blobs.
+pub struct DcpArchive {
+    priv metadata: DcpMetadata
+    priv rank_blobs: Vec<Vec<u8>>
+}
+
+// --- N-dimensional stride & rectangular slice copy helpers (prefix: dcp_) ---
+
+priv fn dcp_strides(shape: [u64]) -> Vec<u64> {
+    let rank = shape.len()
+    let strides = Vec.filled(rank, 1u64)
+    if rank <= 1 { return strides }
+    for rev in 1..rank {
+        let i = rank - 1 - rev
+        strides[i] = strides[i + 1] * shape[i + 1]
+    }
+    strides
+}
+
+priv fn dcp_validate_spec(spec: TensorShardSpec) -> (DType, u64) fails { Error } {
+    let .Some(dt) = DType.from_safetensors_name(spec.dtype_name) else {
+        fail .UnsupportedDType
+    }
+    let r = spec.global_shape.len()
+    if spec.shard_offsets.len() != r || spec.shard_shape.len() != r {
+        fail .RankMismatch { expected: r, actual: spec.shard_shape.len() }
+    }
+    for i in 0..r {
+        if spec.global_shape[i] == 0 { fail .EmptyAxis(i) }
+        if spec.shard_offsets[i] + spec.shard_shape[i] > spec.global_shape[i] {
+            fail .OutOfBounds { axis: i, index: spec.shard_offsets[i] + spec.shard_shape[i] }
+        }
+    }
+    let shard_elems: u64 = if r == 0 {
+        1
+    } else {
+        let p: u64 = 1
+        for d in spec.shard_shape { p *= d }
+        p
+    }
+    (dt, shard_elems * dt.byte_size())
+}
+
+// Copies an N-dimensional box of shape `copy_shape` from `src` (shape `src_shape`, starting at `src_off`)
+// into `dst` (shape `dst_shape`, starting at `dst_off`) for elements of size `elem_bytes`.
+priv fn dcp_copy_nd_box(
+    src: [u8],
+    src_shape: [u64],
+    src_off: [u64],
+    mut dst: [u8],
+    dst_shape: [u64],
+    dst_off: [u64],
+    copy_shape: [u64],
+    elem_bytes: u64,
+) fails { Error } {
+    let rank = copy_shape.len()
+    if rank == 0 {
+        let _ = std.slice.copy_from(mut dst[0..elem_bytes], src[0..elem_bytes])
+        return
+    }
+    let total_elems: u64 = 1
+    for d in copy_shape {
+        if d == 0 { return }
+        total_elems *= d
+    }
+    let src_st = dcp_strides(src_shape)
+    let dst_st = dcp_strides(dst_shape)
+    let inner_len = copy_shape[rank - 1]
+    let inner_bytes = inner_len * elem_bytes
+    let outer_count = total_elems / inner_len
+    let coords = Vec.filled(rank, 0u64)
+
+    for _ in 0..outer_count {
+        let s_idx: u64 = 0
+        let d_idx: u64 = 0
+        for ax in 0..rank {
+            s_idx += (src_off[ax] + coords[ax]) * src_st[ax]
+            d_idx += (dst_off[ax] + coords[ax]) * dst_st[ax]
+        }
+        let sb = s_idx * elem_bytes
+        let db = d_idx * elem_bytes
+        if sb + inner_bytes > src.len() || db + inner_bytes > dst.len() {
+            fail .BadCheckpoint
+        }
+        let _ = std.slice.copy_from(
+            mut dst[db..db + inner_bytes],
+            src[sb..sb + inner_bytes],
+        )
+        // Advance multi-dimensional odometer across outer axes `0..(rank - 1)`.
+        if rank >= 2 {
+            let carry = true
+            for rev in 0..(rank - 1) {
+                let ax = rank - 2 - rev
+                if !carry { break }
+                coords[ax] += 1
+                if coords[ax] < copy_shape[ax] {
+                    carry = false
+                } else {
+                    coords[ax] = 0
+                }
+            }
+        }
+    }
+}
+
+priv fn dcp_extract_subtensor(
+    full: TypedTensor,
+    offsets: [u64],
+    shard_shape: [u64],
+) -> TypedTensor fails { Error } {
+    let dt = full.dtype()
+    let elem_bytes = dt.byte_size()
+    let shard_elems: u64 = if shard_shape.is_empty() {
+        1
+    } else {
+        let p: u64 = 1
+        for d in shard_shape { p *= d }
+        p
+    }
+    let out = Vec.filled(shard_elems * elem_bytes, 0u8)
+    let zeros = Vec.filled(shard_shape.len(), 0u64)
+    dcp_copy_nd_box(
+        full.bytes(),
+        full.shape(),
+        offsets,
+        mut out.view_of_mut(),
+        shard_shape,
+        zeros,
+        shard_shape,
+        elem_bytes,
+    )?
+    TypedTensor.from_bytes(shard_shape, dt, move out)?
+}
+
+// --- DcpShardPlanner ---
+
+/// Computes balanced N-dimensional shard assignments for saving and rectangular box
+/// intersection copy plans for arbitrary `M -> N` world-size resharding on load.
+@derive(Copy)
+pub struct DcpShardPlanner {}
+
+/// Computes balanced sharding across `world_size` ranks along `shard_axis` for a global
+/// tensor. Scalars or tensors whose `shard_axis` is out of range (or has length `< world_size`
+/// when `shard_axis >= rank`) are assigned as full tensors on rank `0` (replicated-safe).
+/// Returns one `Vec<TensorShardSpec>` per rank (`len == world_size`).
+pub fn DcpShardPlanner.plan_save_tensor(
+    key: str,
+    global_shape: [u64],
+    dtype: DType,
+    category: DcpTensorCategory,
+    world_size: u64,
+    shard_axis: u64,
+) -> Vec<Option<TensorShardSpec>> fails { Error } {
+    if world_size == 0 { fail .InvalidHyperparameter }
+    let rank = global_shape.len()
+    let out: Vec<Option<TensorShardSpec>> = Vec.with_capacity(world_size)
+    let dt_name = dtype.safetensors_name()
+    if rank == 0 || shard_axis >= rank {
+        // Unsharded tensor stored wholly on rank 0.
+        let zeros = Vec.filled(rank, 0u64)
+        out.push(.Some(TensorShardSpec {
+            key: key.clone(),
+            global_shape: global_shape.to_vec(),
+            dtype_name: dt_name,
+            shard_offsets: zeros,
+            shard_shape: global_shape.to_vec(),
+            category,
+        }))
+        for _ in 1..world_size { out.push(.None) }
+        return out
+    }
+    let dim_len = global_shape[shard_axis]
+    let base = dim_len / world_size
+    let rem = dim_len % world_size
+    let cur: u64 = 0
+    for r in 0..world_size {
+        let take = base + if r < rem { 1 } else { 0 }
+        if take == 0 {
+            out.push(.None)
+        } else {
+            let offs = Vec.filled(rank, 0u64)
+            let sh = global_shape.to_vec()
+            offs[shard_axis] = cur
+            sh[shard_axis] = take
+            out.push(.Some(TensorShardSpec {
+                key: key.clone(),
+                global_shape: global_shape.to_vec(),
+                dtype_name: dt_name.clone(),
+                shard_offsets: move offs,
+                shard_shape: move sh,
+                category,
+            }))
+            cur += take
+        }
+    }
+    out
+}
+
+/// Computes an exact `DcpReadPlan` mapping stored chunks in `metadata` onto the requested
+/// `target_specs` (supporting arbitrary `save_world_size -> load_world_size` and axis changes).
+/// Fails `.IncompatibleCheckpoint` if any requested target element is not covered by `metadata`.
+pub fn DcpShardPlanner.plan_load(
+    metadata: DcpMetadata,
+    target_specs: [TensorShardSpec],
+) -> DcpReadPlan fails { Error } {
+    let ops: Vec<DcpCopyOp> = []
+    for target in target_specs {
+        let (_, _) = dcp_validate_spec(target)?
+        let rank = target.global_shape.len()
+        let req_elems: u64 = if rank == 0 {
+            1
+        } else {
+            let p: u64 = 1
+            for d in target.shard_shape { p *= d }
+            p
+        }
+        let covered_elems: u64 = 0
+
+        for ci in 0..metadata.chunks.len() {
+            let ch = metadata.chunks[ci]
+            if ch.key != target.key { continue }
+            if ch.shard_offsets.len() != rank || ch.shard_shape.len() != rank {
+                fail .IncompatibleCheckpoint
+            }
+            // Compute N-dimensional bounding-box intersection.
+            let src_off: Vec<u64> = Vec.with_capacity(rank)
+            let dst_off: Vec<u64> = Vec.with_capacity(rank)
+            let box_sh: Vec<u64> = Vec.with_capacity(rank)
+            let intersects = true
+            let box_elems: u64 = 1
+            for ax in 0..rank {
+                let lo = std.num.max(ch.shard_offsets[ax], target.shard_offsets[ax])
+                let hi = std.num.min(
+                    ch.shard_offsets[ax] + ch.shard_shape[ax],
+                    target.shard_offsets[ax] + target.shard_shape[ax],
+                )
+                if hi <= lo {
+                    intersects = false
+                    break
+                }
+                let ext = hi - lo
+                src_off.push(lo - ch.shard_offsets[ax])
+                dst_off.push(lo - target.shard_offsets[ax])
+                box_sh.push(ext)
+                box_elems *= ext
+            }
+            if intersects {
+                covered_elems += box_elems
+                ops.push(DcpCopyOp {
+                    source_rank: ch.rank,
+                    chunk_index: ci,
+                    key: target.key.clone(),
+                    src_offset: move src_off,
+                    dst_offset: move dst_off,
+                    copy_shape: move box_sh,
+                })
+            }
+        }
+        if covered_elems < req_elems { fail .IncompatibleCheckpoint }
+    }
+    DcpReadPlan { ops }
+}
+
+// --- DistributedCheckpoint Save / Reshard / Load / Archive Serialization ---
+
+/// Distributed Checkpoint (DCP) coordinator for saving, resharding, and restoring sharded
+/// training state across arbitrary world sizes (`M -> N`).
+@derive(Copy)
+pub struct DistributedCheckpoint {}
+
+/// Assembles a CRC32-verified `DcpArchive` from per-rank `DcpRankShard` contributions.
+pub fn DistributedCheckpoint.save_shards(
+    shards: [DcpRankShard],
+    epoch: u64,
+    step: u64,
+    optimizer_id: str,
+    scheduler_json: Option<str>,
+    extra_meta: Map<str, str>,
+) -> DcpArchive fails { Error } {
+    if shards.is_empty() { fail .InvalidHyperparameter }
+    let world_size = shards[0].world_size
+    if world_size == 0 || shards.len() != world_size { fail .InvalidHyperparameter }
+
+    let seen_ranks = Vec.filled(world_size, false)
+    let rank_blobs: Vec<Vec<u8>> = Vec.with_capacity(world_size)
+    let rng_states = Vec.filled(world_size, 0u64)
+    for _ in 0..world_size { rank_blobs.push([]) }
+
+    let tensor_map: std.OrderedMap<str, DcpGlobalTensorMeta> = std.OrderedMap.new()
+    let chunks: Vec<DcpShardChunkMeta> = []
+
+    for sh in shards {
+        if sh.world_size != world_size || sh.rank >= world_size || seen_ranks[sh.rank] {
+            fail .InvalidHyperparameter
+        }
+        if sh.specs.len() != sh.tensors.len() { fail .IncompatibleCheckpoint }
+        seen_ranks[sh.rank] = true
+        rng_states[sh.rank] = sh.rng_state
+
+        let blob: Vec<u8> = []
+        for i in 0..sh.specs.len() {
+            let spec = sh.specs[i]
+            let tt = sh.tensors[i]
+            let (dt, expected_bytes) = dcp_validate_spec(spec)?
+            if tt.dtype() != dt || !tt.shape().eq(spec.shard_shape) {
+                fail .IncompatibleCheckpoint
+            }
+            if tt.bytes().len() != expected_bytes { fail .IncompatibleCheckpoint }
+            sd_validate_typed_finite(tt)?
+
+            if tensor_map.get_view(spec.key) is .Some(existing) {
+                if !existing.global_shape.view_of().eq(spec.global_shape)
+                    || existing.dtype_name != spec.dtype_name
+                {
+                    fail .IncompatibleCheckpoint
+                }
+            } else {
+                tensor_map.insert(
+                    spec.key.clone(),
+                    DcpGlobalTensorMeta {
+                        key: spec.key.clone(),
+                        global_shape: spec.global_shape.clone(),
+                        dtype_name: spec.dtype_name.clone(),
+                        category: spec.category,
+                    },
+                )
+            }
+            let byte_offset = blob.len()
+            let raw = tt.bytes()
+            let crc = std.hash.crc32(raw)
+            blob.push_bytes(raw)
+            chunks.push(DcpShardChunkMeta {
+                rank: sh.rank,
+                key: spec.key.clone(),
+                shard_offsets: spec.shard_offsets.clone(),
+                shard_shape: spec.shard_shape.clone(),
+                byte_offset,
+                byte_len: raw.len(),
+                crc32: crc,
+            })
+        }
+        rank_blobs[sh.rank] = move blob
+    }
+
+    let tensors: Vec<DcpGlobalTensorMeta> = Vec.with_capacity(tensor_map.len())
+    for i in 0..tensor_map.len() {
+        if tensor_map.value_view_at(i) is .Some(tm) {
+            tensors.push(DcpGlobalTensorMeta {
+                key: tm.key.clone(),
+                global_shape: tm.global_shape.clone(),
+                dtype_name: tm.dtype_name.clone(),
+                category: tm.category,
+            })
+        }
+    }
+
+    let extra_keys: Vec<str> = []
+    let extra_values: Vec<str> = []
+    for k in extra_meta.keys() {
+        if extra_meta.get_view(k) is .Some(v) {
+            extra_keys.push(k.clone())
+            extra_values.push(v.to_owned())
+        }
+    }
+
+    let metadata = DcpMetadata {
+        version: 1,
+        world_size,
+        epoch,
+        step,
+        optimizer_id: optimizer_id.clone(),
+        tensors,
+        chunks,
+        rng_states,
+        scheduler_json: if scheduler_json is .Some(s) { s.clone() } else { "" },
+        extra_keys,
+        extra_values,
+    }
+    DcpArchive { metadata, rank_blobs }
+}
+
+/// Saves a complete `Graph` (parameters, persistent model buffers, optimizer state, RNG states,
+/// scheduler snapshot, and `(epoch, step)`) sharded across `world_size` ranks along `shard_axis`.
+pub fn DistributedCheckpoint.save_graph_sharded(
+    g: Graph,
+    world_size: u64,
+    shard_axis: u64,
+    epoch: u64,
+    step: u64,
+    rng_states: [u64],
+    scheduler_json: Option<str>,
+    extra_meta: Map<str, str>,
+) -> DcpArchive fails { Error } {
+    if world_size == 0 { fail .InvalidHyperparameter }
+    let (nodes, parameters, buffers) = state_layout(g, g.optimizer)
+    let keys = ckpt_state_keys(g, nodes, parameters, buffers)
+    let shards: Vec<DcpRankShard> = Vec.with_capacity(world_size)
+    for r in 0..world_size {
+        let rng = if r < rng_states.len() { rng_states[r] } else { 0u64 }
+        shards.push(DcpRankShard {
+            rank: r,
+            world_size,
+            specs: [],
+            tensors: [],
+            rng_state: rng,
+        })
+    }
+
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        ckpt_validate_node(g, node)?
+        let tt = g.typed_read(node)?
+        let cat = if i < parameters {
+            DcpTensorCategory.Parameter
+        } else if i < parameters + buffers {
+            DcpTensorCategory.Buffer
+        } else {
+            DcpTensorCategory.OptimizerState
+        }
+        let plan = DcpShardPlanner.plan_save_tensor(
+            keys[i], tt.shape(), tt.dtype(), cat, world_size, shard_axis,
+        )?
+        for r in 0..world_size {
+            if plan[r] is .Some(spec) {
+                let sub = dcp_extract_subtensor(tt, spec.shard_offsets, spec.shard_shape)?
+                shards[r].specs.push(spec.clone())
+                shards[r].tensors.push(move sub)
+            }
+        }
+    }
+    DistributedCheckpoint.save_shards(
+        shards, epoch, step, graph_optimizer_id(g, g.optimizer), scheduler_json, extra_meta,
+    )?
+}
+
+/// Reshards and loads any requested `target_specs` from `archive` (regardless of source
+/// `world_size` or sharding axis), returning a map of `key -> TypedTensor` in native `DType`.
+pub fn DistributedCheckpoint.load_for_rank(
+    archive: DcpArchive,
+    target_specs: [TensorShardSpec],
+) -> Map<str, TypedTensor> fails { Error } {
+    let plan = DcpShardPlanner.plan_load(archive.metadata, target_specs)?
+    let spec_by_key: Map<str, u64> = []
+    let out_bufs: Vec<Vec<u8>> = Vec.with_capacity(target_specs.len())
+    let out_dtypes: Vec<DType> = Vec.with_capacity(target_specs.len())
+    for i in 0..target_specs.len() {
+        let (dt, blen) = dcp_validate_spec(target_specs[i])?
+        if spec_by_key.contains(target_specs[i].key) { fail .DuplicateName }
+        spec_by_key.insert(target_specs[i].key.clone(), i)
+        out_bufs.push(Vec.filled(blen, 0u8))
+        out_dtypes.push(dt)
+    }
+
+    for op in plan.ops {
+        if op.source_rank >= archive.rank_blobs.len() || op.chunk_index >= archive.metadata.chunks.len() {
+            fail .BadCheckpoint
+        }
+        let ch = archive.metadata.chunks[op.chunk_index]
+        let blob = archive.rank_blobs[op.source_rank]
+        if ch.byte_offset + ch.byte_len > blob.len() { fail .BadCheckpoint }
+        let raw = blob.view_of()[ch.byte_offset..ch.byte_offset + ch.byte_len]
+        if std.hash.crc32(raw) != ch.crc32 { fail .BadCheckpoint }
+
+        let .Some(ti) = spec_by_key.get_cloned(op.key) else { fail .IncompatibleCheckpoint }
+        let target = target_specs[ti]
+        let dt = out_dtypes[ti]
+        dcp_copy_nd_box(
+            raw,
+            ch.shard_shape,
+            op.src_offset,
+            mut out_bufs[ti].view_of_mut(),
+            target.shard_shape,
+            op.dst_offset,
+            op.copy_shape,
+            dt.byte_size(),
+        )?
+    }
+
+    let result: Map<str, TypedTensor> = []
+    for i in 0..target_specs.len() {
+        let raw = std.Vec.replace(mut out_bufs, i, []) ?? []
+        let tt = TypedTensor.from_bytes(target_specs[i].shard_shape, out_dtypes[i], move raw)?
+        sd_validate_typed_finite(tt)?
+        result.insert(target_specs[i].key.clone(), move tt)
+    }
+    result
+}
+
+/// Reshards an entire `DcpArchive` (saved from any `world_size`) back into unsharded `g`,
+/// atomically restoring parameters, persistent buffers, and optimizer state under `policy`,
+/// and returning restored `(epoch, step, rng_states, scheduler_json, extra_meta)`.
+pub fn DistributedCheckpoint.reshard_graph(
+    archive: DcpArchive,
+    mut g: Graph,
+    policy: CheckpointRestorePolicy,
+) -> DcpResumeMetadata fails { Error } {
+    let effective_opt: Option<Optimizer> = match policy {
+        .WeightsOnly => .None
+        .Strict | .RelaxedHyperparams => g.optimizer
+    }
+    let expected_opt_id = graph_optimizer_id(g, effective_opt)
+    if !ckpt_optimizer_compatible(archive.metadata.optimizer_id, expected_opt_id, policy) {
+        fail .IncompatibleCheckpoint
+    }
+    let (nodes, parameters, buffers) = state_layout(g, effective_opt)
+    let keys = ckpt_state_keys(g, nodes, parameters, buffers)
+    let global_keys: Set<str> = Set.new()
+    for tm in archive.metadata.tensors { let _ = global_keys.insert(tm.key.clone()) }
+
+    let target_specs: Vec<TensorShardSpec> = Vec.with_capacity(nodes.len())
+    let resolved_keys: Vec<str> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let primary = keys[i].clone()
+        let legacy = state_name(i, parameters, buffers)
+        let key = if global_keys.contains(primary) {
+            primary
+        } else if global_keys.contains(legacy) {
+            legacy
+        } else {
+            fail .IncompatibleCheckpoint
+        }
+        let sh = g.shape(nodes[i])?.to_vec()
+        let dt = g.steps[nodes[i].slot].dtype
+        target_specs.push(TensorShardSpec {
+            key: key.clone(),
+            global_shape: sh.clone(),
+            dtype_name: dt.safetensors_name(),
+            shard_offsets: Vec.filled(sh.len(), 0u64),
+            shard_shape: move sh,
+            category: if i < parameters {
+                .Parameter
+            } else if i < parameters + buffers {
+                .Buffer
+            } else {
+                .OptimizerState
+            },
+        })
+        resolved_keys.push(move key)
+    }
+
+    let loaded = DistributedCheckpoint.load_for_rank(archive, target_specs)?
+    let values: Vec<(Tensor, Option<TypedTensor>)> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let .Some(tt) = loaded.remove(resolved_keys[i]) else { fail .IncompatibleCheckpoint }
+        let dt = g.steps[nodes[i].slot].dtype
+        let f32_t = tt.to_tensor()
+        if dt == .F32 {
+            values.push((move f32_t, .None))
+        } else {
+            values.push((move f32_t, .Some(move tt)))
+        }
+    }
+    replace_typed_state(mut g, nodes, move values)?
+
+    let extra_meta: Map<str, str> = []
+    let n_ex = std.num.min(archive.metadata.extra_keys.len(), archive.metadata.extra_values.len())
+    for i in 0..n_ex {
+        extra_meta.insert(archive.metadata.extra_keys[i].clone(), archive.metadata.extra_values[i].clone())
+    }
+    let sched_opt: Option<str> = if archive.metadata.scheduler_json.is_empty() {
+        .None
+    } else {
+        .Some(archive.metadata.scheduler_json.clone())
+    }
+    DcpResumeMetadata {
+        source_world_size: archive.metadata.world_size,
+        epoch: archive.metadata.epoch,
+        step: archive.metadata.step,
+        rng_states: archive.metadata.rng_states.clone(),
+        scheduler_json: move sched_opt,
+        extra_meta,
+    }
+}
+
+/// Returns the JSON manifest describing this `DcpArchive` (for writing `.metadata.json`).
+pub fn DcpArchive.metadata_json(archive: DcpArchive) -> str {
+    std.json.encode(archive.metadata)
+}
+
+/// Borrows the parsed `DcpMetadata` manifest.
+pub fn DcpArchive.metadata(archive: DcpArchive) -> view DcpMetadata from { archive } {
+    archive.metadata
+}
+
+/// Borrows the raw binary shard payload for `rank` (for writing `rank_<r>.distcp`).
+pub fn DcpArchive.rank_blob(archive: DcpArchive, rank: u64) -> [u8] from { archive } fails { Error } {
+    if rank >= archive.rank_blobs.len() { fail .OutOfBounds { axis: 0, index: rank } }
+    archive.rank_blobs[rank].view_of()
+}
+
+/// Reconstructs a `DcpArchive` from a separately stored JSON manifest and per-rank blobs.
+pub fn DcpArchive.from_parts(
+    metadata_json: str,
+    move rank_blobs: Vec<Vec<u8>>,
+) -> DcpArchive fails { Error } {
+    let metadata = std.json.decode<DcpMetadata>(metadata_json) catch {
+        std.json.Bad => fail Error.BadCheckpoint
+    }
+    if metadata.version != 1 || metadata.world_size == 0 || rank_blobs.len() != metadata.world_size {
+        fail .BadCheckpoint
+    }
+    DcpArchive { metadata, rank_blobs }
+}
+
+/// Packs the entire `DcpArchive` (manifest + all rank blobs + trailing CRC32) into a single byte vector.
+pub fn DcpArchive.to_bytes(archive: DcpArchive) -> Vec<u8> {
+    let meta_json = archive.metadata_json()
+    let meta_bytes: [u8] = meta_json
+    let out: Vec<u8> = []
+    out.push_u64_le(DCP_ARCHIVE_MAGIC)
+    out.push_u64_le(meta_bytes.len())
+    out.push_bytes(meta_bytes)
+    out.push_u64_le(archive.rank_blobs.len())
+    for blob in archive.rank_blobs {
+        out.push_u64_le(blob.len())
+        out.push_bytes(blob)
+    }
+    let crc = std.hash.crc32(out)
+    out.push_u32_le(crc)
+    out
+}
+
+/// Decodes and CRC32-verifies a `DcpArchive` produced by `DcpArchive.to_bytes`.
+pub fn DcpArchive.from_bytes(bytes: [u8]) -> DcpArchive fails { Error } {
+    let body = cw_verify_crc_and_magic(bytes, DCP_ARCHIVE_MAGIC)?
+    let r = std.bytes.Reader.new(body)
+    let .Some(meta_len) = r.u64_le() else { fail .BadCheckpoint }
+    if meta_len > MAX_HEADER_BYTES || meta_len > r.remaining() { fail .BadCheckpoint }
+    let .Some(meta_slice) = r.take(meta_len) else { fail .BadCheckpoint }
+    let meta_str = std.bytes.to_str(meta_slice) catch {
+        std.Malformed => fail Error.BadCheckpoint
+    }
+    let .Some(n_ranks) = r.u64_le() else { fail .BadCheckpoint }
+    if n_ranks == 0 || n_ranks > 65536 { fail .BadCheckpoint }
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity(n_ranks)
+    for _ in 0..n_ranks {
+        let .Some(blen) = r.u64_le() else { fail .BadCheckpoint }
+        if blen > r.remaining() { fail .BadCheckpoint }
+        let .Some(bslice) = r.take(blen) else { fail .BadCheckpoint }
+        blobs.push(bslice.to_vec())
+    }
+    if r.remaining() != 0 { fail .BadCheckpoint }
+    DcpArchive.from_parts(meta_str, move blobs)?
+}
