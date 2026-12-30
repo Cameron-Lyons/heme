@@ -2,6 +2,8 @@
 #pragma once
 
 #ifdef __CUDACC__
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #endif
@@ -51,6 +53,26 @@ inline bool aligned16(const void *p) {
     return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
 }
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline bool aligned8(const void *p) {
+    return (reinterpret_cast<uintptr_t>(p) & 7) == 0;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline bool aligned4(const void *p) {
+    return (reinterpret_cast<uintptr_t>(p) & 3) == 0;
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
+constexpr bool fast_fp64_arch = true;
+#else
+constexpr bool fast_fp64_arch = false;
+#endif
+
 // Fast exponential on device (~2 ULP, well within parity tolerance); exact expf on host.
 __device__ inline float fast_expf(float x) {
 #ifdef __CUDACC__
@@ -60,13 +82,98 @@ __device__ inline float fast_expf(float x) {
 #endif
 }
 
-// Read-only cache load for float4 vectors.
+// Read-only cache loads for vectorized widths.
 __device__ inline float4 ldg4(const float4 *p) {
 #ifdef __CUDACC__
     return __ldg(p);
 #else
     return *p;
 #endif
+}
+
+__device__ inline uint64_t ldg_u64(const uint64_t *p) {
+#ifdef __CUDACC__
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ inline uint32_t ldg_u32(const uint32_t *p) {
+#ifdef __CUDACC__
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+// Hardware-accelerated 2x / 4x FP16 and BF16 pack/unpack helpers (device + host C++20 portable).
+template <bool IsBf16>
+__device__ HEME_FORCEINLINE uint32_t pack2_f16_bf16(float a, float b) {
+#ifdef __CUDA_ARCH__
+    if constexpr (!IsBf16) {
+        const __half2 h2 = __floats2half2_rn(a, b);
+        uint32_t u = 0;
+        memcpy(&u, &h2, sizeof(u));
+        return u;
+    } else {
+#if __CUDA_ARCH__ >= 800
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(a, b);
+        uint32_t u = 0;
+        memcpy(&u, &b2, sizeof(u));
+        return u;
+#else
+        return static_cast<uint32_t>(f32_to_bf16_rne(a)) |
+               (static_cast<uint32_t>(f32_to_bf16_rne(b)) << 16);
+#endif
+    }
+#else
+    if constexpr (!IsBf16) {
+        return static_cast<uint32_t>(f32_to_f16_rne(a)) |
+               (static_cast<uint32_t>(f32_to_f16_rne(b)) << 16);
+    } else {
+        return static_cast<uint32_t>(f32_to_bf16_rne(a)) |
+               (static_cast<uint32_t>(f32_to_bf16_rne(b)) << 16);
+    }
+#endif
+}
+
+template <bool IsBf16>
+__device__ HEME_FORCEINLINE void unpack2_f16_bf16(uint32_t u, float &a, float &b) {
+#ifdef __CUDA_ARCH__
+    if constexpr (!IsBf16) {
+        __half2 h2;
+        memcpy(&h2, &u, sizeof(h2));
+        const float2 f = __half22float2(h2);
+        a = f.x;
+        b = f.y;
+        return;
+    }
+#endif
+    const uint16_t lo = static_cast<uint16_t>(u & 0xFFFFu);
+    const uint16_t hi = static_cast<uint16_t>(u >> 16);
+    if constexpr (!IsBf16) {
+        a = f16_to_f32(lo);
+        b = f16_to_f32(hi);
+    } else {
+        a = bf16_to_f32(lo);
+        b = bf16_to_f32(hi);
+    }
+}
+
+template <bool IsBf16>
+__device__ HEME_FORCEINLINE uint64_t pack4_f16_bf16(float4 v) {
+    const uint32_t lo = pack2_f16_bf16<IsBf16>(v.x, v.y);
+    const uint32_t hi = pack2_f16_bf16<IsBf16>(v.z, v.w);
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+}
+
+template <bool IsBf16>
+__device__ HEME_FORCEINLINE float4 unpack4_f16_bf16(uint64_t u) {
+    float4 v{};
+    unpack2_f16_bf16<IsBf16>(static_cast<uint32_t>(u), v.x, v.y);
+    unpack2_f16_bf16<IsBf16>(static_cast<uint32_t>(u >> 32), v.z, v.w);
+    return v;
 }
 
 __device__ inline void device_fence() {

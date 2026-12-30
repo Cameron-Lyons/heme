@@ -44,11 +44,19 @@ struct FlashAttnBwdMatch {
     std::vector<uint64_t> elided;
 };
 
+struct GluMatch {
+    uint64_t gate_slot = 0;
+    uint64_t up_slot = 0;
+    uint64_t act_slot = 0;
+    bool is_gelu = false;
+};
+
 struct ScheduleState {
     const Slot *slots;
     uint64_t count;
     bool training;
     bool elide_dead;
+    bool pool_active;
     uint64_t objective;
     cublasHandle_t blas;
     CublasLtEngine *lt;
@@ -69,6 +77,8 @@ struct ScheduleState {
     std::vector<FlashAttnMatch> flash_matches;
     std::vector<int> flash_bwd_match_idx;
     std::vector<FlashAttnBwdMatch> flash_bwd_matches;
+    std::vector<int> glu_match_idx;
+    std::vector<GluMatch> glu_matches;
     std::vector<FusedTask> tasks;
 
     static bool has_a(const HemeSpec &sp) { return has_a_operand(sp); }
@@ -78,9 +88,10 @@ struct ScheduleState {
     ScheduleState(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                   const Update *updates, size_t changes, uint64_t objective,
                   cublasHandle_t blas, CublasLtEngine *lt,
-                  double *reduce_scratch, int *invalid, bool full_fusion = true)
+                  double *reduce_scratch, int *invalid, bool full_fusion = true,
+                  bool pool_active = false)
         : slots(slots), count(count), training(training), elide_dead(elide_dead),
-          objective(objective), blas(blas), lt(lt),
+          pool_active(pool_active), objective(objective), blas(blas), lt(lt),
           reduce_scratch(reduce_scratch), invalid(invalid) {
         eff_a.resize(count, 0);
         eff_b.resize(count, 0);
@@ -90,6 +101,7 @@ struct ScheduleState {
         elided_slots.assign(count, 0);
         flash_match_idx.assign(count, -1);
         flash_bwd_match_idx.assign(count, -1);
+        glu_match_idx.assign(count, -1);
         for (uint64_t j = 0; j < count; ++j) {
             eff_a[j] = slots[j].spec.a;
             eff_b[j] = slots[j].spec.b;
@@ -116,9 +128,9 @@ struct ScheduleState {
             return raw_uses[j] > 0 && j + 1 < count;
         };
 
-        // Pre-pass 1 (F32 full-fusion schedules): forward positive(pre_relu) -> positive(relu(pre_relu)),
+        // Pre-pass 1 (non-pooled F32 schedules): forward positive(pre_relu) -> positive(relu(pre_relu)),
         // CSE duplicate exp(log_softmax), and cancel double transposes transpose(transpose(x)) -> x.
-        if (full_fusion) {
+        if (full_fusion && !pool_active) {
             std::vector<uint64_t> relu_of(count, count);
             std::vector<uint64_t> exp_of(count, count);
             std::vector<uint64_t> alias_of(count, count);
@@ -181,10 +193,14 @@ struct ScheduleState {
         };
         recompute_liveness();
 
-        // Pre-pass 2 (F32 full-fusion schedules): elide 2D / batched-2D transposes consumed exclusively by compatible matmuls.
-        if (full_fusion) {
+        // Pre-pass 2 (non-pooled F32 & typed schedules): elide 2D / batched-2D transposes
+        // consumed exclusively by compatible matmuls (preserving exact dtype match).
+        if (!pool_active) {
             for (uint64_t t = 0; t < count; ++t) {
                 if (!can_elide_slot(t) || use_count[t] == 0 || elide_op[t]) continue;
+                const uint64_t src = eff_a[t];
+                if (slots[t].dtype != slots[src].dtype) continue;
+                if (!full_fusion && slots[t].dtype != HE_DTYPE_F32 && lt == nullptr) continue;
                 uint64_t tb = 0, tr = 0, tc = 0;
                 if (!match_transpose_spec(slots[t].spec, tb, tr, tc)) continue;
                 if (slots[t].spec.count != tb * tr * tc) continue;
@@ -217,20 +233,64 @@ struct ScheduleState {
                             (tb == mm_batches && layout == BatchLayout::Paired);
                         if (!shape_ok || !batch_ok) ok = false;
                     }
+                    const bool mm_typed =
+                        slots[eff_a[j]].dtype != HE_DTYPE_F32 ||
+                        slots[eff_b[j]].dtype != HE_DTYPE_F32 ||
+                        slots[j].dtype != HE_DTYPE_F32;
+                    if (ok && mm_typed) {
+                        const bool flat_sh = (mm_batches > 1 && layout == BatchLayout::SharedRight &&
+                                              !uses_a && mm_batches <= static_cast<uint64_t>(INT_MAX) / sp.rows);
+                        const bool lt_ok =
+                            lt != nullptr &&
+                            (mm_batches == 1 || flat_sh ||
+                             (layout == BatchLayout::Paired && mm_batches <= static_cast<uint64_t>(INT_MAX)));
+                        if (!lt_ok) ok = false;
+                    }
                 }
                 if (ok) {
                     elide_transpose[t] = 1;
                     elided_slots[t] = 1;
-                    const uint64_t src = eff_a[t];
                     if (last_user[t] > last_user[src]) last_user[src] = last_user[t];
                     use_count[src] += use_count[t];
                 }
             }
+
+            // Pre-pass 2b: detect SwiGLU (`silu(gate) * up`) & GeGLU (`gelu(gate) * up`),
+            // even when `up_proj` sits between `silu(gate_proj)` and `mul`!
+            for (uint64_t j = 0; j < count; ++j) {
+                if (elide_op[j] || elide_transpose[j]) continue;
+                const auto &sp = slots[j].spec;
+                if (!is_flat_op(sp, HE_MUL, sp.count) || sp.count < 4) continue;
+                const uint32_t dt = slots[j].dtype;
+                if (dt != HE_DTYPE_F32 && dt != HE_DTYPE_F16 && dt != HE_DTYPE_BF16) continue;
+                const uint64_t a = eff_a[j], b = eff_b[j];
+                if (a == b || slots[a].dtype != dt || slots[b].dtype != dt) continue;
+                auto try_act_side = [&](uint64_t act, uint64_t up) -> bool {
+                    if (elide_op[act] || elide_transpose[act] || elide_transpose[up]) return false;
+                    const auto &sa = slots[act].spec;
+                    if ((sa.op != HE_SILU && sa.op != HE_GELU) || sa.rank != 0 || sa.count != sp.count)
+                        return false;
+                    if (use_count[act] != 1 || !can_elide_slot(act)) return false;
+                    const uint64_t gsrc = eff_a[act];
+                    if (elide_transpose[gsrc] || slots[gsrc].dtype != dt) return false;
+                    elide_op[act] = 1;
+                    elided_slots[act] = 1;
+                    if (j > last_user[gsrc]) last_user[gsrc] = j;
+                    GluMatch gm{};
+                    gm.gate_slot = gsrc;
+                    gm.up_slot = up;
+                    gm.act_slot = act;
+                    gm.is_gelu = (sa.op == HE_GELU);
+                    glu_match_idx[j] = static_cast<int>(glu_matches.size());
+                    glu_matches.push_back(gm);
+                    return true;
+                };
+                if (!try_act_side(a, b)) (void)try_act_side(b, a);
+            }
         }
 
-        // Pre-pass 3: detect FlashAttention blocks (forward inference with Dh=32/64/128,
-        // GQA repeat_interleave elision & head-permute elision; AND training forward+backward
-        // tiled recomputation eliminating O(T^2) scores/probs/dP/dS materialization!).
+        // Pre-pass 3: detect FlashAttention blocks (non-pooled schedules).
+        if (pool_active) return;
         for (uint64_t i = 0; i < count; ++i) {
             if (elide_op[i] || elide_transpose[i]) continue;
             const auto &s_sc = slots[i].spec;
@@ -317,6 +377,7 @@ struct ScheduleState {
             }
             const uint64_t v_slot = eff_b[hd_slot];
 
+            bool matched_fwd_only = false;
             if (!training) {
                 // Check for GQA repeat_interleave on K and V (`[B, Hkv, Tk, Dh] -> [B, Hq, Tk, Dh]`).
                 uint64_t kv_batches = batches, gqa_group = 1;
@@ -372,11 +433,10 @@ struct ScheduleState {
                     }
                 }
 
-                if (!dead_after(i, end_slot) || !dead_after(n_sc, end_slot) ||
-                    (has_mask && !dead_after(masked_slot, end_slot)) ||
-                    !dead_after(ls_slot, end_slot) || !dead_after(exp_slot, end_slot)) {
-                    continue;
-                }
+                const bool fwd_dead_ok =
+                    dead_after(i, end_slot) && dead_after(n_sc, end_slot) &&
+                    (!has_mask || dead_after(masked_slot, end_slot)) &&
+                    dead_after(ls_slot, end_slot) && dead_after(exp_slot, end_slot);
 
                 // Verify consistent native dtype supported by FlashAttention (F32 or WMMA F16/BF16).
                 const uint32_t fa_dt = slots[q_in].dtype;
@@ -390,50 +450,57 @@ struct ScheduleState {
                     slots[scale_slot].dtype == HE_DTYPE_F32 &&
                     (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
                      (fa_dt != HE_DTYPE_F32 && slots[mask_slot].dtype == fa_dt));
-                if (!fa_dt_ok) continue;
 
-                FlashAttnMatch fm;
-                fm.end_slot = end_slot;
-                fm.q_in = q_in; fm.k_in = k_in; fm.v_in = v_in;
-                fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = out_slot;
-                fm.B = B_dim; fm.Hq = Hq_dim; fm.Hkv = Hkv_dim;
-                fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
-                fm.Dh = static_cast<uint32_t>(Dh);
-                fm.mask_rows = static_cast<uint32_t>(mask_rows);
-                fm.has_mask = has_mask;
-                fm.interleaved = interleaved;
-                fm.save_lse = false;
-                fm.all_writes = {i, n_sc};
-                fm.elided = {i, n_sc};
-                if (has_mask) { fm.all_writes.push_back(masked_slot); fm.elided.push_back(masked_slot); }
-                fm.all_writes.push_back(ls_slot); fm.elided.push_back(ls_slot);
-                fm.all_writes.push_back(exp_slot); fm.elided.push_back(exp_slot);
-                fm.all_writes.push_back(hd_slot);
-                if (local_elide_kt) {
-                    elide_op[raw_b] = 1; elided_slots[raw_b] = 1;
-                    if (end_slot > last_user[k_slot]) last_user[k_slot] = end_slot;
+                if (fwd_dead_ok && fa_dt_ok) {
+                    FlashAttnMatch fm;
+                    fm.end_slot = end_slot;
+                    fm.q_in = q_in; fm.k_in = k_in; fm.v_in = v_in;
+                    fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = out_slot;
+                    fm.B = B_dim; fm.Hq = Hq_dim; fm.Hkv = Hkv_dim;
+                    fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
+                    fm.Dh = static_cast<uint32_t>(Dh);
+                    fm.mask_rows = static_cast<uint32_t>(mask_rows);
+                    fm.has_mask = has_mask;
+                    fm.interleaved = interleaved;
+                    fm.save_lse = false;
+                    fm.all_writes = {i, n_sc};
+                    fm.elided = {i, n_sc};
+                    if (has_mask) { fm.all_writes.push_back(masked_slot); fm.elided.push_back(masked_slot); }
+                    fm.all_writes.push_back(ls_slot); fm.elided.push_back(ls_slot);
+                    fm.all_writes.push_back(exp_slot); fm.elided.push_back(exp_slot);
+                    fm.all_writes.push_back(hd_slot);
+                    if (local_elide_kt) {
+                        elide_op[raw_b] = 1; elided_slots[raw_b] = 1;
+                        if (end_slot > last_user[k_slot]) last_user[k_slot] = end_slot;
+                    }
+                    if (elide_gqa) {
+                        elide_op[k_slot] = 1; elided_slots[k_slot] = 1;
+                        elide_op[v_slot] = 1; elided_slots[v_slot] = 1;
+                        if (end_slot > last_user[k_src]) last_user[k_src] = end_slot;
+                        if (end_slot > last_user[v_src]) last_user[v_src] = end_slot;
+                    }
+                    if (interleaved) {
+                        fm.elided.push_back(hd_slot);
+                        fm.all_writes.push_back(mg_slot);
+                        elide_op[q_slot] = 1; elided_slots[q_slot] = 1;
+                        elide_op[k_src] = 1; elided_slots[k_src] = 1;
+                        elide_op[v_src] = 1; elided_slots[v_src] = 1;
+                        if (end_slot > last_user[q_in]) last_user[q_in] = end_slot;
+                        if (end_slot > last_user[k_in]) last_user[k_in] = end_slot;
+                        if (end_slot > last_user[v_in]) last_user[v_in] = end_slot;
+                    }
+                    flash_match_idx[i] = static_cast<int>(flash_matches.size());
+                    flash_matches.push_back(std::move(fm));
+                    i = end_slot;
+                    matched_fwd_only = true;
                 }
-                if (elide_gqa) {
-                    elide_op[k_slot] = 1; elided_slots[k_slot] = 1;
-                    elide_op[v_slot] = 1; elided_slots[v_slot] = 1;
-                    if (end_slot > last_user[k_src]) last_user[k_src] = end_slot;
-                    if (end_slot > last_user[v_src]) last_user[v_src] = end_slot;
-                }
-                if (interleaved) {
-                    fm.elided.push_back(hd_slot);
-                    fm.all_writes.push_back(mg_slot);
-                    elide_op[q_slot] = 1; elided_slots[q_slot] = 1;
-                    elide_op[k_src] = 1; elided_slots[k_src] = 1;
-                    elide_op[v_src] = 1; elided_slots[v_src] = 1;
-                    if (end_slot > last_user[q_in]) last_user[q_in] = end_slot;
-                    if (end_slot > last_user[k_in]) last_user[k_in] = end_slot;
-                    if (end_slot > last_user[v_in]) last_user[v_in] = end_slot;
-                }
-                flash_match_idx[i] = static_cast<int>(flash_matches.size());
-                flash_matches.push_back(std::move(fm));
-                i = end_slot;
-            } else if (full_fusion) {
-                // Training mode (F32 full-fusion schedules): match joint FlashAttention forward + backward!
+            }
+            const bool simt_bwd_profitable =
+                training ||
+                (lt && lt->uses_low_precision_cast() ? (Tk >= 1024) : (Tk >= 512));
+            if (!matched_fwd_only && full_fusion && simt_bwd_profitable) {
+                // Joint FlashAttention forward + backward matcher (always active in training mode,
+                // and for long-sequence g.backward(loss)+g.forward() where O(T^2) memory dominates).
                 // Forward intermediates i, n_sc, [masked_slot], ls_slot must be dead after exp_slot,
                 // and exp_slot (probs) must only be consumed by hd_slot and the matching backward block.
                 if (!dead_after(i, exp_slot) || !dead_after(n_sc, exp_slot) ||
@@ -622,7 +689,38 @@ struct ScheduleState {
         task.reads.push_back(s);
     }
 
-    void emit(FusedTask &&task) { tasks.push_back(std::move(task)); }
+    static bool ranges_overlap(const Slot &a, const Slot &b) {
+        const auto a_lo = reinterpret_cast<uintptr_t>(a.raw());
+        const auto b_lo = reinterpret_cast<uintptr_t>(b.raw());
+        const uint64_t a_sz = a.byte_size ? a.byte_size : a.spec.count * sizeof(float);
+        const uint64_t b_sz = b.byte_size ? b.byte_size : b.spec.count * sizeof(float);
+        if (a_sz == 0 || b_sz == 0) return false;
+        return a_lo < b_lo + b_sz && b_lo < a_lo + a_sz;
+    }
+
+    // In pooled schedules, verify no actually-written output buffer overlaps any read input
+    // or another live written output buffer inside a fused task.
+    bool pool_task_safe(const FusedTask &task) const {
+        if (!pool_active) return true;
+        for (size_t wi = 0; wi < task.writes.size(); ++wi) {
+            const uint64_t w = task.writes[wi];
+            if (elided_slots[w]) continue;
+            for (uint64_t r : task.reads) {
+                if (ranges_overlap(slots[w], slots[r])) return false;
+            }
+            for (size_t wj = wi + 1; wj < task.writes.size(); ++wj) {
+                const uint64_t w2 = task.writes[wj];
+                if (elided_slots[w2]) continue;
+                if (ranges_overlap(slots[w], slots[w2])) return false;
+            }
+        }
+        return true;
+    }
+
+    void emit(FusedTask &&task) {
+        if (pool_active) task.stream0_only = true;
+        tasks.push_back(std::move(task));
+    }
 };
 
 inline uint64_t collect_leading_reduce_chain(const ScheduleState &st, uint64_t first,

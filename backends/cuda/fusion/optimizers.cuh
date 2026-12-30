@@ -186,9 +186,13 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
         }
         if (nmatch > 0) {
             const auto &f = matches[0];
+            auto is_ext = [&](uint64_t slot) {
+                return slot < i || st.slots[slot].spec.op == HE_LEAF;
+            };
             if (m.a1 != f.a1 || m.a2 != f.a2 || m.b1 != f.b1 || m.b2 != f.b2 ||
                 m.c1 != f.c1 || m.c2 != f.c2 || m.eps != f.eps || m.lr != f.lr ||
-                m.has_wd != f.has_wd || (m.has_wd && m.wd != f.wd)) {
+                m.has_wd != f.has_wd || (m.has_wd && m.wd != f.wd) ||
+                !is_ext(m.grad) || !is_ext(m.m_in) || !is_ext(m.v_in) || !is_ext(m.w_in)) {
                 break;
             }
         }
@@ -299,36 +303,34 @@ inline bool try_fuse_adam_multi(ScheduleState &st, uint64_t &i) {
     return true;
 }
 
-// Fuse SGD and SGD+momentum updates during training.
-inline bool try_fuse_sgd_step(ScheduleState &st, uint64_t &i) {
+struct SgdMatch {
+    uint64_t n = 0;
+    uint64_t grad = 0, m_in = 0, w_in = 0;
+    uint64_t m_out = 0, w_out = 0;
+    uint64_t beta = 0, lr = 0;
+    bool has_mom = false;
+    uint64_t end_pos = 0;
+    uint64_t all_slots[4]{};
+    unsigned total_ops = 0;
+};
+
+inline bool match_sgd_step_at(const ScheduleState &st, uint64_t i, SgdMatch &m) {
     const auto &s = st.slots[i].spec;
     if (!st.training || !is_right_scalar_op(s, HE_MUL, s.count)) return false;
     const uint64_t n = s.count;
     const uint64_t k1 = st.next_op(i + 1);
     if (k1 < st.count && is_flat_op(st.slots[k1].spec, HE_SUB, n) &&
         st.eff_b[k1] == i && st.dead_after(i, k1)) {
-        const bool chk_w = st.consume_update_check(k1);
-        const uint64_t g_slot = st.eff_a[i];
-        const uint64_t lr_slot = st.eff_b[i];
-        const uint64_t w_slot = st.eff_a[k1];
-        FusedTask task;
-        st.add_read(task, g_slot);
-        st.add_read(task, w_slot);
-        st.add_read(task, lr_slot);
-        task.writes = {i, k1};
-        const float *pg = st.slots[g_slot].data;
-        const float *pw = st.slots[w_slot].data;
-        float *ow = st.slots[k1].data;
-        const float *lr = st.slots[lr_slot].data;
-        int *inv = st.invalid;
-        task.run = [=](cudaStream_t stream, unsigned) {
-            const unsigned blocks = grid_size((n + block_size - 1) / block_size);
-            sgd_step_kernel<<<blocks, block_size, 0, stream>>>(
-                n, pg, nullptr, pw, nullptr, ow, nullptr, lr, false, chk_w, inv);
-            return status(cudaGetLastError());
-        };
-        st.emit(std::move(task));
-        i = k1 + 1;
+        m.n = n;
+        m.grad = st.eff_a[i];
+        m.w_in = st.eff_a[k1];
+        m.w_out = k1;
+        m.lr = st.eff_b[i];
+        m.has_mom = false;
+        m.end_pos = k1;
+        m.all_slots[0] = i;
+        m.all_slots[1] = k1;
+        m.total_ops = 2;
         return true;
     }
     const uint64_t k2 = k1 < st.count ? st.next_op(k1 + 1) : st.count;
@@ -338,39 +340,132 @@ inline bool try_fuse_sgd_step(ScheduleState &st, uint64_t &i) {
         is_right_scalar_op(st.slots[k2].spec, HE_MUL, n) && st.eff_a[k2] == k1 &&
         is_flat_op(st.slots[k3].spec, HE_SUB, n) && st.eff_b[k3] == k2 &&
         st.dead_after(i, k3) && st.dead_after(k2, k3)) {
-        const bool chk_m = st.consume_update_check(k1);
-        const bool chk_w = st.consume_update_check(k3);
-        const uint64_t m_slot = st.eff_a[i];
-        const uint64_t beta_slot = st.eff_b[i];
-        const uint64_t g_slot = st.eff_b[k1];
-        const uint64_t lr_slot = st.eff_b[k2];
-        const uint64_t w_slot = st.eff_a[k3];
+        m.n = n;
+        m.m_in = st.eff_a[i];
+        m.beta = st.eff_b[i];
+        m.grad = st.eff_b[k1];
+        m.m_out = k1;
+        m.lr = st.eff_b[k2];
+        m.w_in = st.eff_a[k3];
+        m.w_out = k3;
+        m.has_mom = true;
+        m.end_pos = k3;
+        m.all_slots[0] = i;
+        m.all_slots[1] = k1;
+        m.all_slots[2] = k2;
+        m.all_slots[3] = k3;
+        m.total_ops = 4;
+        return true;
+    }
+    return false;
+}
+
+// Fuse up to 32 consecutive SGD / SGD+momentum parameter updates into ONE multi-tensor launch.
+inline bool try_fuse_sgd_step(ScheduleState &st, uint64_t &i) {
+    if (!st.training) return false;
+    SgdMatch matches[max_sgd_batch];
+    uint32_t match_blocks[max_sgd_batch];
+    unsigned nmatch = 0;
+    uint32_t total_blocks = 0;
+    uint64_t cur = i;
+    while (cur < st.count && nmatch < max_sgd_batch) {
+        SgdMatch m{};
+        if (!match_sgd_step_at(st, cur, m)) break;
+        if (nmatch > 0) {
+            const auto &f = matches[0];
+            auto is_ext = [&](uint64_t slot) {
+                return slot < i || st.slots[slot].spec.op == HE_LEAF;
+            };
+            if (m.has_mom != f.has_mom || m.lr != f.lr || (m.has_mom && m.beta != f.beta) ||
+                !is_ext(m.grad) || !is_ext(m.w_in) || (m.has_mom && !is_ext(m.m_in))) {
+                break;
+            }
+        }
+        const uint64_t quads = m.n >> 2;
+        const bool vec4 = quads > 0 && aligned16(st.slots[m.grad].data) &&
+                          aligned16(st.slots[m.w_in].data) && aligned16(st.slots[m.w_out].data) &&
+                          (!m.has_mom || (aligned16(st.slots[m.m_in].data) &&
+                                          aligned16(st.slots[m.m_out].data)));
+        const uint64_t work = vec4 ? quads : m.n;
+        const uint32_t blocks = grid_size((work + block_size - 1) / block_size);
+        if (blocks == 0 || (nmatch > 0 && total_blocks + blocks > 65535)) break;
+        matches[nmatch] = m;
+        match_blocks[nmatch++] = blocks;
+        total_blocks += blocks;
+        cur = st.next_op(m.end_pos + 1);
+    }
+    if (nmatch == 0) return false;
+
+    if (nmatch == 1) {
+        const auto &m = matches[0];
+        const bool chk_m = m.has_mom ? st.consume_update_check(m.m_out) : false;
+        const bool chk_w = st.consume_update_check(m.w_out);
         FusedTask task;
-        st.add_read(task, g_slot);
-        st.add_read(task, m_slot);
-        st.add_read(task, w_slot);
-        st.add_read(task, beta_slot);
-        st.add_read(task, lr_slot);
-        task.writes = {i, k1, k2, k3};
-        const float *pg = st.slots[g_slot].data;
-        const float *pm = st.slots[m_slot].data;
-        const float *pw = st.slots[w_slot].data;
-        float *om = st.slots[k1].data;
-        float *ow = st.slots[k3].data;
-        const float *beta = st.slots[beta_slot].data;
-        const float *lr = st.slots[lr_slot].data;
+        st.add_read(task, m.grad);
+        if (m.has_mom) {
+            st.add_read(task, m.m_in);
+            st.add_read(task, m.beta);
+        }
+        st.add_read(task, m.w_in);
+        st.add_read(task, m.lr);
+        for (unsigned u = 0; u < m.total_ops; ++u) task.writes.push_back(m.all_slots[u]);
+        const float *pg = st.slots[m.grad].data;
+        const float *pm = m.has_mom ? st.slots[m.m_in].data : nullptr;
+        const float *pw = st.slots[m.w_in].data;
+        float *om = m.has_mom ? st.slots[m.m_out].data : nullptr;
+        float *ow = st.slots[m.w_out].data;
+        const float *beta = m.has_mom ? st.slots[m.beta].data : nullptr;
+        const float *lr = st.slots[m.lr].data;
         int *inv = st.invalid;
+        const uint64_t n = m.n;
+        const unsigned blocks = match_blocks[0];
         task.run = [=](cudaStream_t stream, unsigned) {
-            const unsigned blocks = grid_size((n + block_size - 1) / block_size);
             sgd_step_kernel<<<blocks, block_size, 0, stream>>>(
                 n, pg, pm, pw, om, ow, beta, lr, chk_m, chk_w, inv);
             return status(cudaGetLastError());
         };
         st.emit(std::move(task));
-        i = k3 + 1;
+        i = m.end_pos + 1;
         return true;
     }
-    return false;
+
+    SgdMultiBatch batch{};
+    batch.count = nmatch;
+    batch.has_mom = matches[0].has_mom ? 1u : 0u;
+    batch.beta = matches[0].has_mom ? st.slots[matches[0].beta].data : nullptr;
+    batch.lr = st.slots[matches[0].lr].data;
+    FusedTask task;
+    if (matches[0].has_mom) st.add_read(task, matches[0].beta);
+    st.add_read(task, matches[0].lr);
+    uint32_t boff = 0;
+    for (unsigned k = 0; k < nmatch; ++k) {
+        const auto &m = matches[k];
+        const bool chk_m = m.has_mom ? st.consume_update_check(m.m_out) : false;
+        const bool chk_w = st.consume_update_check(m.w_out);
+        SgdTensorDesc &td = batch.t[k];
+        td.n = m.n;
+        td.grad = st.slots[m.grad].data;
+        td.m_in = m.has_mom ? st.slots[m.m_in].data : nullptr;
+        td.w_in = st.slots[m.w_in].data;
+        td.m_out = m.has_mom ? st.slots[m.m_out].data : nullptr;
+        td.w_out = st.slots[m.w_out].data;
+        td.block_start = boff;
+        td.num_blocks = static_cast<uint16_t>(match_blocks[k]);
+        td.flags = static_cast<uint16_t>((chk_m ? 1u : 0u) | (chk_w ? 2u : 0u));
+        boff += match_blocks[k];
+        st.add_read(task, m.grad);
+        if (m.has_mom) st.add_read(task, m.m_in);
+        st.add_read(task, m.w_in);
+        for (unsigned u = 0; u < m.total_ops; ++u) task.writes.push_back(m.all_slots[u]);
+    }
+    int *inv = st.invalid;
+    task.run = [=](cudaStream_t stream, unsigned) {
+        sgd_multi_step_kernel<<<boff, block_size, 0, stream>>>(batch, inv);
+        return status(cudaGetLastError());
+    };
+    st.emit(std::move(task));
+    i = matches[nmatch - 1].end_pos + 1;
+    return true;
 }
 
 // Fuse AMSGrad (Adam with amsgrad=true) parameter updates during training.

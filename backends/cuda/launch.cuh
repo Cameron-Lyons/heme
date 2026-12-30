@@ -114,6 +114,33 @@ inline void launch_softmax_vec4(cudaStream_t stream, uint64_t rows, uint64_t col
         });
 }
 
+inline void launch_softmax_wide_vec4(cudaStream_t stream, uint64_t rows, uint64_t cols,
+                                     const float *x, float *log_out, float *exp_out) {
+    softmax_wide_vec4_kernel<<<grid_size(rows), block_size, 0, stream>>>(
+        rows, cols >> 2, x, log_out, exp_out);
+}
+
+inline void launch_softmax_half(cudaStream_t stream, uint64_t rows, uint64_t cols,
+                                bool is_bf16, const uint16_t *x,
+                                uint16_t *log_out, uint16_t *exp_out) {
+    const unsigned threads = row_threads(rows, cols);
+    if (is_bf16) {
+        softmax_half_kernel<true><<<grid_size(rows), threads, 0, stream>>>(
+            rows, cols, x, log_out, exp_out);
+    } else {
+        softmax_half_kernel<false><<<grid_size(rows), threads, 0, stream>>>(
+            rows, cols, x, log_out, exp_out);
+    }
+}
+
+inline void launch_cross_entropy_rows(cudaStream_t stream, uint64_t rows, uint64_t cols,
+                                      const float *logits, const float *target,
+                                      float *log_out, float *scores_out) {
+    const unsigned threads = row_threads(rows, cols);
+    cross_entropy_rows_kernel<<<grid_size(rows), threads, 0, stream>>>(
+        rows, cols, logits, target, log_out, scores_out);
+}
+
 inline void launch_softmax_bwd_vec4(cudaStream_t stream, uint64_t rows, uint64_t cols,
                                     const float *dp, const float *probs,
                                     const float *scale_ptr, float *out) {
@@ -156,6 +183,43 @@ inline void launch_layernorm_full_vec4(
                 rows, quads, x, eps, gamma, beta, mean_out, centered_out, sq_out,
                 var_out, stab_out, dev_out, norm_out, scaled_out, out);
         });
+}
+
+inline void launch_res_layernorm_full_vec4(
+    cudaStream_t stream, uint64_t rows, uint64_t cols,
+    const float *x, const float *res, const float *eps,
+    const float *gamma, const float *beta,
+    float *res_out, float *mean_out, float *centered_out, float *sq_out,
+    float *var_out, float *stab_out, float *dev_out,
+    float *norm_out, float *scaled_out, float *out) {
+    const uint64_t quads = cols >> 2;
+    dispatch_norm_vec4(
+        rows, cols,
+        [&](auto q_tag, unsigned grid, dim3 block) {
+            res_layernorm_full_vec4_warp_kernel<decltype(q_tag)::value><<<grid, block, 0, stream>>>(
+                rows, quads, x, res, eps, gamma, beta, res_out, mean_out, centered_out, sq_out,
+                var_out, stab_out, dev_out, norm_out, scaled_out, out);
+        },
+        [&](auto q_tag, unsigned grid, unsigned threads) {
+            res_layernorm_full_vec4_block_kernel<decltype(q_tag)::value><<<grid, threads, 0, stream>>>(
+                rows, quads, x, res, eps, gamma, beta, res_out, mean_out, centered_out, sq_out,
+                var_out, stab_out, dev_out, norm_out, scaled_out, out);
+        });
+}
+
+inline void launch_layernorm_half(
+    cudaStream_t stream, uint64_t rows, uint64_t cols, bool is_bf16,
+    const uint16_t *x, const uint16_t *res, const void *eps_raw, uint32_t eps_dtype,
+    const uint16_t *gamma, const uint16_t *beta,
+    uint16_t *res_out, uint16_t *out) {
+    const unsigned threads = row_threads(rows, cols);
+    if (is_bf16) {
+        layernorm_half_kernel<true><<<grid_size(rows), threads, 0, stream>>>(
+            rows, cols >> 2, x, res, eps_raw, eps_dtype, gamma, beta, res_out, out);
+    } else {
+        layernorm_half_kernel<false><<<grid_size(rows), threads, 0, stream>>>(
+            rows, cols >> 2, x, res, eps_raw, eps_dtype, gamma, beta, res_out, out);
+    }
 }
 
 inline void launch_layernorm_bwd_dx_vec4(
@@ -207,6 +271,103 @@ inline void launch_rmsnorm_full_vec4(
         });
 }
 
+inline void launch_res_rmsnorm_full_vec4(
+    cudaStream_t stream, uint64_t rows, uint64_t cols,
+    const float *x, const float *res, const float *eps,
+    const float *scale, float *res_out,
+    float *sq_out, float *mean_sq_out, float *stab_out,
+    float *inv_rms_out, float *norm_out, float *out) {
+    const uint64_t quads = cols >> 2;
+    dispatch_norm_vec4(
+        rows, cols,
+        [&](auto q_tag, unsigned grid, dim3 block) {
+            res_rmsnorm_full_vec4_warp_kernel<decltype(q_tag)::value><<<grid, block, 0, stream>>>(
+                rows, quads, x, res, eps, scale, res_out, sq_out, mean_sq_out, stab_out,
+                inv_rms_out, norm_out, out);
+        },
+        [&](auto q_tag, unsigned grid, unsigned threads) {
+            res_rmsnorm_full_vec4_block_kernel<decltype(q_tag)::value><<<grid, threads, 0, stream>>>(
+                rows, quads, x, res, eps, scale, res_out, sq_out, mean_sq_out, stab_out,
+                inv_rms_out, norm_out, out);
+        });
+}
+
+inline void launch_rmsnorm_half(
+    cudaStream_t stream, uint64_t rows, uint64_t cols, bool is_bf16,
+    const uint16_t *x, const uint16_t *res, const void *eps_raw, uint32_t eps_dtype,
+    const uint16_t *scale, uint16_t *res_out, uint16_t *out) {
+    const unsigned threads = row_threads(rows, cols);
+    if (is_bf16) {
+        rmsnorm_half_kernel<true><<<grid_size(rows), threads, 0, stream>>>(
+            rows, cols >> 2, x, res, eps_raw, eps_dtype, scale, res_out, out);
+    } else {
+        rmsnorm_half_kernel<false><<<grid_size(rows), threads, 0, stream>>>(
+            rows, cols >> 2, x, res, eps_raw, eps_dtype, scale, res_out, out);
+    }
+}
+
+inline void launch_gated_glu(cudaStream_t stream, uint64_t count, bool is_gelu,
+                             const float *gate, const float *up, const float *res, float *out) {
+    const uint64_t work = count >= 4 ? (count >> 2) : count;
+    const unsigned blocks = grid_size((work + block_size - 1) / block_size);
+    if (is_gelu) {
+        gated_glu_kernel<true><<<blocks, block_size, 0, stream>>>(count, gate, up, res, out);
+    } else {
+        gated_glu_kernel<false><<<blocks, block_size, 0, stream>>>(count, gate, up, res, out);
+    }
+}
+
+inline void launch_gated_glu_half(cudaStream_t stream, uint64_t count, bool is_bf16, bool is_gelu,
+                                  const uint16_t *gate, const uint16_t *up, const uint16_t *res,
+                                  uint16_t *out) {
+    const uint64_t work = count >= 4 ? (count >> 2) : count;
+    const unsigned blocks = grid_size((work + block_size - 1) / block_size);
+    if (is_bf16) {
+        if (is_gelu) gated_glu_half_kernel<true, true><<<blocks, block_size, 0, stream>>>(count, gate, up, res, out);
+        else gated_glu_half_kernel<true, false><<<blocks, block_size, 0, stream>>>(count, gate, up, res, out);
+    } else {
+        if (is_gelu) gated_glu_half_kernel<false, true><<<blocks, block_size, 0, stream>>>(count, gate, up, res, out);
+        else gated_glu_half_kernel<false, false><<<blocks, block_size, 0, stream>>>(count, gate, up, res, out);
+    }
+}
+
+inline void launch_flat_half(cudaStream_t stream, uint64_t op, uint64_t count, FlatMode mode,
+                             bool is_bf16, const void *a, const void *b,
+                             uint32_t scalar_dtype, uint16_t *out) {
+    const uint64_t work = count >= 4 ? (count >> 2) : count;
+    const unsigned blocks = grid_size((work + block_size - 1) / block_size);
+    if (is_bf16) {
+        flat_map_half_kernel<true><<<blocks, block_size, 0, stream>>>(
+            op, count, mode, a, b, scalar_dtype, out);
+    } else {
+        flat_map_half_kernel<false><<<blocks, block_size, 0, stream>>>(
+            op, count, mode, a, b, scalar_dtype, out);
+    }
+}
+
+inline void launch_broadcast2d_half(cudaStream_t stream, uint64_t op, uint64_t rows, uint64_t quads,
+                                    bool col_bcast, bool is_bf16,
+                                    const uint16_t *a, const uint16_t *b, uint16_t *out) {
+    dim3 grid, block;
+    make_grid2d(rows, quads, grid, block, col_bcast ? 1 : 4);
+    if (is_bf16) {
+        broadcast2d_half_kernel<true><<<grid, block, 0, stream>>>(op, rows, quads, col_bcast, a, b, out);
+    } else {
+        broadcast2d_half_kernel<false><<<grid, block, 0, stream>>>(op, rows, quads, col_bcast, a, b, out);
+    }
+}
+
+inline void launch_permute_0213_half(cudaStream_t stream, uint64_t d0, uint64_t d1,
+                                     uint64_t d2, uint64_t d3,
+                                     const uint16_t *x, uint16_t *out) {
+    const uint64_t inner = (d3 & 3) == 0 && aligned8(x) && aligned8(out) ? (d3 >> 2) : d3;
+    const unsigned tx = tile_tx(inner);
+    const unsigned ty = block_size / tx;
+    const dim3 block(tx, ty);
+    const dim3 grid(grid_size((d2 + ty - 1) / ty), grid_size(d1), grid_size(d0));
+    permute_0213_half_kernel<<<grid, block, 0, stream>>>(d0, d1, d2, d3, x, out);
+}
+
 inline void launch_rmsnorm_bwd_dx_vec4(
     cudaStream_t stream, uint64_t rows, uint64_t cols, const float *dy,
     const float *norm, const float *inv_rms, const float *scale, float *dx,
@@ -251,17 +412,47 @@ inline void launch_flash_attn_wmma_fwd(
     int32_t window_size = 0, bool causal = false,
     float dropout_p = 0.0f, uint64_t dropout_seed = 0,
     uint32_t mask_dtype = HE_DTYPE_F32) {
-    const dim3 block(32, 2);
-    const dim3 grid(grid_size((Tq + 31u) / 32u), grid_size(Hq), grid_size(B));
     dispatch_flash_cfg(Dh, interleaved, [&](auto dh_tag, auto il_tag) {
         constexpr uint32_t D = decltype(dh_tag)::value;
         constexpr bool IL = decltype(il_tag)::value;
+        constexpr unsigned W = (D <= 128u) ? 4u : 2u;
+        const dim3 block(32, W);
+        const uint32_t br = 16u * W;
+        const dim3 grid(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
         if (is_bf16) {
-            flash_attn_wmma_fwd_kernel<D, true, IL><<<grid, block, 0, stream>>>(
+            flash_attn_wmma_fwd_kernel<D, true, IL, W><<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE,
                 window_size, causal, dropout_p, dropout_seed, mask_dtype);
         } else {
-            flash_attn_wmma_fwd_kernel<D, false, IL><<<grid, block, 0, stream>>>(
+            flash_attn_wmma_fwd_kernel<D, false, IL, W><<<grid, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE,
+                window_size, causal, dropout_p, dropout_seed, mask_dtype);
+        }
+    });
+}
+
+inline void launch_flash_attn_wmma_f32io_fwd(
+    cudaStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
+    uint32_t Dh, bool is_bf16, bool interleaved,
+    const float *Q, const float *K, const float *V,
+    const float *scale_ptr, const void *mask, uint32_t mask_rows,
+    float *O, float *LSE = nullptr,
+    int32_t window_size = 0, bool causal = false,
+    float dropout_p = 0.0f, uint64_t dropout_seed = 0,
+    uint32_t mask_dtype = HE_DTYPE_F32) {
+    dispatch_flash_cfg(Dh, interleaved, [&](auto dh_tag, auto il_tag) {
+        constexpr uint32_t D = decltype(dh_tag)::value;
+        constexpr bool IL = decltype(il_tag)::value;
+        constexpr unsigned W = (D <= 128u) ? 4u : 2u;
+        const dim3 block(32, W);
+        const uint32_t br = 16u * W;
+        const dim3 grid(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
+        if (is_bf16) {
+            flash_attn_wmma_f32io_fwd_kernel<D, true, IL, W><<<grid, block, 0, stream>>>(
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE,
+                window_size, causal, dropout_p, dropout_seed, mask_dtype);
+        } else {
+            flash_attn_wmma_f32io_fwd_kernel<D, false, IL, W><<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE,
                 window_size, causal, dropout_p, dropout_seed, mask_dtype);
         }
@@ -302,6 +493,21 @@ inline void launch_paged_attn(
     cudaStream_t stream, const PagedAttnParams &p,
     const void *Q, const void *KV_pool, const void *meta, void *O) {
     const dim3 block(32, 8);
+    const uint32_t group = p.Hkv ? (p.Hq / p.Hkv) : 1u;
+    const bool kv_vec_ok =
+        p.Dh > 0u && p.Dh <= 128u && (p.Dh & 3u) == 0u && p.block_size > 0u &&
+        ((p.kv_dtype == HE_DTYPE_F32 && aligned16(KV_pool)) ||
+         ((p.kv_dtype == HE_DTYPE_F16 || p.kv_dtype == HE_DTYPE_BF16) && aligned8(KV_pool)));
+    if (kv_vec_ok && (group & 3u) == 0u && group >= 4u) {
+        const dim3 grid(grid_size(p.Hq >> 2), grid_size(p.num_seqs));
+        paged_attn_gqa_kernel<4u><<<grid, block, 0, stream>>>(p, Q, KV_pool, meta, O);
+        return;
+    }
+    if (kv_vec_ok && (group & 1u) == 0u && group >= 2u) {
+        const dim3 grid(grid_size(p.Hq >> 1), grid_size(p.num_seqs));
+        paged_attn_gqa_kernel<2u><<<grid, block, 0, stream>>>(p, Q, KV_pool, meta, O);
+        return;
+    }
     const dim3 grid(grid_size(p.Hq), grid_size(p.num_seqs));
     paged_attn_kernel<<<grid, block, 0, stream>>>(p, Q, KV_pool, meta, O);
 }
@@ -336,6 +542,25 @@ inline void launch_conv3d(
     const void *x, const void *weight, const void *bias, void *out) {
     const uint64_t M = uint64_t(p.N) * p.out_D * p.out_H * p.out_W;
     const uint32_t c_out_g = p.C_out / p.groups;
+    const bool homog = (p.x_dtype == p.w_dtype && p.x_dtype == p.out_dtype &&
+                        (!bias || p.b_dtype == p.x_dtype));
+    if (homog && (M >= 32 || c_out_g >= 32)) {
+        const dim3 block(16, 16);
+        const dim3 grid(grid_size((c_out_g + 63u) / 64u),
+                        grid_size((M + 63u) / 64u), grid_size(p.groups));
+        if (p.x_dtype == HE_DTYPE_F32) {
+            conv3d_64x64_kernel<HE_DTYPE_F32><<<grid, block, 0, stream>>>(p, x, weight, bias, out);
+            return;
+        }
+        if (p.x_dtype == HE_DTYPE_F16) {
+            conv3d_64x64_kernel<HE_DTYPE_F16><<<grid, block, 0, stream>>>(p, x, weight, bias, out);
+            return;
+        }
+        if (p.x_dtype == HE_DTYPE_BF16) {
+            conv3d_64x64_kernel<HE_DTYPE_BF16><<<grid, block, 0, stream>>>(p, x, weight, bias, out);
+            return;
+        }
+    }
     const dim3 block(16, 16);
     const dim3 grid(grid_size((c_out_g + 31u) / 32u), grid_size((M + 15u) / 16u), grid_size(p.groups));
     conv3d_kernel<<<grid, block, 0, stream>>>(p, x, weight, bias, out);
@@ -345,6 +570,58 @@ inline void launch_grouped_gemm(
     cudaStream_t stream, uint32_t E, uint64_t total_tokens, uint64_t N, uint64_t K,
     bool trans_b, uint32_t x_dtype, uint32_t w_dtype, uint32_t off_dtype, uint32_t out_dtype,
     const void *X, const void *W, const void *offsets, void *Out) {
+    if (x_dtype == HE_DTYPE_F32 && w_dtype == HE_DTYPE_F32 && out_dtype == HE_DTYPE_F32) {
+        if (N >= 128 && total_tokens >= uint64_t(E) * 96ULL) {
+            const dim3 block(16, 16);
+            const uint64_t m_tiles = (total_tokens + 127u) / 128u;
+            const unsigned gm = static_cast<unsigned>(m_tiles < 256u ? (m_tiles ? m_tiles : 1u) : 256u);
+            const dim3 grid(grid_size((N + 127u) / 128u), gm, grid_size(E));
+            grouped_gemm_f32_128x128_kernel<<<grid, block, 0, stream>>>(
+                E, total_tokens, N, K, trans_b, off_dtype,
+                static_cast<const float *>(X), static_cast<const float *>(W),
+                offsets, static_cast<float *>(Out));
+            return;
+        }
+        if (total_tokens >= 32 || N >= 32) {
+            const dim3 block(16, 16);
+            const uint64_t m_tiles = (total_tokens + 63u) / 64u;
+            const unsigned gm = static_cast<unsigned>(m_tiles < 256u ? (m_tiles ? m_tiles : 1u) : 256u);
+            const dim3 grid(grid_size((N + 63u) / 64u), gm, grid_size(E));
+            grouped_gemm_f32_64x64_kernel<<<grid, block, 0, stream>>>(
+                E, total_tokens, N, K, trans_b, off_dtype,
+                static_cast<const float *>(X), static_cast<const float *>(W),
+                offsets, static_cast<float *>(Out));
+            return;
+        }
+    }
+    if ((x_dtype == HE_DTYPE_F16 || x_dtype == HE_DTYPE_BF16) &&
+        w_dtype == x_dtype && out_dtype == x_dtype) {
+        const dim3 block(32, 4);
+        const uint64_t m_tiles = (total_tokens + 63u) / 64u;
+        const unsigned gm = static_cast<unsigned>(m_tiles < 256u ? (m_tiles ? m_tiles : 1u) : 256u);
+        const dim3 grid(grid_size((N + 63u) / 64u), gm, grid_size(E));
+        const auto *px = static_cast<const uint16_t *>(X);
+        const auto *pw = static_cast<const uint16_t *>(W);
+        auto *po = static_cast<uint16_t *>(Out);
+        if (x_dtype == HE_DTYPE_BF16) {
+            if (trans_b) {
+                grouped_gemm_mma_64x64_kernel<true, true><<<grid, block, 0, stream>>>(
+                    E, total_tokens, N, K, off_dtype, px, pw, offsets, po);
+            } else {
+                grouped_gemm_mma_64x64_kernel<true, false><<<grid, block, 0, stream>>>(
+                    E, total_tokens, N, K, off_dtype, px, pw, offsets, po);
+            }
+        } else {
+            if (trans_b) {
+                grouped_gemm_mma_64x64_kernel<false, true><<<grid, block, 0, stream>>>(
+                    E, total_tokens, N, K, off_dtype, px, pw, offsets, po);
+            } else {
+                grouped_gemm_mma_64x64_kernel<false, false><<<grid, block, 0, stream>>>(
+                    E, total_tokens, N, K, off_dtype, px, pw, offsets, po);
+            }
+        }
+        return;
+    }
     const dim3 block(16, 16);
     const uint64_t m_tiles = (total_tokens + 15u) / 16u;
     const unsigned gm = static_cast<unsigned>(m_tiles < 256u ? (m_tiles ? m_tiles : 1u) : 256u);
@@ -358,31 +635,190 @@ inline void launch_qmatmul(
     cudaStream_t stream, const HemeSpec &s,
     uint32_t a_dtype, uint32_t out_dtype, uint64_t c_count,
     const void *A, const void *B, const void *C, void *Out) {
-    const dim3 block(32, 4);
-    const dim3 grid(grid_size((s.cols + 3u) / 4u), grid_size(s.rows));
-    if (s.flags == HE_QUANT_Q4_0) {
-        qmatmul_q4_0_kernel<<<grid, block, 0, stream>>>(
-            s.rows, s.cols, s.inner, a_dtype, out_dtype,
-            A, static_cast<const uint8_t *>(B), Out);
-    } else if (s.flags == HE_QUANT_W4A16_NF4) {
-        qmatmul_nf4_kernel<<<grid, block, 0, stream>>>(
-            s.rows, s.cols, s.inner, a_dtype, out_dtype,
-            A, static_cast<const uint8_t *>(B), Out);
-    } else if (s.flags == HE_QUANT_Q8_0) {
-        qmatmul_q8_0_kernel<<<grid, block, 0, stream>>>(
-            s.rows, s.cols, s.inner, a_dtype, out_dtype,
-            A, static_cast<const uint8_t *>(B), Out);
-    } else if (s.flags == HE_QUANT_W4A16_INT4) {
-        const uint64_t gs = s.left[0] ? s.left[0] : s.inner;
-        qmatmul_w4a16_int4_kernel<<<grid, block, 0, stream>>>(
-            s.rows, s.cols, s.inner, gs, a_dtype, out_dtype,
-            A, static_cast<const uint8_t *>(B), static_cast<const float *>(C), Out);
-    } else if (s.flags == HE_QUANT_W8A8) {
-        const bool per_channel = (c_count == s.rows + s.cols);
+    const uint64_t M = s.rows, N = s.cols, K = s.inner;
+    const uint64_t gs = s.left[0] ? s.left[0] : K;
+
+    // 1) W8A8 integer quantized GEMM / GEMV (PTX INT8 Tensor Core -> __dp4a GEMM -> 128-bit GEMV).
+    if (s.flags == HE_QUANT_W8A8) {
+        const bool per_channel = (c_count == M + N);
+        const auto *pa = static_cast<const int8_t *>(A);
+        const auto *pb = static_cast<const int8_t *>(B);
+        const auto *pc = static_cast<const float *>(C);
+        if (M >= 8 && (K & 31ULL) == 0ULL) {
+            const dim3 block(32, 4);
+            const dim3 grid(grid_size((N + 63u) / 64u), grid_size((M + 63u) / 64u));
+            qmatmul_w8a8_mma_gemm_kernel<<<grid, block, 0, stream>>>(
+                M, N, K, out_dtype, per_channel, pa, pb, pc, Out);
+            return;
+        }
+        if (M >= 4 && (K & 3ULL) == 0ULL) {
+            const dim3 block(8, 8);
+            const dim3 grid(grid_size((N + 31u) / 32u), grid_size((M + 31u) / 32u));
+            qmatmul_w8a8_dp4a_gemm_kernel<<<grid, block, 0, stream>>>(
+                M, N, K, out_dtype, per_channel, pa, pb, pc, Out);
+            return;
+        }
+        if ((K & 15ULL) == 0ULL) {
+            const dim3 block(32, 8);
+            const dim3 grid(grid_size((N + 7u) / 8u), grid_size(M));
+            qmatmul_w8a8_gemv_fast_kernel<<<grid, block, 0, stream>>>(
+                M, N, K, out_dtype, per_channel, pa, pb, pc, Out);
+            return;
+        }
+        const dim3 block(32, 4);
+        const dim3 grid(grid_size((N + 3u) / 4u), grid_size(M));
         qmatmul_w8a8_kernel<<<grid, block, 0, stream>>>(
-            s.rows, s.cols, s.inner, out_dtype, per_channel,
-            static_cast<const int8_t *>(A), static_cast<const int8_t *>(B),
-            static_cast<const float *>(C), Out);
+            M, N, K, out_dtype, per_channel, pa, pb, pc, Out);
+        return;
+    }
+
+    const auto *pw = static_cast<const uint8_t *>(B);
+    const auto *ps = static_cast<const float *>(C);
+    const bool int4_blk_ok = (s.flags != HE_QUANT_W4A16_INT4) ||
+                             ((gs & 31ULL) == 0ULL && gs > 0ULL && (K % gs) == 0ULL);
+
+    // 2) Prefill / batched M >= 16: FP16/BF16 Tensor Core 64x64x32 or exact FP32 64x64x32 tiled GEMM!
+    if (M >= 16 && (K & 31ULL) == 0ULL && int4_blk_ok) {
+        if (a_dtype == HE_DTYPE_F16 || a_dtype == HE_DTYPE_BF16) {
+            const dim3 block(32, 4);
+            const dim3 grid(grid_size((N + 63u) / 64u), grid_size((M + 63u) / 64u));
+            const auto *pa16 = static_cast<const uint16_t *>(A);
+            const bool bf16 = (a_dtype == HE_DTYPE_BF16);
+            if (s.flags == HE_QUANT_Q4_0) {
+                if (bf16) qmatmul_mma_64x64_gemm_kernel<HE_QUANT_Q4_0, true><<<grid, block, 0, stream>>>(M, N, K, 32ULL, out_dtype, pa16, pw, nullptr, Out);
+                else qmatmul_mma_64x64_gemm_kernel<HE_QUANT_Q4_0, false><<<grid, block, 0, stream>>>(M, N, K, 32ULL, out_dtype, pa16, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_W4A16_NF4) {
+                if (bf16) qmatmul_mma_64x64_gemm_kernel<HE_QUANT_W4A16_NF4, true><<<grid, block, 0, stream>>>(M, N, K, 32ULL, out_dtype, pa16, pw, nullptr, Out);
+                else qmatmul_mma_64x64_gemm_kernel<HE_QUANT_W4A16_NF4, false><<<grid, block, 0, stream>>>(M, N, K, 32ULL, out_dtype, pa16, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_Q8_0) {
+                if (bf16) qmatmul_mma_64x64_gemm_kernel<HE_QUANT_Q8_0, true><<<grid, block, 0, stream>>>(M, N, K, 32ULL, out_dtype, pa16, pw, nullptr, Out);
+                else qmatmul_mma_64x64_gemm_kernel<HE_QUANT_Q8_0, false><<<grid, block, 0, stream>>>(M, N, K, 32ULL, out_dtype, pa16, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_W4A16_INT4) {
+                if (bf16) qmatmul_mma_64x64_gemm_kernel<HE_QUANT_W4A16_INT4, true><<<grid, block, 0, stream>>>(M, N, K, gs, out_dtype, pa16, pw, ps, Out);
+                else qmatmul_mma_64x64_gemm_kernel<HE_QUANT_W4A16_INT4, false><<<grid, block, 0, stream>>>(M, N, K, gs, out_dtype, pa16, pw, ps, Out);
+                return;
+            }
+        } else if (a_dtype == HE_DTYPE_F32 && M < 128) {
+            const dim3 block(16, 8);
+            const dim3 grid(grid_size((N + 63u) / 64u), grid_size((M + 31u) / 32u));
+            const auto *pa_f = static_cast<const float *>(A);
+            if (s.flags == HE_QUANT_Q4_0) {
+                qmatmul_f32_32x64_gemm_kernel<HE_QUANT_Q4_0><<<grid, block, 0, stream>>>(
+                    M, N, K, 32ULL, out_dtype, pa_f, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_W4A16_NF4) {
+                qmatmul_f32_32x64_gemm_kernel<HE_QUANT_W4A16_NF4><<<grid, block, 0, stream>>>(
+                    M, N, K, 32ULL, out_dtype, pa_f, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_Q8_0) {
+                qmatmul_f32_32x64_gemm_kernel<HE_QUANT_Q8_0><<<grid, block, 0, stream>>>(
+                    M, N, K, 32ULL, out_dtype, pa_f, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_W4A16_INT4) {
+                qmatmul_f32_32x64_gemm_kernel<HE_QUANT_W4A16_INT4><<<grid, block, 0, stream>>>(
+                    M, N, K, gs, out_dtype, pa_f, pw, ps, Out);
+                return;
+            }
+        } else {
+            const dim3 block(16, 16);
+            const dim3 grid(grid_size((N + 63u) / 64u), grid_size((M + 63u) / 64u));
+            if (s.flags == HE_QUANT_Q4_0) {
+                qmatmul_f32_64x64_gemm_kernel<HE_QUANT_Q4_0><<<grid, block, 0, stream>>>(
+                    M, N, K, 32ULL, a_dtype, out_dtype, A, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_W4A16_NF4) {
+                qmatmul_f32_64x64_gemm_kernel<HE_QUANT_W4A16_NF4><<<grid, block, 0, stream>>>(
+                    M, N, K, 32ULL, a_dtype, out_dtype, A, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_Q8_0) {
+                qmatmul_f32_64x64_gemm_kernel<HE_QUANT_Q8_0><<<grid, block, 0, stream>>>(
+                    M, N, K, 32ULL, a_dtype, out_dtype, A, pw, nullptr, Out);
+                return;
+            }
+            if (s.flags == HE_QUANT_W4A16_INT4) {
+                qmatmul_f32_64x64_gemm_kernel<HE_QUANT_W4A16_INT4><<<grid, block, 0, stream>>>(
+                    M, N, K, gs, a_dtype, out_dtype, A, pw, ps, Out);
+                return;
+            }
+        }
+    }
+
+    // 3) Medium batch 4 <= M < 16: 8x16 shared-A tiled quantized GEMM.
+    if (M >= 4 && (K & 31ULL) == 0ULL && int4_blk_ok) {
+        const dim3 block(32, 4);
+        const dim3 grid(grid_size((N + 15u) / 16u), grid_size((M + 7u) / 8u));
+        if (s.flags == HE_QUANT_Q4_0) {
+            qmatmul_tiled_gemm_kernel<HE_QUANT_Q4_0><<<grid, block, 0, stream>>>(
+                M, N, K, 32ULL, a_dtype, out_dtype, A, pw, nullptr, Out);
+            return;
+        }
+        if (s.flags == HE_QUANT_W4A16_NF4) {
+            qmatmul_tiled_gemm_kernel<HE_QUANT_W4A16_NF4><<<grid, block, 0, stream>>>(
+                M, N, K, 32ULL, a_dtype, out_dtype, A, pw, nullptr, Out);
+            return;
+        }
+        if (s.flags == HE_QUANT_Q8_0) {
+            qmatmul_tiled_gemm_kernel<HE_QUANT_Q8_0><<<grid, block, 0, stream>>>(
+                M, N, K, 32ULL, a_dtype, out_dtype, A, pw, nullptr, Out);
+            return;
+        }
+        if (s.flags == HE_QUANT_W4A16_INT4) {
+            qmatmul_tiled_gemm_kernel<HE_QUANT_W4A16_INT4><<<grid, block, 0, stream>>>(
+                M, N, K, gs, a_dtype, out_dtype, A, pw, ps, Out);
+            return;
+        }
+    }
+
+    // 4) Decode M <= 3 with K % 128 == 0: 4-block/iter, 2-row/warp, templated-ADtype GEMV!
+    const bool int4_gemv_ok = (s.flags != HE_QUANT_W4A16_INT4) ||
+                              ((gs & 3ULL) == 0ULL && gs > 0ULL && (K % gs) == 0ULL);
+    if ((K & 127ULL) == 0ULL && int4_gemv_ok &&
+        (a_dtype == HE_DTYPE_F32 || a_dtype == HE_DTYPE_F16 || a_dtype == HE_DTYPE_BF16)) {
+        const dim3 block(32, 8);
+        const dim3 grid(grid_size((N + 15u) / 16u), grid_size(M));
+        auto launch_gemv_mode = [&](auto qtag) {
+            constexpr uint32_t QM = decltype(qtag)::value;
+            const uint64_t eff_gs = (QM == HE_QUANT_W4A16_INT4) ? gs : 32ULL;
+            const float *eff_sc = (QM == HE_QUANT_W4A16_INT4) ? ps : nullptr;
+            if (a_dtype == HE_DTYPE_F32) {
+                qmatmul_gemv_fast_kernel<QM, HE_DTYPE_F32><<<grid, block, 0, stream>>>(
+                    M, N, K, eff_gs, out_dtype, A, pw, eff_sc, Out);
+            } else if (a_dtype == HE_DTYPE_F16) {
+                qmatmul_gemv_fast_kernel<QM, HE_DTYPE_F16><<<grid, block, 0, stream>>>(
+                    M, N, K, eff_gs, out_dtype, A, pw, eff_sc, Out);
+            } else {
+                qmatmul_gemv_fast_kernel<QM, HE_DTYPE_BF16><<<grid, block, 0, stream>>>(
+                    M, N, K, eff_gs, out_dtype, A, pw, eff_sc, Out);
+            }
+        };
+        if (s.flags == HE_QUANT_Q4_0) { launch_gemv_mode(std::integral_constant<uint32_t, HE_QUANT_Q4_0>{}); return; }
+        if (s.flags == HE_QUANT_W4A16_NF4) { launch_gemv_mode(std::integral_constant<uint32_t, HE_QUANT_W4A16_NF4>{}); return; }
+        if (s.flags == HE_QUANT_Q8_0) { launch_gemv_mode(std::integral_constant<uint32_t, HE_QUANT_Q8_0>{}); return; }
+        if (s.flags == HE_QUANT_W4A16_INT4) { launch_gemv_mode(std::integral_constant<uint32_t, HE_QUANT_W4A16_INT4>{}); return; }
+    }
+
+    // 5) Arbitrary-K fallback GEMV.
+    const dim3 block(32, 4);
+    const dim3 grid(grid_size((N + 3u) / 4u), grid_size(M));
+    if (s.flags == HE_QUANT_Q4_0) {
+        qmatmul_q4_0_kernel<<<grid, block, 0, stream>>>(M, N, K, a_dtype, out_dtype, A, pw, Out);
+    } else if (s.flags == HE_QUANT_W4A16_NF4) {
+        qmatmul_nf4_kernel<<<grid, block, 0, stream>>>(M, N, K, a_dtype, out_dtype, A, pw, Out);
+    } else if (s.flags == HE_QUANT_Q8_0) {
+        qmatmul_q8_0_kernel<<<grid, block, 0, stream>>>(M, N, K, a_dtype, out_dtype, A, pw, Out);
+    } else if (s.flags == HE_QUANT_W4A16_INT4) {
+        qmatmul_w4a16_int4_kernel<<<grid, block, 0, stream>>>(M, N, K, gs, a_dtype, out_dtype, A, pw, ps, Out);
     }
 }
 
@@ -396,6 +832,8 @@ inline int launch_cast(
                                       cudaMemcpyDeviceToDevice, stream));
     }
     const unsigned blocks = grid_size((count + block_size - 1) / block_size);
+    const uint64_t work4 = count >= 4 ? (count >> 2) : count;
+    const unsigned blocks4 = grid_size((work4 + block_size - 1) / block_size);
     if (is_quant_dtype(src_dtype)) {
         dequant_block_kernel<<<blocks, block_size, 0, stream>>>(
             src_dtype, dst_dtype, count, static_cast<const uint8_t *>(src), dst);
@@ -404,28 +842,28 @@ inline int launch_cast(
     } else if (src_dtype == HE_DTYPE_I64 && dst_dtype == HE_DTYPE_I32) {
         cast_int32_int64_kernel<<<blocks, block_size, 0, stream>>>(false, count, src, dst);
     } else if (src_dtype == HE_DTYPE_F32 && dst_dtype == HE_DTYPE_F16) {
-        f32_to_f16_kernel<<<blocks, block_size, 0, stream>>>(
+        f32_to_f16_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const float *>(src), static_cast<uint16_t *>(dst));
     } else if (src_dtype == HE_DTYPE_F16 && dst_dtype == HE_DTYPE_F32) {
-        f16_to_f32_kernel<<<blocks, block_size, 0, stream>>>(
+        f16_to_f32_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const uint16_t *>(src), static_cast<float *>(dst));
     } else if (src_dtype == HE_DTYPE_F32 && dst_dtype == HE_DTYPE_BF16) {
-        f32_to_bf16_kernel<<<blocks, block_size, 0, stream>>>(
+        f32_to_bf16_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const float *>(src), static_cast<uint16_t *>(dst));
     } else if (src_dtype == HE_DTYPE_BF16 && dst_dtype == HE_DTYPE_F32) {
-        bf16_to_f32_kernel<<<blocks, block_size, 0, stream>>>(
+        bf16_to_f32_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const uint16_t *>(src), static_cast<float *>(dst));
     } else if (src_dtype == HE_DTYPE_F32 && dst_dtype == HE_DTYPE_F8_E4M3) {
-        f32_to_f8_e4m3_kernel<<<blocks, block_size, 0, stream>>>(
+        f32_to_f8_e4m3_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const float *>(src), static_cast<uint8_t *>(dst));
     } else if (src_dtype == HE_DTYPE_F8_E4M3 && dst_dtype == HE_DTYPE_F32) {
-        f8_e4m3_to_f32_kernel<<<blocks, block_size, 0, stream>>>(
+        f8_e4m3_to_f32_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const uint8_t *>(src), static_cast<float *>(dst));
     } else if (src_dtype == HE_DTYPE_F32 && dst_dtype == HE_DTYPE_F8_E5M2) {
-        f32_to_f8_e5m2_kernel<<<blocks, block_size, 0, stream>>>(
+        f32_to_f8_e5m2_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const float *>(src), static_cast<uint8_t *>(dst));
     } else if (src_dtype == HE_DTYPE_F8_E5M2 && dst_dtype == HE_DTYPE_F32) {
-        f8_e5m2_to_f32_kernel<<<blocks, block_size, 0, stream>>>(
+        f8_e5m2_to_f32_kernel<<<blocks4, block_size, 0, stream>>>(
             count, static_cast<const uint8_t *>(src), static_cast<float *>(dst));
     } else {
         cast_scalar_kernel<<<blocks, block_size, 0, stream>>>(src_dtype, dst_dtype, count, src, dst);
@@ -444,6 +882,20 @@ inline void launch_implicit_gemm_conv2d(
     const float *x, const float *weight, const float *bias, float *out) {
     const uint64_t M = B * out_h * out_w;
     const dim3 block(16, 16);
+    if (M >= 128 && C_out >= 32) {
+        const dim3 grid(grid_size((C_out + 63u) / 64u), grid_size((M + 127u) / 128u));
+        implicit_gemm_conv2d_128x64_kernel<<<grid, block, 0, stream>>>(
+            B, H, W, C_in, out_h, out_w, C_out, kh, kw,
+            stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, x, weight, bias, out);
+        return;
+    }
+    if (M >= 32 || C_out >= 32) {
+        const dim3 grid(grid_size((C_out + 63u) / 64u), grid_size((M + 63u) / 64u));
+        implicit_gemm_conv2d_64x64_kernel<<<grid, block, 0, stream>>>(
+            B, H, W, C_in, out_h, out_w, C_out, kh, kw,
+            stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, x, weight, bias, out);
+        return;
+    }
     const dim3 grid(grid_size((C_out + 31u) / 32u), grid_size((M + 31u) / 32u));
     implicit_gemm_conv2d_kernel<<<grid, block, 0, stream>>>(
         B, H, W, C_in, out_h, out_w, C_out, kh, kw,
