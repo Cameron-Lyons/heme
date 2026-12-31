@@ -93,6 +93,8 @@ releases may introduce breaking changes).
   and pinned-memory code into `backends/common/`, and removed redundant copies of
   checked-in shaders. Building Vulkan now compiles every shader from source, so
   `glslc` must support `GL_KHR_cooperative_matrix`.
+- Shared the repeated code inside `heme/io`, `heme/train`, `heme/nn`, and `cuda/`,
+  about 13,000 fewer lines. The public API and results are unchanged.
 - Upgraded pinned Blood toolchain and `blas` dependency from `0.0.26` to
   `0.0.28` (updating `.github/actions/setup/blood-toolchain.sha256` across
   Linux x86_64/arm64, macOS arm64, Windows x86_64, and installers, and
