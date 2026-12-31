@@ -13,6 +13,41 @@ priv fn rlhf_softplus_f64(x: f64) -> f64 {
     }
 }
 
+/// Records the mean of `(1 - eps) * softplus(-margin) + eps * softplus(margin)`, the label-smoothed
+/// preference loss.
+priv fn rlhf_preference_loss_graph(
+    mut g: Graph,
+    margin: Node,
+    label_smoothing: f32,
+) -> Node fails { Error } {
+    let pos_loss = g.softplus(g.neg(margin)?)?
+    let per_example = if label_smoothing > 0.0 {
+        let neg_loss = g.softplus(margin)?
+        let main_term = g.mul(pos_loss, g.scalar(1.0 - label_smoothing))?
+        let smooth_term = g.mul(neg_loss, g.scalar(label_smoothing))?
+        g.add(main_term, smooth_term)?
+    } else {
+        pos_loss
+    }
+    g.mean(per_example)?
+}
+
+/// Records `-min(ratio * adv, clamp(ratio, lo, hi) * adv)` with `ratio = exp(policy - old)`.
+priv fn rlhf_clipped_policy_term(
+    mut g: Graph,
+    policy_logps: Node,
+    old_logps: Node,
+    advantages: Node,
+    lo: f32,
+    hi: f32,
+) -> Node fails { Error } {
+    let ratio = g.exp(g.sub(policy_logps, old_logps)?)?
+    let clipped = g.clamp(ratio, lo, hi)?
+    let surr1 = g.mul(ratio, advantages)?
+    let surr2 = g.mul(clipped, advantages)?
+    g.neg(g.minimum(surr1, surr2)?)?
+}
+
 priv fn rlhf_masked_mean_graph(
     mut g: Graph,
     values: Node,
@@ -29,6 +64,24 @@ priv fn rlhf_masked_mean_graph(
     let safe_denom = g.select(has_valid, denom, one)?
     let avg = g.div(total, safe_denom)?
     g.select(has_valid, avg, zero)?
+}
+
+priv fn rlhf_check_node_shapes(g: Graph, first: Node, others: [Node]) fails { Error } {
+    let shape = g.shape(first)?
+    for other in others {
+        if !g.shape(other)?.eq(shape) { fail .IncompatibleShapes }
+    }
+}
+
+priv fn rlhf_read_mask(mut g: Graph, mask: Option<Node>) -> Option<Tensor> fails { Error } {
+    let .Some(node) = mask else { return .None }
+    .Some(g.read(node)?.to_owned())
+}
+
+priv fn rlhf_validate_clip_eps(clip_eps: f32) fails { Error } {
+    if !clip_eps.is_finite() || clip_eps <= 0.0 || clip_eps >= 1.0 {
+        fail .InvalidHyperparameter
+    }
 }
 
 priv fn rlhf_check_tensor_matches(t: Tensor, expected_shape: [u64]) fails { Error } {
@@ -90,13 +143,11 @@ pub fn Graph.dpo_loss(
     config: DpoConfig,
 ) -> Node fails { Error } {
     rlhf_validate_dpo_config(config)?
-    let shape = g.shape(policy_chosen_logps)?.to_vec()
-    if !g.shape(policy_rejected_logps)?.eq(shape)
-        || !g.shape(ref_chosen_logps)?.eq(shape)
-        || !g.shape(ref_rejected_logps)?.eq(shape)
-    {
-        fail .IncompatibleShapes
-    }
+    rlhf_check_node_shapes(
+        g,
+        policy_chosen_logps,
+        [policy_rejected_logps, ref_chosen_logps, ref_rejected_logps],
+    )?
     let pi_logratios = g.sub(policy_chosen_logps, policy_rejected_logps)?
     let logits = if config.reference_free {
         pi_logratios
@@ -105,16 +156,7 @@ pub fn Graph.dpo_loss(
         g.sub(pi_logratios, ref_logratios)?
     }
     let scaled = g.mul(logits, g.scalar(config.beta))?
-    let pos_loss = g.softplus(g.neg(scaled)?)?
-    let per_example = if config.label_smoothing > 0.0 {
-        let neg_loss = g.softplus(scaled)?
-        let main_term = g.mul(pos_loss, g.scalar(1.0 - config.label_smoothing))?
-        let smooth_term = g.mul(neg_loss, g.scalar(config.label_smoothing))?
-        g.add(main_term, smooth_term)?
-    } else {
-        pos_loss
-    }
-    g.mean(per_example)?
+    rlhf_preference_loss_graph(mut g, scaled, config.label_smoothing)?
 }
 
 /// Eager Direct Preference Optimization loss and reward diagnostics over per-example
@@ -219,18 +261,9 @@ pub fn DpoTrainer.new(
     }
 }
 
-priv fn rlhf_eval_dpo_metrics(tr: DpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
-    g.forward_to(tr.loss_node)?
-    let pc = g.read(tr.policy_chosen_logps)?.to_owned()
-    let pr = g.read(tr.policy_rejected_logps)?.to_owned()
-    let rc = g.read(tr.ref_chosen_logps)?.to_owned()
-    let rr = g.read(tr.ref_rejected_logps)?.to_owned()
-    dpo_loss(pc, pr, rc, rr, tr.config)?
-}
-
 /// Executes one DPO training step on `g`, returning the pre-update loss and reward diagnostics.
 pub fn DpoTrainer.step(mut tr: DpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
-    let metrics = rlhf_eval_dpo_metrics(tr, mut g)?
+    let metrics = tr.eval_step(mut g)?
     let loss = g.train_step()?
     if g.is_update_step() { tr.steps_taken += 1 }
     DpoMetrics { loss, ..metrics }
@@ -238,7 +271,12 @@ pub fn DpoTrainer.step(mut tr: DpoTrainer, mut g: Graph) -> DpoMetrics fails { E
 
 /// Evaluates DPO loss and reward diagnostics without updating parameters.
 pub fn DpoTrainer.eval_step(tr: DpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
-    rlhf_eval_dpo_metrics(tr, mut g)?
+    g.forward_to(tr.loss_node)?
+    let pc = g.read(tr.policy_chosen_logps)?.to_owned()
+    let pr = g.read(tr.policy_rejected_logps)?.to_owned()
+    let rc = g.read(tr.ref_chosen_logps)?.to_owned()
+    let rr = g.read(tr.ref_rejected_logps)?.to_owned()
+    dpo_loss(pc, pr, rc, rr, tr.config)?
 }
 
 /// Returns the scalar DPO loss `Node` attached to the training graph.
@@ -279,9 +317,7 @@ pub struct GrpoMetrics {
 }
 
 priv fn rlhf_validate_grpo_config(config: GrpoConfig) fails { Error } {
-    if !config.clip_eps.is_finite() || config.clip_eps <= 0.0 || config.clip_eps >= 1.0 {
-        fail .InvalidHyperparameter
-    }
+    rlhf_validate_clip_eps(config.clip_eps)?
     if !config.clip_eps_high.is_finite() || config.clip_eps_high <= 0.0 {
         fail .InvalidHyperparameter
     }
@@ -353,19 +389,11 @@ pub fn Graph.grpo_loss(
     config: GrpoConfig,
 ) -> Node fails { Error } {
     rlhf_validate_grpo_config(config)?
-    let shape = g.shape(policy_logps)?.to_vec()
-    if !g.shape(old_logps)?.eq(shape)
-        || !g.shape(ref_logps)?.eq(shape)
-        || !g.shape(advantages)?.eq(shape)
-    {
-        fail .IncompatibleShapes
-    }
-    let ratio = g.exp(g.sub(policy_logps, old_logps)?)?
-    let clipped_ratio = g.clamp(ratio, 1.0 - config.clip_eps, 1.0 + config.clip_eps_high)?
-    let surr1 = g.mul(ratio, advantages)?
-    let surr2 = g.mul(clipped_ratio, advantages)?
-    let surr = g.minimum(surr1, surr2)?
-    let policy_term = g.neg(surr)?
+    rlhf_check_node_shapes(g, policy_logps, [old_logps, ref_logps, advantages])?
+    let policy_term = rlhf_clipped_policy_term(
+        mut g, policy_logps, old_logps, advantages,
+        1.0 - config.clip_eps, 1.0 + config.clip_eps_high,
+    )?
 
     let per_elem = if config.kl_beta > 0.0 {
         let log_diff = g.sub(ref_logps, policy_logps)?
@@ -492,23 +520,9 @@ pub fn GrpoTrainer.new(
     }
 }
 
-priv fn rlhf_eval_grpo_metrics(tr: GrpoTrainer, mut g: Graph) -> GrpoMetrics fails { Error } {
-    g.forward_to(tr.loss_node)?
-    let pl = g.read(tr.policy_logps)?.to_owned()
-    let ol = g.read(tr.old_logps)?.to_owned()
-    let rl = g.read(tr.ref_logps)?.to_owned()
-    let adv = g.read(tr.advantages)?.to_owned()
-    let mask_t: Option<Tensor> = if tr.mask is .Some(mn) {
-        .Some(g.read(mn)?.to_owned())
-    } else {
-        .None
-    }
-    grpo_loss(pl, ol, rl, adv, mask_t, tr.config)?
-}
-
 /// Executes one GRPO training step on `g`, returning loss, KL, clip fraction, and mean ratio.
 pub fn GrpoTrainer.step(mut tr: GrpoTrainer, mut g: Graph) -> GrpoMetrics fails { Error } {
-    let metrics = rlhf_eval_grpo_metrics(tr, mut g)?
+    let metrics = tr.eval_step(mut g)?
     let loss = g.train_step()?
     if g.is_update_step() { tr.steps_taken += 1 }
     GrpoMetrics { loss, ..metrics }
@@ -516,7 +530,13 @@ pub fn GrpoTrainer.step(mut tr: GrpoTrainer, mut g: Graph) -> GrpoMetrics fails 
 
 /// Evaluates GRPO loss and diagnostics without mutating parameters.
 pub fn GrpoTrainer.eval_step(tr: GrpoTrainer, mut g: Graph) -> GrpoMetrics fails { Error } {
-    rlhf_eval_grpo_metrics(tr, mut g)?
+    g.forward_to(tr.loss_node)?
+    let pl = g.read(tr.policy_logps)?.to_owned()
+    let ol = g.read(tr.old_logps)?.to_owned()
+    let rl = g.read(tr.ref_logps)?.to_owned()
+    let adv = g.read(tr.advantages)?.to_owned()
+    let mask_t = rlhf_read_mask(mut g, tr.mask)?
+    grpo_loss(pl, ol, rl, adv, mask_t, tr.config)?
 }
 
 /// Returns the scalar GRPO loss `Node` attached to the training graph.
@@ -618,10 +638,11 @@ pub fn AdaptiveKlController.current(ctrl: AdaptiveKlController) -> f32 { ctrl.va
 /// Returns the target KL divergence tracked by this controller.
 pub fn AdaptiveKlController.target(ctrl: AdaptiveKlController) -> f32 { ctrl.target }
 
-priv fn rlhf_validate_ppo_config(config: PpoConfig) fails { Error } {
-    if !config.clip_eps.is_finite() || config.clip_eps <= 0.0 || config.clip_eps >= 1.0 {
-        fail .InvalidHyperparameter
-    }
+/// Validates `config` and builds its adaptive KL controller when `target_kl` is set.
+priv fn rlhf_ppo_kl_controller(
+    config: PpoConfig,
+) -> Option<AdaptiveKlController> fails { Error } {
+    rlhf_validate_clip_eps(config.clip_eps)?
     if config.value_clip_eps is .Some(ve) {
         if !ve.is_finite() || ve <= 0.0 { fail .InvalidHyperparameter }
     }
@@ -633,11 +654,10 @@ priv fn rlhf_validate_ppo_config(config: PpoConfig) fails { Error } {
     {
         fail .InvalidHyperparameter
     }
-    if config.target_kl is .Some(tk) {
-        let _ = AdaptiveKlController.new(
-            config.kl_coef, tk, config.kl_horizon, config.min_kl_coef, config.max_kl_coef,
-        )?
-    }
+    let .Some(tk) = config.target_kl else { return .None }
+    .Some(AdaptiveKlController.new(
+        config.kl_coef, tk, config.kl_horizon, config.min_kl_coef, config.max_kl_coef,
+    )?)
 }
 
 /// Computes Generalized Advantage Estimation (GAE-lambda) advantages and lambda-returns.
@@ -743,18 +763,11 @@ pub fn Graph.ppo_clip_loss(
     clip_eps: f32,
     mask: Option<Node>,
 ) -> Node fails { Error } {
-    if !clip_eps.is_finite() || clip_eps <= 0.0 || clip_eps >= 1.0 {
-        fail .InvalidHyperparameter
-    }
-    let shape = g.shape(policy_logps)?.to_vec()
-    if !g.shape(old_logps)?.eq(shape) || !g.shape(advantages)?.eq(shape) {
-        fail .IncompatibleShapes
-    }
-    let ratio = g.exp(g.sub(policy_logps, old_logps)?)?
-    let clipped = g.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps)?
-    let surr1 = g.mul(ratio, advantages)?
-    let surr2 = g.mul(clipped, advantages)?
-    let per_elem = g.neg(g.minimum(surr1, surr2)?)?
+    rlhf_validate_clip_eps(clip_eps)?
+    rlhf_check_node_shapes(g, policy_logps, [old_logps, advantages])?
+    let per_elem = rlhf_clipped_policy_term(
+        mut g, policy_logps, old_logps, advantages, 1.0 - clip_eps, 1.0 + clip_eps,
+    )?
     rlhf_masked_mean_graph(mut g, per_elem, mask)?
 }
 
@@ -766,9 +779,7 @@ pub fn ppo_clip_loss(
     clip_eps: f32,
     mask: Option<Tensor>,
 ) -> (f32, f32, f32) fails { Error } {
-    if !clip_eps.is_finite() || clip_eps <= 0.0 || clip_eps >= 1.0 {
-        fail .InvalidHyperparameter
-    }
+    rlhf_validate_clip_eps(clip_eps)?
     validate_finite_tensor(policy_logps)?
     let shape = policy_logps.shape()
     rlhf_check_tensor_matches(old_logps, shape)?
@@ -816,10 +827,7 @@ pub fn Graph.ppo_value_loss(
     if clip_eps is .Some(eps) {
         if !eps.is_finite() || eps <= 0.0 { fail .InvalidHyperparameter }
     }
-    let shape = g.shape(values)?.to_vec()
-    if !g.shape(old_values)?.eq(shape) || !g.shape(returns)?.eq(shape) {
-        fail .IncompatibleShapes
-    }
+    rlhf_check_node_shapes(g, values, [old_values, returns])?
     let unclipped = g.square(g.sub(values, returns)?)?
     let sq_err = match clip_eps {
         .Some(eps) => {
@@ -922,14 +930,7 @@ pub fn PpoTrainer.new(
     optimizer: Optimizer,
     train_config: TrainConfig,
 ) -> PpoTrainer fails { Error } {
-    rlhf_validate_ppo_config(config)?
-    let kl_controller: Option<AdaptiveKlController> = if config.target_kl is .Some(tk) {
-        .Some(AdaptiveKlController.new(
-            config.kl_coef, tk, config.kl_horizon, config.min_kl_coef, config.max_kl_coef,
-        )?)
-    } else {
-        .None
-    }
+    let kl_controller = rlhf_ppo_kl_controller(config)?
     let init_kl = if kl_controller is .Some(c) { c.current() } else { config.kl_coef }
 
     let pol_loss = g.ppo_clip_loss(policy_logps, old_logps, advantages, config.clip_eps, mask)?
@@ -978,18 +979,12 @@ priv fn rlhf_eval_ppo_metrics(tr: PpoTrainer, mut g: Graph) -> (PpoMetrics, u64)
     let vals = g.read(tr.values)?.to_owned()
     let old_vals = g.read(tr.old_values)?.to_owned()
     let rets = g.read(tr.returns)?.to_owned()
-    let mask_t: Option<Tensor> = if tr.mask is .Some(mn) {
-        .Some(g.read(mn)?.to_owned())
-    } else {
-        .None
-    }
-    let mask_clone: Option<Tensor> = if mask_t is .Some(m) { .Some(m.clone()) } else { .None }
+    let mask_t = rlhf_read_mask(mut g, tr.mask)?
     let (pol_loss, clip_frac, approx_kl) = ppo_clip_loss(
-        pl, ol, adv, tr.config.clip_eps, mask_clone,
+        pl, ol, adv, tr.config.clip_eps, mask_t,
     )?
-    let mask_clone2: Option<Tensor> = if mask_t is .Some(m) { .Some(m.clone()) } else { .None }
     let val_loss = ppo_value_loss(
-        vals, old_vals, rets, tr.config.value_clip_eps, mask_clone2,
+        vals, old_vals, rets, tr.config.value_clip_eps, mask_t,
     )?
     let ent_mean: f32 = if tr.entropy is .Some(ent_node) {
         let ent_t = g.read(ent_node)?
@@ -1013,7 +1008,6 @@ priv fn rlhf_eval_ppo_metrics(tr: PpoTrainer, mut g: Graph) -> (PpoMetrics, u64)
     } else {
         g.read(tr.policy_logps)?.numel()
     }
-    let cur_kl_coef = if tr.kl_controller is .Some(c) { c.current() } else { tr.config.kl_coef }
     let total_loss = g.read(tr.loss_node)?.item()?
     (
         PpoMetrics {
@@ -1023,7 +1017,7 @@ priv fn rlhf_eval_ppo_metrics(tr: PpoTrainer, mut g: Graph) -> (PpoMetrics, u64)
             entropy_mean: ent_mean,
             approx_kl,
             clip_fraction: clip_frac,
-            kl_coef: cur_kl_coef,
+            kl_coef: tr.kl_coef(),
         },
         n_samples,
     )
@@ -1031,7 +1025,7 @@ priv fn rlhf_eval_ppo_metrics(tr: PpoTrainer, mut g: Graph) -> (PpoMetrics, u64)
 
 /// Executes one PPO update step on `g`, updating the adaptive KL controller if configured.
 pub fn PpoTrainer.step(mut tr: PpoTrainer, mut g: Graph) -> PpoMetrics fails { Error } {
-    let cur_kl = if tr.kl_controller is .Some(c) { c.current() } else { tr.config.kl_coef }
+    let cur_kl = tr.kl_coef()
     g.set_hyperparam(tr.kl_coef_node, cur_kl)?
     let (metrics, n_samples) = rlhf_eval_ppo_metrics(tr, mut g)?
     let total_loss = g.train_step()?
@@ -1205,10 +1199,7 @@ pub fn OrpoTrainer.new(
 
 /// Executes one ORPO training step on `g`, returning loss and odds-ratio diagnostics.
 pub fn OrpoTrainer.step(mut tr: OrpoTrainer, mut g: Graph) -> OrpoMetrics fails { Error } {
-    g.forward_to(tr.loss_node)?
-    let c = g.read(tr.chosen_avg_logps)?.to_owned()
-    let r = g.read(tr.rejected_avg_logps)?.to_owned()
-    let m = orpo_loss(c, r, tr.config)?
+    let m = tr.eval_step(mut g)?
     let loss = g.train_step()?
     if g.is_update_step() { tr.steps_taken += 1 }
     OrpoMetrics { loss, ..m }
@@ -1373,11 +1364,7 @@ pub fn KtoTrainer.new(
 
 /// Executes one KTO training step on `g`, returning loss and reward diagnostics.
 pub fn KtoTrainer.step(mut tr: KtoTrainer, mut g: Graph) -> KtoMetrics fails { Error } {
-    g.forward_to(tr.loss_node)?
-    let p = g.read(tr.policy_logps)?.to_owned()
-    let r = g.read(tr.ref_logps)?.to_owned()
-    let l = g.read(tr.labels)?.to_owned()
-    let m = kto_loss(p, r, l, tr.config)?
+    let m = tr.eval_step(mut g)?
     let loss = g.train_step()?
     if g.is_update_step() { tr.steps_taken += 1 }
     KtoMetrics { loss, ..m }
@@ -1440,17 +1427,7 @@ pub fn Graph.simpo_loss(
     }
     let diff = g.sub(chosen_avg_logps, rejected_avg_logps)?
     let margin = g.sub(g.mul(diff, g.scalar(config.beta))?, g.scalar(config.gamma))?
-    let pos_loss = g.softplus(g.neg(margin)?)?
-    let per_ex = if config.label_smoothing > 0.0 {
-        let neg_loss = g.softplus(margin)?
-        g.add(
-            g.mul(pos_loss, g.scalar(1.0 - config.label_smoothing))?,
-            g.mul(neg_loss, g.scalar(config.label_smoothing))?,
-        )?
-    } else {
-        pos_loss
-    }
-    g.mean(per_ex)?
+    rlhf_preference_loss_graph(mut g, margin, config.label_smoothing)?
 }
 
 /// Eager SimPO loss and implicit reward diagnostics (`DpoMetrics`).
@@ -1525,10 +1502,7 @@ pub fn SimpoTrainer.new(
 
 /// Executes one SimPO training step on `g`, returning loss and reward diagnostics.
 pub fn SimpoTrainer.step(mut tr: SimpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
-    g.forward_to(tr.loss_node)?
-    let c = g.read(tr.chosen_avg_logps)?.to_owned()
-    let r = g.read(tr.rejected_avg_logps)?.to_owned()
-    let m = simpo_loss(c, r, tr.config)?
+    let m = tr.eval_step(mut g)?
     let loss = g.train_step()?
     if g.is_update_step() { tr.steps_taken += 1 }
     DpoMetrics { loss, ..m }
@@ -1572,13 +1546,11 @@ pub fn Graph.ipo_loss(
     config: IpoConfig,
 ) -> Node fails { Error } {
     if !config.beta.is_finite() || config.beta <= 0.0 { fail .InvalidHyperparameter }
-    let shape = g.shape(policy_chosen_logps)?.to_vec()
-    if !g.shape(policy_rejected_logps)?.eq(shape)
-        || !g.shape(ref_chosen_logps)?.eq(shape)
-        || !g.shape(ref_rejected_logps)?.eq(shape)
-    {
-        fail .IncompatibleShapes
-    }
+    rlhf_check_node_shapes(
+        g,
+        policy_chosen_logps,
+        [policy_rejected_logps, ref_chosen_logps, ref_rejected_logps],
+    )?
     let pi_diff = g.sub(policy_chosen_logps, policy_rejected_logps)?
     let ref_diff = g.sub(ref_chosen_logps, ref_rejected_logps)?
     let logratio_diff = g.sub(pi_diff, ref_diff)?
@@ -1674,12 +1646,7 @@ pub fn IpoTrainer.new(
 
 /// Executes one IPO training step on `g`, returning loss and reward diagnostics.
 pub fn IpoTrainer.step(mut tr: IpoTrainer, mut g: Graph) -> DpoMetrics fails { Error } {
-    g.forward_to(tr.loss_node)?
-    let pc = g.read(tr.policy_chosen_logps)?.to_owned()
-    let pr = g.read(tr.policy_rejected_logps)?.to_owned()
-    let rc = g.read(tr.ref_chosen_logps)?.to_owned()
-    let rr = g.read(tr.ref_rejected_logps)?.to_owned()
-    let m = ipo_loss(pc, pr, rc, rr, tr.config)?
+    let m = tr.eval_step(mut g)?
     let loss = g.train_step()?
     if g.is_update_step() { tr.steps_taken += 1 }
     DpoMetrics { loss, ..m }
@@ -1831,10 +1798,7 @@ pub fn RewardModelTrainer.step(
     mut tr: RewardModelTrainer,
     mut g: Graph,
 ) -> RewardModelMetrics fails { Error } {
-    g.forward_to(tr.loss_node)?
-    let c = g.read(tr.chosen_rewards)?.to_owned()
-    let r = g.read(tr.rejected_rewards)?.to_owned()
-    let m = reward_model_loss(c, r, tr.config)?
+    let m = tr.eval_step(mut g)?
     let loss = g.train_step()?
     if g.is_update_step() { tr.steps_taken += 1 }
     RewardModelMetrics { loss, ..m }

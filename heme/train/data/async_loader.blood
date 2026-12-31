@@ -89,17 +89,10 @@ pub fn AsyncPrefetchStream.next_batch(
         if q2 > s.max_channel_depth { s.max_channel_depth = q2 }
     }
     let idx = s.ready_pos
-    match s.ready_buf[idx] {
-        .Some(.Err(e)) => fail e
-        .None => fail .IncompatibleShapes
-        .Some(.Ok(_)) => {}
-    }
+    let batch = dx_take_prepared(mut s.ready_buf, idx)?
     s.ready_pos += 1
     s.consumed_cursor += s.ready_sizes[idx]
-    match move s.ready_buf[idx].take() {
-        .Some(.Ok(pair)) => .Some(move pair)
-        _ => fail .IncompatibleShapes
-    }
+    .Some(move batch)
 }
 
 /// Double-buffered asynchronous producer-consumer data loader (`caps: []`, `needs { std.tasks.Tasks }`).
@@ -221,7 +214,7 @@ pub fn AsyncPrefetchDataLoader.restore_cursor(
     mut loader: AsyncPrefetchDataLoader,
     state: LoaderCursor,
 ) fails { Error } {
-    dx_validate_cursor(state, loader.dataset.len())?
+    dx_validate_cursor(state.order, state.cursor, loader.dataset.len())?
     loader.order = state.order.clone()
     loader.epoch = state.epoch
     loader.consumed_cursor = state.cursor
@@ -236,28 +229,13 @@ priv fn apf_prepare_window_parallel(
     epoch_seed: u64,
 ) -> AsyncBatchWindow needs { std.tasks.Tasks } {
     let count = spans.len()
-    let has_transforms = pipeline.len() > 0
     let prepared: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>> =
         Vec.from_fn(count) { _ => .None }
     std.tasks.par_for_chunks_mut(mut prepared.view_of_mut(), 1) { i, mut slot =>
         let sp = spans[i]
-        let indices = order[sp.start..sp.end]
-        let raw_x = loader_gather_batch(dataset.features, indices)
-        let y: Option<Tensor> = if dataset.targets is .Some(t) {
-            .Some(loader_gather_batch(t, indices))
-        } else {
-            .None
-        }
-        let res: Result<(Tensor, Option<Tensor>), Error> = if has_transforms {
-            let rng = std.rand.seeded(dx_mix_seed(epoch_seed, sp.batch_idx))
-            match try pipeline.apply(raw_x, mut rng) {
-                .Ok(tx) => .Ok((move tx, move y))
-                .Err(e) => .Err(e)
-            }
-        } else {
-            .Ok((move raw_x, move y))
-        }
-        slot[0] = .Some(move res)
+        slot[0] = .Some(try dx_prepare_batch(
+            dataset, pipeline, order[sp.start..sp.end], epoch_seed, sp.batch_idx,
+        ))
     }
     let sizes: Vec<u64> = Vec.with_capacity(count)
     for sp in spans { sizes.push(sp.end - sp.start) }
@@ -265,37 +243,22 @@ priv fn apf_prepare_window_parallel(
 }
 
 priv fn apf_producer_loop(
-    dataset: TensorDataset,
-    pipeline: TransformPipeline,
-    order: [u64],
-    batch_size: u64,
-    prefetch_batches: u64,
-    drop_last: bool,
-    start_cursor: u64,
-    start_batch_idx: u64,
-    epoch_seed: u64,
+    loader: AsyncPrefetchDataLoader,
     cancel: std.tasks.CancelSource,
     tx: std.sync.Sink<AsyncBatchWindow>,
 ) needs { std.tasks.Tasks } {
-    let n = order.len()
-    let cur = start_cursor
-    let bidx = start_batch_idx
-
+    let n = loader.order.len()
+    let cur = loader.consumed_cursor
+    let bidx = cur / loader.batch_size
+    let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
     while cur < n && !cancel.is_cancelled() {
-        let spans: Vec<DxBatchSpan> = Vec.with_capacity(prefetch_batches)
-        while spans.len() < prefetch_batches && cur < n {
-            let rem = n - cur
-            if drop_last && rem < batch_size {
-                cur = n
-                break
-            }
-            let take = std.num.min(batch_size, rem)
-            spans.push(DxBatchSpan { start: cur, end: cur + take, batch_idx: bidx })
-            cur += take
-            bidx += 1
-        }
+        let spans = dx_plan_window(
+            n, mut cur, mut bidx, loader.batch_size, loader.drop_last, loader.prefetch_batches,
+        )
         if spans.is_empty() || cancel.is_cancelled() { break }
-        let window = apf_prepare_window_parallel(dataset, pipeline, order, spans, epoch_seed)
+        let window = apf_prepare_window_parallel(
+            loader.dataset, loader.pipeline, loader.order, spans, epoch_seed,
+        )
         if cancel.is_cancelled() { break }
         if tx.send(move window) is .Err(_) { break }
     }
@@ -314,12 +277,6 @@ pub fn AsyncPrefetchDataLoader.with_session(
     if loader.closed { fail Error.InvalidHyperparameter }
 
     let start_cursor = loader.consumed_cursor
-    let start_bidx = start_cursor / loader.batch_size
-    let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
-    let batch_size = loader.batch_size
-    let prefetch_batches = loader.prefetch_batches
-    let buffer_windows = loader.buffer_windows
-    let drop_last = loader.drop_last
 
     let final_cursor = start_cursor
     let final_windows: u64 = 0
@@ -333,7 +290,7 @@ pub fn AsyncPrefetchDataLoader.with_session(
     scope {
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
-        let rx: std.sync.Channel<AsyncBatchWindow> = std.sync.Channel.new(buffer_windows)
+        let rx: std.sync.Channel<AsyncBatchWindow> = std.sync.Channel.new(loader.buffer_windows)
         defer std.sync.Channel.release(move rx)
 
         let producer = fork {
@@ -341,19 +298,7 @@ pub fn AsyncPrefetchDataLoader.with_session(
             defer std.tasks.CancelSource.close(move cancel_worker)
             let tx = rx.sink()
             defer std.sync.Sink.release(move tx)
-            apf_producer_loop(
-                loader.dataset,
-                loader.pipeline,
-                loader.order,
-                batch_size,
-                prefetch_batches,
-                drop_last,
-                start_cursor,
-                start_bidx,
-                epoch_seed,
-                cancel_worker,
-                tx,
-            )
+            apf_producer_loop(loader, cancel_worker, tx)
         }
         defer {
             cancel.cancel()
@@ -644,21 +589,14 @@ pub fn GeneralAsyncPrefetchStream.next_batch(
         if q2 > s.max_channel_depth { s.max_channel_depth = q2 }
     }
     let idx = s.ready_pos
-    match s.ready_buf[idx] {
-        .Some(.Err(e)) => fail e
-        .None => fail .IncompatibleShapes
-        .Some(.Ok(_)) => {}
-    }
+    let batch = dx_take_prepared(mut s.ready_buf, idx)?
     s.ready_pos += 1
     if s.is_streaming {
         s.stream_cursor = s.ready_cursors[idx]
     } else {
         s.consumed_cursor += s.ready_sizes[idx]
     }
-    match move s.ready_buf[idx].take() {
-        .Some(.Ok(b)) => .Some(move b)
-        _ => fail .IncompatibleShapes
-    }
+    .Some(move batch)
 }
 
 /// Generalized double-buffered asynchronous prefetch loader (`caps: []`, `needs { std.tasks.Tasks }`)
@@ -703,41 +641,30 @@ pub fn GeneralAsyncPrefetchLoader.new(
     if batch_size == 0 || options.prefetch_batches == 0 || options.buffer_windows == 0 {
         fail .InvalidHyperparameter
     }
-    let (backend, n): (GapfBackend, u64) = match move source {
-        .Tensor(ds) => {
-            let l = ds.len()
-            (.Tensor(move ds), l)
-        }
-        .Indexed(ds) => {
-            let l = ds.len()
-            (.Indexed(move ds), l)
-        }
+    let backend: GapfBackend = match move source {
+        .Tensor(ds) => .Tensor(move ds)
+        .Indexed(ds) => .Indexed(move ds)
         .Sequence { dataset, pad_value, max_len } => {
             if max_len is .Some(cap) && cap == 0 { fail .InvalidHyperparameter }
-            let l = dataset.len()
-            (.Sequence { dataset: move dataset, pad_value, max_len }, l)
+            .Sequence { dataset: move dataset, pad_value, max_len }
         }
         .Streaming { bytes, format, read_window_bytes, max_buffer_bytes } => {
             let _ = StreamingChunkReader.new(format, batch_size, read_window_bytes, max_buffer_bytes)?
-            (.Streaming { bytes: move bytes, format, read_window_bytes, max_buffer_bytes }, 0)
+            .Streaming { bytes: move bytes, format, read_window_bytes, max_buffer_bytes }
         }
         .Parquet { bytes, feature_cols, target_col, limits } => {
-            let ds = gapf_load_parquet_dataset(bytes, feature_cols, target_col, limits)?
-            let l = ds.len()
-            (.Tensor(move ds), l)
+            .Tensor(gapf_load_parquet_dataset(bytes, feature_cols, target_col, limits)?)
         }
         .Arrow { bytes, feature_cols, target_col, limits } => {
-            let ds = gapf_load_arrow_dataset(bytes, feature_cols, target_col, limits)?
-            let l = ds.len()
-            (.Tensor(move ds), l)
+            .Tensor(gapf_load_arrow_dataset(bytes, feature_cols, target_col, limits)?)
         }
         .WebDataset { bytes, limits } => {
             let samples = read_webdataset_auto_limited(bytes, limits)?
             if samples.is_empty() { fail .EmptyAxis(0) }
-            let l = samples.len()
-            (.WebDataset(move samples), l)
+            .WebDataset(move samples)
         }
     }
+    let n = gapf_backend_len(backend)
     let order = Vec.from_fn(n) { i => i }
     GeneralAsyncPrefetchLoader {
         backend,
@@ -816,11 +743,7 @@ pub fn GeneralAsyncPrefetchLoader.restore_cursor(
     state: GeneralAsyncCursor,
 ) fails { Error } {
     if !(loader.backend is .Streaming) {
-        let n = gapf_backend_len(loader.backend)
-        if state.cursor > state.order.len() {
-            fail .OutOfBounds { axis: 0, index: state.cursor }
-        }
-        dx_validate_order(state.order, n)?
+        dx_validate_cursor(state.order, state.cursor, gapf_backend_len(loader.backend))?
         loader.order = state.order.clone()
         loader.consumed_cursor = state.cursor
     } else {
@@ -840,6 +763,37 @@ priv fn gapf_clone_wds_sample(s: WebDatasetSample) -> WebDatasetSample {
     WebDatasetSample { key: s.key.clone(), fields }
 }
 
+priv fn gapf_prepare_batch(
+    backend: GapfBackend,
+    pipeline: TransformPipeline,
+    indices: [u64],
+    epoch_seed: u64,
+    batch_idx: u64,
+) -> AsyncBatch fails { Error } {
+    match backend {
+        .Tensor(ds) => {
+            let (features, targets) = dx_prepare_batch(ds, pipeline, indices, epoch_seed, batch_idx)?
+            .Tensor { features: move features, targets: move targets }
+        }
+        .Indexed(ds) => {
+            let raw_x = loader_gather_batch(ds.features, indices)
+            let targets = dx_gather_index_batch(ds.targets, indices)
+            let features = dx_transform_batch(pipeline, move raw_x, epoch_seed, batch_idx)?
+            .Indexed { features: move features, targets: move targets }
+        }
+        .Sequence { dataset, pad_value, max_len } => {
+            let (batch, labels) = dataset.collate_indices(indices, pad_value, max_len)?
+            .Sequence { batch: move batch, labels: move labels }
+        }
+        .WebDataset(samples) => {
+            let batch_s: Vec<WebDatasetSample> = Vec.with_capacity(indices.len())
+            for idx in indices { batch_s.push(gapf_clone_wds_sample(samples[idx])) }
+            .WebDataset(move batch_s)
+        }
+        .Streaming { .. } => fail .InvalidHyperparameter
+    }
+}
+
 priv fn gapf_prepare_indexed_window(
     backend: GapfBackend,
     pipeline: TransformPipeline,
@@ -848,56 +802,12 @@ priv fn gapf_prepare_indexed_window(
     epoch_seed: u64,
 ) -> GapfBatchWindow needs { std.tasks.Tasks } {
     let count = spans.len()
-    let has_transforms = pipeline.len() > 0
     let prepared: Vec<Option<Result<AsyncBatch, Error>>> = Vec.from_fn(count) { _ => .None }
     std.tasks.par_for_chunks_mut(mut prepared.view_of_mut(), 1) { i, mut slot =>
         let sp = spans[i]
-        let indices = order[sp.start..sp.end]
-        let res: Result<AsyncBatch, Error> = match backend {
-            .Tensor(ds) => {
-                let raw_x = loader_gather_batch(ds.features, indices)
-                let y: Option<Tensor> = if ds.targets is .Some(t) {
-                    .Some(loader_gather_batch(t, indices))
-                } else {
-                    .None
-                }
-                if has_transforms {
-                    let rng = std.rand.seeded(dx_mix_seed(epoch_seed, sp.batch_idx))
-                    match try pipeline.apply(raw_x, mut rng) {
-                        .Ok(tx) => .Ok(.Tensor { features: move tx, targets: move y })
-                        .Err(e) => .Err(e)
-                    }
-                } else {
-                    .Ok(.Tensor { features: move raw_x, targets: move y })
-                }
-            }
-            .Indexed(ds) => {
-                let raw_x = loader_gather_batch(ds.features, indices)
-                let y = dx_gather_index_batch(ds.targets, indices)
-                if has_transforms {
-                    let rng = std.rand.seeded(dx_mix_seed(epoch_seed, sp.batch_idx))
-                    match try pipeline.apply(raw_x, mut rng) {
-                        .Ok(tx) => .Ok(.Indexed { features: move tx, targets: move y })
-                        .Err(e) => .Err(e)
-                    }
-                } else {
-                    .Ok(.Indexed { features: move raw_x, targets: move y })
-                }
-            }
-            .Sequence { dataset, pad_value, max_len } => {
-                match try dataset.collate_indices(indices, pad_value, max_len) {
-                    .Ok((pb, lbls)) => .Ok(.Sequence { batch: move pb, labels: move lbls })
-                    .Err(e) => .Err(e)
-                }
-            }
-            .WebDataset(samples) => {
-                let batch_s: Vec<WebDatasetSample> = Vec.with_capacity(indices.len())
-                for idx in indices { batch_s.push(gapf_clone_wds_sample(samples[idx])) }
-                .Ok(.WebDataset(move batch_s))
-            }
-            .Streaming { .. } => .Err(.InvalidHyperparameter)
-        }
-        slot[0] = .Some(move res)
+        slot[0] = .Some(try gapf_prepare_batch(
+            backend, pipeline, order[sp.start..sp.end], epoch_seed, sp.batch_idx,
+        ))
     }
     let sizes: Vec<u64> = Vec.with_capacity(count)
     for sp in spans { sizes.push(sp.end - sp.start) }
@@ -905,20 +815,14 @@ priv fn gapf_prepare_indexed_window(
 }
 
 priv fn gapf_producer_loop(
-    backend: GapfBackend,
-    pipeline: TransformPipeline,
-    order: [u64],
-    batch_size: u64,
-    prefetch_batches: u64,
-    drop_last: bool,
-    start_cursor: u64,
-    start_stream_cursor: StreamCursor,
-    start_batch_idx: u64,
-    epoch_seed: u64,
+    loader: GeneralAsyncPrefetchLoader,
     cancel: std.tasks.CancelSource,
     tx: std.sync.Sink<GapfBatchWindow>,
 ) needs { std.tasks.Tasks } {
-    if backend is .Streaming { bytes, format, read_window_bytes, max_buffer_bytes } {
+    let batch_size = loader.batch_size
+    let prefetch_batches = loader.prefetch_batches
+    let start_stream_cursor = loader.stream_cursor
+    if loader.backend is .Streaming { bytes, format, read_window_bytes, max_buffer_bytes } {
         let reader = match try StreamingChunkReader.new(format, batch_size, read_window_bytes, max_buffer_bytes) {
             .Ok(r) => r
             .Err(e) => {
@@ -964,24 +868,18 @@ priv fn gapf_producer_loop(
         }
         return
     }
-    let n = order.len()
-    let cur = start_cursor
-    let bidx = start_batch_idx
+    let n = loader.order.len()
+    let cur = loader.consumed_cursor
+    let bidx = cur / batch_size
+    let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
     while cur < n && !cancel.is_cancelled() {
-        let spans: Vec<DxBatchSpan> = Vec.with_capacity(prefetch_batches)
-        while spans.len() < prefetch_batches && cur < n {
-            let rem = n - cur
-            if drop_last && rem < batch_size {
-                cur = n
-                break
-            }
-            let take = std.num.min(batch_size, rem)
-            spans.push(DxBatchSpan { start: cur, end: cur + take, batch_idx: bidx })
-            cur += take
-            bidx += 1
-        }
+        let spans = dx_plan_window(
+            n, mut cur, mut bidx, batch_size, loader.drop_last, prefetch_batches,
+        )
         if spans.is_empty() || cancel.is_cancelled() { break }
-        let window = gapf_prepare_indexed_window(backend, pipeline, order, spans, epoch_seed)
+        let window = gapf_prepare_indexed_window(
+            loader.backend, loader.pipeline, loader.order, spans, epoch_seed,
+        )
         if cancel.is_cancelled() { break }
         if tx.send(move window) is .Err(_) { break }
     }
@@ -1000,12 +898,6 @@ pub fn GeneralAsyncPrefetchLoader.with_session(
     let is_streaming = loader.backend is .Streaming
     let start_cursor = loader.consumed_cursor
     let start_stream = loader.stream_cursor
-    let start_bidx = start_cursor / loader.batch_size
-    let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
-    let batch_size = loader.batch_size
-    let prefetch_batches = loader.prefetch_batches
-    let buffer_windows = loader.buffer_windows
-    let drop_last = loader.drop_last
 
     let final_cursor = start_cursor
     let final_stream = start_stream
@@ -1021,7 +913,7 @@ pub fn GeneralAsyncPrefetchLoader.with_session(
     scope {
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
-        let rx: std.sync.Channel<GapfBatchWindow> = std.sync.Channel.new(buffer_windows)
+        let rx: std.sync.Channel<GapfBatchWindow> = std.sync.Channel.new(loader.buffer_windows)
         defer std.sync.Channel.release(move rx)
 
         let producer = fork {
@@ -1029,20 +921,7 @@ pub fn GeneralAsyncPrefetchLoader.with_session(
             defer std.tasks.CancelSource.close(move cancel_worker)
             let tx = rx.sink()
             defer std.sync.Sink.release(move tx)
-            gapf_producer_loop(
-                loader.backend,
-                loader.pipeline,
-                loader.order,
-                batch_size,
-                prefetch_batches,
-                drop_last,
-                start_cursor,
-                start_stream,
-                start_bidx,
-                epoch_seed,
-                cancel_worker,
-                tx,
-            )
+            gapf_producer_loop(loader, cancel_worker, tx)
         }
         defer {
             cancel.cancel()

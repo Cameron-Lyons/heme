@@ -1503,6 +1503,58 @@ priv struct DxBatchSpan {
     priv batch_idx: u64
 }
 
+/// Plans up to `count` consecutive mini-batches, moving `cursor` and `batch_idx` past them.
+priv fn dx_plan_window(
+    len: u64,
+    mut cursor: u64,
+    mut batch_idx: u64,
+    batch_size: u64,
+    drop_last: bool,
+    count: u64,
+) -> Vec<DxBatchSpan> {
+    let spans: Vec<DxBatchSpan> = Vec.with_capacity(count)
+    while spans.len() < count {
+        let .Some(end) = dx_next_batch_end(len, mut cursor, batch_size, drop_last) else { break }
+        spans.push(DxBatchSpan { start: cursor, end, batch_idx })
+        cursor = end
+        batch_idx += 1
+    }
+    spans
+}
+
+/// Applies `pipeline` with the RNG stream of batch `batch_idx`.
+priv fn dx_transform_batch(
+    pipeline: TransformPipeline,
+    move x: Tensor,
+    epoch_seed: u64,
+    batch_idx: u64,
+) -> Tensor fails { Error } {
+    if pipeline.len() == 0 { return x }
+    let rng = std.rand.seeded(dx_mix_seed(epoch_seed, batch_idx))
+    pipeline.apply(x, mut rng)?
+}
+
+/// Gathers and transforms one mini-batch of `dataset`.
+priv fn dx_prepare_batch(
+    dataset: TensorDataset,
+    pipeline: TransformPipeline,
+    indices: [u64],
+    epoch_seed: u64,
+    batch_idx: u64,
+) -> (Tensor, Option<Tensor>) fails { Error } {
+    let (x, y) = dx_gather_samples(dataset, indices)
+    (dx_transform_batch(pipeline, move x, epoch_seed, batch_idx)?, move y)
+}
+
+/// Takes prepared batch `idx`. A deferred error stays in place, so it is reported again on retry.
+priv fn dx_take_prepared<T: std.Storable>(mut ready: Vec<Option<Result<T, Error>>>, idx: u64) -> T fails { Error } {
+    if ready[idx] is .Some(.Err(e)) { fail e }
+    match move ready[idx].take() {
+        .Some(.Ok(batch)) => move batch
+        _ => fail .IncompatibleShapes
+    }
+}
+
 /// Parallel prefetching mini-batch loader that gathers and transforms windows of up to
 /// `prefetch_batches` batches concurrently via `std.tasks.par_for_chunks_mut` (`caps: []`).
 pub struct PrefetchDataLoader {
@@ -1603,7 +1655,7 @@ pub fn PrefetchDataLoader.restore_cursor(
     mut loader: PrefetchDataLoader,
     state: LoaderCursor,
 ) fails { Error } {
-    dx_validate_cursor(state, loader.dataset.len())?
+    dx_validate_cursor(state.order, state.cursor, loader.dataset.len())?
     loader.order = state.order.clone()
     loader.epoch = state.epoch
     loader.fetch_cursor = state.cursor
@@ -1614,56 +1666,24 @@ pub fn PrefetchDataLoader.restore_cursor(
 
 priv fn dx_refill_prefetch(mut loader: PrefetchDataLoader) needs { std.tasks.Tasks } {
     dx_clear_prefetch_buffer(mut loader)
-    let n = loader.order.len()
-    let spans: Vec<DxBatchSpan> = Vec.with_capacity(loader.prefetch_batches)
-    let cur = loader.fetch_cursor
-    let bidx = loader.batch_counter
-    while spans.len() < loader.prefetch_batches && cur < n {
-        let rem = n - cur
-        if loader.drop_last && rem < loader.batch_size {
-            cur = n
-            break
-        }
-        let take = std.num.min(loader.batch_size, rem)
-        spans.push(DxBatchSpan { start: cur, end: cur + take, batch_idx: bidx })
-        cur += take
-        bidx += 1
-    }
-    if spans.is_empty() {
-        loader.fetch_cursor = cur
-        return
-    }
+    let spans = dx_plan_window(
+        loader.order.len(), mut loader.fetch_cursor, mut loader.batch_counter,
+        loader.batch_size, loader.drop_last, loader.prefetch_batches,
+    )
+    if spans.is_empty() { return }
     let count = spans.len()
     let epoch_seed = dx_mix_seed(loader.base_seed, loader.epoch)
     let prepared: Vec<Option<Result<(Tensor, Option<Tensor>), Error>>> =
         Vec.from_fn(count) { _ => .None }
-    let has_transforms = loader.pipeline.len() > 0
     std.tasks.par_for_chunks_mut(mut prepared.view_of_mut(), 1) { i, mut slot =>
         let sp = spans[i]
-        let indices = loader.order.view_of()[sp.start..sp.end]
-        let raw_x = loader_gather_batch(loader.dataset.features, indices)
-        let y: Option<Tensor> = if loader.dataset.targets is .Some(t) {
-            .Some(loader_gather_batch(t, indices))
-        } else {
-            .None
-        }
-        let res: Result<(Tensor, Option<Tensor>), Error> = if has_transforms {
-            let rng = std.rand.seeded(dx_mix_seed(epoch_seed, sp.batch_idx))
-            match try loader.pipeline.apply(raw_x, mut rng) {
-                .Ok(tx) => .Ok((move tx, move y))
-                .Err(e) => .Err(e)
-            }
-        } else {
-            .Ok((move raw_x, move y))
-        }
-        slot[0] = .Some(move res)
+        slot[0] = .Some(try dx_prepare_batch(
+            loader.dataset, loader.pipeline, loader.order.view_of()[sp.start..sp.end],
+            epoch_seed, sp.batch_idx,
+        ))
     }
     let sizes: Vec<u64> = Vec.with_capacity(count)
-    for i in 0..count {
-        sizes.push(spans[i].end - spans[i].start)
-    }
-    loader.fetch_cursor = cur
-    loader.batch_counter = bidx
+    for sp in spans { sizes.push(sp.end - sp.start) }
     loader.buffer = move prepared
     loader.buf_sizes = move sizes
 }
@@ -1679,17 +1699,10 @@ pub fn PrefetchDataLoader.next_batch(
     }
     if loader.buf_pos >= loader.buffer.len() { return .None }
     let idx = loader.buf_pos
-    match loader.buffer[idx] {
-        .Some(.Err(e)) => fail e
-        .None => fail .IncompatibleShapes
-        .Some(.Ok(_)) => {}
-    }
+    let batch = dx_take_prepared(mut loader.buffer, idx)?
     loader.buf_pos += 1
     loader.consumed_cursor += loader.buf_sizes[idx]
-    match move loader.buffer[idx].take() {
-        .Some(.Ok(pair)) => .Some(move pair)
-        _ => fail .IncompatibleShapes
-    }
+    .Some(move batch)
 }
 
 /// Resets the loader with `rng` and materializes all transformed batches for one epoch.
