@@ -1,8 +1,6 @@
 /// Shared recurrent options (`RnnActivation`, `RnnOptions`, `RecurrentOptions`) and sequence-unrolling helpers.
 namespace heme
 
-namespace heme
-
 /// Pointwise nonlinearity for `RNNCell` and `RNN`.
 @derive(Copy, Eq, Show)
 pub enum RnnActivation {
@@ -35,6 +33,18 @@ pub struct RecurrentOptions {
     pub use_scan: bool = false
 }
 
+// Sizes and layout shared by the unrolled, packed and scanned runs of `RNN`, `GRU` and `LSTM`.
+// `widths` holds the hidden-state width and the LSTM cell-state width (0 for `RNN` and `GRU`);
+// states travel as `[hidden, cell]` pairs whose second node is ignored when there is no cell state.
+@derive(Copy)
+priv struct RecurrentPlan {
+    input_dim: u64
+    widths: [u64; 2]
+    layers: u64
+    dirs: u64
+    batch_first: bool
+}
+
 // Standard uniform recurrent weight initialization `U(-1/sqrt(hidden), 1/sqrt(hidden))`.
 priv fn rnn_uniform_weight(
     shape: [u64],
@@ -52,20 +62,37 @@ priv fn cw_validate_rnn_dropout(dropout: f32) fails { Error } {
     }
 }
 
-priv fn cw_build_rnn_dropouts(
+// Builds the forward and (when bidirectional) reverse cells layer by layer, then the dropouts between
+// layers. `width` is the feature size one direction passes on.
+priv fn cw_build_rnn_stack<C>(
     mut g: Graph,
+    input_size: u64,
+    width: u64,
     num_layers: u64,
+    bidirectional: bool,
     dropout: f32,
     mut rng: std.rand.Rng,
-) -> Vec<Dropout> fails { Error } {
-    let out: Vec<Dropout> = []
+    make_cell: (mut Graph, u64, mut std.rand.Rng) -> C fails E,
+) -> (Vec<C>, Vec<C>, Vec<Dropout>) fails { Error, E } {
+    if input_size == 0 || width == 0 || num_layers == 0 { fail .InvalidHyperparameter }
+    cw_validate_rnn_dropout(dropout)?
+    let dirs: u64 = if bidirectional { 2 } else { 1 }
+    if width > std.u64.MAX / dirs { fail .InvalidHyperparameter }
+    let cells: Vec<C> = Vec.with_capacity(num_layers)
+    let reverse_cells: Vec<C> = if bidirectional { Vec.with_capacity(num_layers) } else { [] }
+    for l in 0..num_layers {
+        let in_dim = if l == 0 { input_size } else { width * dirs }
+        cells.push(make_cell(mut g, in_dim, mut rng)?)
+        if bidirectional { reverse_cells.push(make_cell(mut g, in_dim, mut rng)?) }
+    }
+    let dropouts: Vec<Dropout> = []
     if dropout > 0.0 && num_layers > 1 {
-        out.reserve(num_layers - 1)
+        dropouts.reserve(num_layers - 1)
         for _ in 0..num_layers - 1 {
-            out.push(Dropout.new(mut g, dropout, rng.below(0x0100_0000u64))?)
+            dropouts.push(Dropout.new(mut g, dropout, rng.below(0x0100_0000u64))?)
         }
     }
-    out
+    (move cells, move reverse_cells, move dropouts)
 }
 
 priv fn rnn_validate_step_pair(
@@ -95,20 +122,43 @@ priv fn cw_rnn_validate_sequence(
     if batch_first { (shape[0], shape[1]) } else { (shape[1], shape[0]) }
 }
 
-priv fn rnn_validate_hidden_stack(
+priv fn cw_rnn_validate_initial(
     g: Graph,
-    h0: Node,
-    num_states: u64,
+    plan: RecurrentPlan,
+    initial: [Option<Node>; 2],
     batch: u64,
-    hidden_dim: u64,
 ) fails { Error } {
-    let shape = g.shape(h0)?
-    if shape.len() != 3
-        || shape[0] != num_states
-        || shape[1] != batch
-        || shape[2] != hidden_dim {
-        fail .IncompatibleShapes
+    for s in 0..2 {
+        if initial[s] is .Some(h0) {
+            let shape = g.shape(h0)?
+            if !shape.eq([plan.layers * plan.dirs, batch, plan.widths[s]]) { fail .IncompatibleShapes }
+        }
     }
+}
+
+// `[hidden, cell]` start state of layer-direction `slot`: its slice of `initial`, or zeros.
+priv fn cw_rnn_start_state(
+    mut g: Graph,
+    plan: RecurrentPlan,
+    initial: [Option<Node>; 2],
+    slot: u64,
+    batch: u64,
+) -> [Node; 2] fails { Error } {
+    let hidden = rnn_layer_init(mut g, initial[0], slot, batch, plan.widths[0])?
+    if plan.widths[1] == 0 { return [hidden, hidden] }
+    [hidden, rnn_layer_init(mut g, initial[1], slot, batch, plan.widths[1])?]
+}
+
+// Stacks `finals`: every layer-direction's last hidden state, followed by the cell states if any.
+priv fn cw_rnn_stack_finals(
+    mut g: Graph,
+    plan: RecurrentPlan,
+    finals: [Node],
+) -> [Node; 2] fails { Error } {
+    let slots = plan.layers * plan.dirs
+    let hidden = g.stack(finals[0..slots], 0)?
+    if plan.widths[1] == 0 { return [hidden, hidden] }
+    [hidden, g.stack(finals[slots..2 * slots], 0)?]
 }
 
 priv fn rnn_layer_init(
@@ -143,6 +193,10 @@ priv fn cw_rnn_split_steps(
     steps
 }
 
+priv fn cw_rnn_mask_dims(batch: u64, seq_len: u64, batch_first: bool) -> [u64; 2] {
+    if batch_first { [batch, seq_len] } else { [seq_len, batch] }
+}
+
 priv fn cw_rnn_build_length_mask(
     mut g: Graph,
     lengths: [u64],
@@ -156,17 +210,17 @@ priv fn cw_rnn_build_length_mask(
         if len > seq_len { fail .OutOfBounds { axis: seq_axis, index: len } }
     }
     let vals = Vec.filled(batch * seq_len, 0.0f32)
+    // The batch-first loop is separate because its contiguous fill vectorizes.
     if batch_first {
         for b in 0..batch {
             for t in 0..lengths[b] { vals[b * seq_len + t] = 1.0 }
         }
-        g.constant(Tensor.from_vec([batch, seq_len], move vals)?)
     } else {
         for b in 0..batch {
             for t in 0..lengths[b] { vals[t * batch + b] = 1.0 }
         }
-        g.constant(Tensor.from_vec([seq_len, batch], move vals)?)
     }
+    g.constant(Tensor.from_vec(cw_rnn_mask_dims(batch, seq_len, batch_first), move vals)?)
 }
 
 priv fn cw_rnn_split_mask(
@@ -177,11 +231,7 @@ priv fn cw_rnn_split_mask(
     batch_first: bool,
 ) -> Vec<Node> fails { Error } {
     let ms = g.shape(mask)?
-    if batch_first {
-        if !ms.eq([batch, seq_len]) { fail .IncompatibleShapes }
-    } else {
-        if !ms.eq([seq_len, batch]) { fail .IncompatibleShapes }
-    }
+    if !ms.eq(cw_rnn_mask_dims(batch, seq_len, batch_first)) { fail .IncompatibleShapes }
     let step_axis: u64 = if batch_first { 1 } else { 0 }
     let zero = g.scalar(0.0)
     let out: Vec<Node> = Vec.with_capacity(seq_len)
@@ -221,14 +271,20 @@ priv fn cw_gated_cell_rel_params(
     out
 }
 
-priv fn cw_append_bi_layer_params(
-    mut out: Vec<(str, Node)>,
-    layer_idx: u64,
-    fwd: [(str, Node)],
-    rev: [(str, Node)],
-) {
-    for p in fwd { out.push(("layer$layer_idx.${p.0}", p.1)) }
-    for p in rev { out.push(("layer${layer_idx}_reverse.${p.0}", p.1)) }
+// Names every cell's parameters `layer<l>.*` and `layer<l>_reverse.*`; `cell_params` takes the layer
+// index and whether the reverse cell is meant.
+priv fn cw_stack_rel_params(
+    plan: RecurrentPlan,
+    cell_params: (u64, bool) -> Vec<(str, Node)>,
+) -> Vec<(str, Node)> {
+    let out: Vec<(str, Node)> = []
+    for l in 0..plan.layers {
+        for p in cell_params(l, false) { out.push(("layer$l.${p.0}", p.1)) }
+        if plan.dirs == 2 {
+            for p in cell_params(l, true) { out.push(("layer${l}_reverse.${p.0}", p.1)) }
+        }
+    }
+    out
 }
 
 priv fn cw_rnn_prepare_inputs(
@@ -297,58 +353,59 @@ priv fn cw_rnn_finish_layer(
     next_inputs
 }
 
-priv fn cw_rnn_single_run(
+// Unrolls a stacked recurrent module over `x`, returning the outputs and the `[hidden, cell]` finals.
+// `step_cell` takes the layer index, whether the reverse cell is meant, the step input and the state.
+priv fn cw_rnn_unroll(
     mut g: Graph,
+    plan: RecurrentPlan,
     x: Node,
-    input_dim: u64,
-    hidden_dim: u64,
-    num_layers: u64,
-    bidirectional: bool,
-    batch_first: bool,
-    dropouts: [Dropout],
-    initial_hidden: Option<Node>,
+    initial: [Option<Node>; 2],
     step_masks: Option<Vec<Node>>,
-    step_cell: (mut Graph, u64, bool, Node, Node) -> Node fails E,
-) -> (Node, Node) fails { Error, E } {
-    let (batch, seq_len) = cw_rnn_validate_sequence(g, x, input_dim, batch_first)?
-    let dirs: u64 = if bidirectional { 2 } else { 1 }
-    let out_dim = hidden_dim * dirs
-    if initial_hidden is .Some(h0) {
-        rnn_validate_hidden_stack(g, h0, num_layers * dirs, batch, hidden_dim)?
-    }
+    dropouts: [Dropout],
+    step_cell: (mut Graph, u64, bool, Node, [Node; 2]) -> [Node; 2] fails E,
+) -> (Node, [Node; 2]) fails { Error, E } {
+    let (batch, seq_len) = cw_rnn_validate_sequence(g, x, plan.input_dim, plan.batch_first)?
+    cw_rnn_validate_initial(g, plan, initial, batch)?
+    let has_cell_state = plan.widths[1] > 0
     let step_inputs = cw_rnn_prepare_inputs(
-        mut g, x, batch, seq_len, input_dim, batch_first, step_masks,
+        mut g, x, batch, seq_len, plan.input_dim, plan.batch_first, step_masks,
     )?
     let zero_h: Option<Node> = if step_masks.is_some() {
-        .Some(g.constant(Tensor.zeros([batch, hidden_dim])?))
+        .Some(g.constant(Tensor.zeros([batch, plan.widths[0]])?))
     } else {
         .None
     }
-    let final_hiddens: Vec<Node> = Vec.with_capacity(num_layers * dirs)
-    for l in 0..num_layers {
+    let slots = plan.layers * plan.dirs
+    let finals = Vec.filled(if has_cell_state { 2 * slots } else { slots }, x)
+    for l in 0..plan.layers {
         let fwd_outs: Vec<Node> = []
         let rev_outs: Vec<Node> = []
-        for dir in 0..dirs {
+        for dir in 0..plan.dirs {
             let reverse = dir == 1
-            let h = rnn_layer_init(mut g, initial_hidden, l * dirs + dir, batch, hidden_dim)?
-            let outs = Vec.filled(seq_len, h)
+            let slot = l * plan.dirs + dir
+            let state = cw_rnn_start_state(mut g, plan, initial, slot, batch)?
+            let outs = Vec.filled(seq_len, state[0])
             for step in 0..seq_len {
                 let t = if reverse { seq_len - 1 - step } else { step }
-                let h_cand = step_cell(mut g, l, reverse, step_inputs[t], h)?
-                let (h_next, out_t) = cw_rnn_mask_step(mut g, h_cand, h, step_masks, t, zero_h)?
-                h = h_next
+                let next = step_cell(mut g, l, reverse, step_inputs[t], state)?
+                let (h_next, out_t) = cw_rnn_mask_step(mut g, next[0], state[0], step_masks, t, zero_h)?
+                let c_next = next[1]
+                if has_cell_state && step_masks is .Some(masks) {
+                    c_next = g.select(masks[t], next[1], state[1])?
+                }
+                state = [h_next, c_next]
                 outs[t] = out_t
             }
-            final_hiddens.push(h)
+            finals[slot] = state[0]
+            if has_cell_state { finals[slots + slot] = state[1] }
             if reverse { rev_outs = move outs } else { fwd_outs = move outs }
         }
         step_inputs = cw_rnn_finish_layer(
-            mut g, move fwd_outs, rev_outs, bidirectional, l, num_layers,
-            dropouts, batch, seq_len, out_dim,
+            mut g, move fwd_outs, rev_outs, plan.dirs == 2, l, plan.layers,
+            dropouts, batch, seq_len, plan.widths[0] * plan.dirs,
         )?
     }
-    let stack_axis: u64 = if batch_first { 1 } else { 0 }
+    let stack_axis: u64 = if plan.batch_first { 1 } else { 0 }
     let outputs = g.stack(step_inputs, stack_axis)?
-    let final_hidden = g.stack(final_hiddens, 0)?
-    (outputs, final_hidden)
+    (outputs, cw_rnn_stack_finals(mut g, plan, finals)?)
 }

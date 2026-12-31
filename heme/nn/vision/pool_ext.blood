@@ -10,14 +10,26 @@ pub struct PoolExOptions {
     pub divisor_override: Option<u64> = .None
 }
 
-priv fn vpool_ceil_axis(
+// One pooled axis: its window plus the output length and the extra right padding `ceil_mode` adds.
+@derive(Copy)
+priv struct PoolAxis {
+    in_len: u64
+    kernel: u64
+    stride: u64
+    padding: u64
+    dilation: u64
+    out_len: u64
+    extra: u64
+}
+
+priv fn vpool_axis(
     in_len: u64,
     kernel: u64,
     stride: u64,
     padding: u64,
     dilation: u64,
     ceil_mode: bool,
-) -> (u64, u64) fails { Error } {
+) -> PoolAxis fails { Error } {
     if in_len == 0 || kernel == 0 || stride == 0 || dilation == 0 {
         fail .InvalidHyperparameter
     }
@@ -25,7 +37,8 @@ priv fn vpool_ceil_axis(
     let padded = in_len + 2 * padding
     if !ceil_mode {
         if padded < eff_k { fail .IncompatibleShapes }
-        return ((padded - eff_k) / stride + 1, 0)
+        let out_len = (padded - eff_k) / stride + 1
+        return PoolAxis { in_len, kernel, stride, padding, dilation, out_len, extra: 0 }
     }
     let out_len = if padded <= eff_k {
         1u64
@@ -37,8 +50,172 @@ priv fn vpool_ceil_axis(
         out_len -= 1
     }
     let needed = (out_len - 1) * stride + eff_k
-    let extra_right = if needed > padded { needed - padded } else { 0 }
-    (out_len, extra_right)
+    let extra = if needed > padded { needed - padded } else { 0 }
+    PoolAxis { in_len, kernel, stride, padding, dilation, out_len, extra }
+}
+
+// Depth axis that turns a 3D pool into a 2D one.
+priv const POOL_UNIT_AXIS: PoolAxis = PoolAxis {
+    in_len: 1, kernel: 1, stride: 1, padding: 0, dilation: 1, out_len: 1, extra: 0,
+}
+
+priv fn PoolAxis.pads(a: PoolAxis) -> (u64, u64) { (a.padding, a.padding + a.extra) }
+
+// Number of kernel taps of window `o` that hit an input (or, optionally, the explicit padding).
+priv fn PoolAxis.valid_taps(a: PoolAxis, o: u64, count_include_pad: bool) -> u64 {
+    let valid: u64 = 0
+    for t in 0..a.kernel {
+        let r = o * a.stride + t * a.dilation
+        let counted = if count_include_pad {
+            r < a.in_len + 2 * a.padding
+        } else {
+            r >= a.padding && r < a.in_len + a.padding
+        }
+        if counted { valid += 1 }
+    }
+    valid
+}
+
+// Input coordinate read by tap `t` of window `o`, clamped into range for padded taps.
+priv fn PoolAxis.source(a: PoolAxis, o: u64, t: u64) -> u64 {
+    let r = (o * a.stride + t * a.dilation).to_i64() - a.padding.to_i64()
+    std.num.clamp(r, 0, (a.in_len - 1).to_i64()).to_u64()
+}
+
+priv fn vpool_pad(mut g: Graph, x: Node, pads: [(u64, u64)], fill: f32) -> Node fails { Error } {
+    for p in pads {
+        if p.1 > 0 { return g.pad(x, pads, .Constant(fill))? }
+    }
+    x
+}
+
+// Pads and unfolds NHWC `x` into `[N, H_out, W_out, kh * kw, C]` windows.
+priv fn vpool_windows2d(
+    mut g: Graph,
+    x: Node,
+    shape: [u64],
+    h: PoolAxis,
+    w: PoolAxis,
+    fill: f32,
+) -> Node fails { Error } {
+    let xp = vpool_pad(mut g, x, [(0, 0), h.pads(), w.pads(), (0, 0)], fill)?
+    let win = Window.asymmetric(
+        h.kernel, w.kernel, h.stride, w.stride, 0, 0, h.dilation, w.dilation,
+    )?
+    let patches = g.unfold(xp, win)?
+    g.reshape(patches, [shape[0], h.out_len, w.out_len, h.kernel * w.kernel, shape[3]])?
+}
+
+// Pads and unfolds NDHWC `x` into `[N, D_out, H_out, W_out, kd * kh * kw, C]` windows.
+priv fn vpool_windows3d(
+    mut g: Graph,
+    x: Node,
+    shape: [u64],
+    d: PoolAxis,
+    h: PoolAxis,
+    w: PoolAxis,
+    fill: f32,
+) -> Node fails { Error } {
+    let xp = vpool_pad(mut g, x, [(0, 0), d.pads(), h.pads(), w.pads(), (0, 0)], fill)?
+    let win3d = Window3d {
+        depth: d.kernel.to_u32(),
+        height: h.kernel.to_u32(),
+        width: w.kernel.to_u32(),
+        stride_d: d.stride.to_u32(),
+        stride_h: h.stride.to_u32(),
+        stride_w: w.stride.to_u32(),
+        padding_d: 0,
+        padding_h: 0,
+        padding_w: 0,
+        dilation_d: d.dilation.to_u32(),
+        dilation_h: h.dilation.to_u32(),
+        dilation_w: w.dilation.to_u32(),
+    }
+    let patches = g.unfold3d(xp, win3d)?
+    let k_vol = d.kernel * h.kernel * w.kernel
+    g.reshape(patches, [shape[0], d.out_len, h.out_len, w.out_len, k_vol, shape[4]])?
+}
+
+// Averages `windows` over their tap axis; `out_shape` is the pooled shape and `count_shape` the
+// same shape with unit batch and channel axes.
+priv fn vpool_average(
+    mut g: Graph,
+    windows: Node,
+    out_shape: [u64],
+    count_shape: [u64],
+    d: PoolAxis,
+    h: PoolAxis,
+    w: PoolAxis,
+    options: PoolExOptions,
+) -> Node fails { Error } {
+    let sums = g.reshape(g.sum_axis(windows, out_shape.len() - 1)?, out_shape)?
+    if options.divisor_override is .Some(div) {
+        return g.mul(sums, g.scalar(1.0 / div.to_f32()))?
+    }
+    if options.count_include_pad && d.extra == 0 && h.extra == 0 && w.extra == 0 {
+        let taps = d.kernel * h.kernel * w.kernel
+        return g.mul(sums, g.scalar(1.0 / taps.to_f32()))?
+    }
+    // Compute exact per-window valid element count (excluding padded regions, or only extra ceil_mode padding).
+    let counts = Vec.filled(d.out_len * h.out_len * w.out_len, 0.0f32)
+    for od in 0..d.out_len {
+        let valid_d = d.valid_taps(od, options.count_include_pad)
+        for oh in 0..h.out_len {
+            let valid_dh = valid_d * h.valid_taps(oh, options.count_include_pad)
+            for ow in 0..w.out_len {
+                let valid = valid_dh * w.valid_taps(ow, options.count_include_pad)
+                counts[(od * h.out_len + oh) * w.out_len + ow] =
+                    if valid > 0 { 1.0 / valid.to_f32() } else { 0.0 }
+            }
+        }
+    }
+    let inv_cnt = g.constant(Tensor.from_vec(count_shape, move counts)?)
+    g.mul(sums, inv_cnt)?
+}
+
+// Maximum of `windows` over their tap axis, with the flattened input position of each maximum.
+priv fn vpool_max_indices(
+    mut g: Graph,
+    windows: Node,
+    out_shape: [u64],
+    d: PoolAxis,
+    h: PoolAxis,
+    w: PoolAxis,
+) -> (Node, Node) fails { Error } {
+    let axis = out_shape.len() - 1
+    let vals = g.reshape(g.max_axis(windows, axis)?, out_shape)?
+    let local_arg = g.argmax(windows, axis)?
+
+    // Map each window's local tap index to its flattened input spatial index.
+    let taps = d.kernel * h.kernel * w.kernel
+    let lut = Vec.filled(d.out_len * h.out_len * w.out_len * taps, 0.0f32)
+    for od in 0..d.out_len {
+        for td in 0..d.kernel {
+            let id = d.source(od, td)
+            for oh in 0..h.out_len {
+                for th in 0..h.kernel {
+                    let row = (id * h.in_len + h.source(oh, th)) * w.in_len
+                    let base = (od * h.out_len + oh) * w.out_len * taps + (td * h.kernel + th) * w.kernel
+                    for ow in 0..w.out_len {
+                        for tw in 0..w.kernel {
+                            lut[base + ow * taps + tw] = (row + w.source(ow, tw)).to_f32()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Shape of `windows`: the pooled shape with the taps inserted before the channels.
+    let full_shape: [u64; 6] = [taps; 6]
+    for i in 0..axis { full_shape[i] = out_shape[i] }
+    full_shape[axis + 1] = out_shape[axis]
+    let lut_shape = full_shape
+    lut_shape[0] = 1
+    lut_shape[axis + 1] = 1
+    let lut_node = g.constant(Tensor.from_vec(lut_shape[0..axis + 2], move lut)?)
+    let lut_b = g.broadcast_to(lut_node, full_shape[0..axis + 2])?
+    let global_idx = g.reshape(g.gather(lut_b, local_arg, axis)?, out_shape)?
+    (vals, global_idx)
 }
 
 // --- Extended AvgPool1d / 2d / 3d (count_include_pad, ceil_mode, divisor_override) ---
@@ -52,71 +229,19 @@ pub fn Graph.avg_pool2d_ex(
 ) -> Node fails { Error } {
     let shape = g.shape(x)?.to_vec()
     if shape.len() != 4 { fail .RankMismatch { expected: 4, actual: shape.len() } }
-    if options.divisor_override is .Some(d) {
-        if d == 0 { fail .InvalidHyperparameter }
-    }
-    let n = shape[0]
-    let in_h = shape[1]
-    let in_w = shape[2]
-    let c = shape[3]
-    let kh = window.height
-    let kw = window.width
-    let sh = window.stride
-    let sw = window.effective_stride_w()
-    let ph = window.padding_h()
-    let pw = window.effective_padding_w()
-    let dh = window.effective_dilation_h()
-    let dw = window.effective_dilation_w()
-    let (out_h, extra_h) = vpool_ceil_axis(in_h, kh, sh, ph, dh, options.ceil_mode)?
-    let (out_w, extra_w) = vpool_ceil_axis(in_w, kw, sw, pw, dw, options.ceil_mode)?
-
-    let xp = if ph > 0 || pw > 0 || extra_h > 0 || extra_w > 0 {
-        g.pad(x, [(0, 0), (ph, ph + extra_h), (pw, pw + extra_w), (0, 0)], .Constant(0.0))?
-    } else {
-        x
-    }
-    let unpadded_win = Window.asymmetric(kh, kw, sh, sw, 0, 0, dh, dw)?
-    let patches = g.unfold(xp, unpadded_win)?
-    let k_area = kh * kw
-    let flat_win = g.reshape(patches, [n, out_h, out_w, k_area, c])?
-    let sums = g.reshape(g.sum_axis(flat_win, 3)?, [n, out_h, out_w, c])?
-
-    if options.divisor_override is .Some(div) {
-        return g.mul(sums, g.scalar(1.0 / div.to_f32()))?
-    }
-    if options.count_include_pad && extra_h == 0 && extra_w == 0 {
-        return g.mul(sums, g.scalar(1.0 / k_area.to_f32()))?
-    }
-    // Compute exact per-window valid element count (excluding padded regions, or only extra ceil_mode padding).
-    let counts = Vec.filled(out_h * out_w, 0.0f32)
-    for oh in 0..out_h {
-        let h_start = oh * sh
-        for ow in 0..out_w {
-            let w_start = ow * sw
-            let valid: u64 = 0
-            for th in 0..kh {
-                let rh = h_start + th * dh
-                let in_h_ok = if options.count_include_pad {
-                    rh < in_h + 2 * ph
-                } else {
-                    rh >= ph && rh < in_h + ph
-                }
-                if !in_h_ok { continue }
-                for tw in 0..kw {
-                    let rw = w_start + tw * dw
-                    let in_w_ok = if options.count_include_pad {
-                        rw < in_w + 2 * pw
-                    } else {
-                        rw >= pw && rw < in_w + pw
-                    }
-                    if in_w_ok { valid += 1 }
-                }
-            }
-            counts[oh * out_w + ow] = if valid > 0 { 1.0 / valid.to_f32() } else { 0.0 }
-        }
-    }
-    let inv_cnt = g.constant(Tensor.from_vec([1, out_h, out_w, 1], move counts)?)
-    g.mul(sums, inv_cnt)?
+    if options.divisor_override is .Some(0) { fail .InvalidHyperparameter }
+    let h = vpool_axis(
+        shape[1], window.height, window.stride, window.padding_h(), window.effective_dilation_h(), options.ceil_mode,
+    )?
+    let w = vpool_axis(
+        shape[2], window.width, window.effective_stride_w(), window.effective_padding_w(),
+        window.effective_dilation_w(), options.ceil_mode,
+    )?
+    let windows = vpool_windows2d(mut g, x, shape, h, w, 0.0)?
+    vpool_average(
+        mut g, windows, [shape[0], h.out_len, w.out_len, shape[3]], [1, h.out_len, w.out_len, 1],
+        POOL_UNIT_AXIS, h, w, options,
+    )?
 }
 
 /// Differentiable NLC 1D average pooling supporting `count_include_pad`, `ceil_mode`, and `divisor_override`.
@@ -148,106 +273,24 @@ pub fn Graph.avg_pool3d_ex(
 ) -> Node fails { Error } {
     let shape = g.shape(x)?.to_vec()
     if shape.len() != 5 { fail .RankMismatch { expected: 5, actual: shape.len() } }
-    if options.divisor_override is .Some(d) {
-        if d == 0 { fail .InvalidHyperparameter }
-    }
-    let n = shape[0]
-    let in_d = shape[1]
-    let in_h = shape[2]
-    let in_w = shape[3]
-    let c = shape[4]
-    let kd = kernel[0]
-    let kh = kernel[1]
-    let kw = kernel[2]
-    let sd = pool_opts.stride_d.to_u64()
-    let sh = pool_opts.stride_h.to_u64()
-    let sw = pool_opts.stride_w.to_u64()
-    let pd = pool_opts.padding_d.to_u64()
-    let ph = pool_opts.padding_h.to_u64()
-    let pw = pool_opts.padding_w.to_u64()
-    let dd = pool_opts.dilation_d.to_u64()
-    let dh = pool_opts.dilation_h.to_u64()
-    let dw = pool_opts.dilation_w.to_u64()
-    let (out_d, extra_d) = vpool_ceil_axis(in_d, kd, sd, pd, dd, options.ceil_mode)?
-    let (out_h, extra_h) = vpool_ceil_axis(in_h, kh, sh, ph, dh, options.ceil_mode)?
-    let (out_w, extra_w) = vpool_ceil_axis(in_w, kw, sw, pw, dw, options.ceil_mode)?
-
-    let xp = if pd > 0 || ph > 0 || pw > 0 || extra_d > 0 || extra_h > 0 || extra_w > 0 {
-        g.pad(
-            x,
-            [(0, 0), (pd, pd + extra_d), (ph, ph + extra_h), (pw, pw + extra_w), (0, 0)],
-            .Constant(0.0),
-        )?
-    } else {
-        x
-    }
-    let win3d = Window3d {
-        depth: kd.to_u32(),
-        height: kh.to_u32(),
-        width: kw.to_u32(),
-        stride_d: sd.to_u32(),
-        stride_h: sh.to_u32(),
-        stride_w: sw.to_u32(),
-        padding_d: 0,
-        padding_h: 0,
-        padding_w: 0,
-        dilation_d: dd.to_u32(),
-        dilation_h: dh.to_u32(),
-        dilation_w: dw.to_u32(),
-    }
-    let patches = g.unfold3d(xp, win3d)?
-    let k_vol = kd * kh * kw
-    let flat = g.reshape(patches, [n, out_d, out_h, out_w, k_vol, c])?
-    let sums = g.reshape(g.sum_axis(flat, 4)?, [n, out_d, out_h, out_w, c])?
-
-    if options.divisor_override is .Some(div) {
-        return g.mul(sums, g.scalar(1.0 / div.to_f32()))?
-    }
-    if options.count_include_pad && extra_d == 0 && extra_h == 0 && extra_w == 0 {
-        return g.mul(sums, g.scalar(1.0 / k_vol.to_f32()))?
-    }
-    let counts = Vec.filled(out_d * out_h * out_w, 0.0f32)
-    for od in 0..out_d {
-        let d_start = od * sd
-        let valid_d: u64 = 0
-        for td in 0..kd {
-            let rd = d_start + td * dd
-            if options.count_include_pad {
-                if rd < in_d + 2 * pd { valid_d += 1 }
-            } else if rd >= pd && rd < in_d + pd {
-                valid_d += 1
-            }
-        }
-        for oh in 0..out_h {
-            let h_start = oh * sh
-            let valid_h: u64 = 0
-            for th in 0..kh {
-                let rh = h_start + th * dh
-                if options.count_include_pad {
-                    if rh < in_h + 2 * ph { valid_h += 1 }
-                } else if rh >= ph && rh < in_h + ph {
-                    valid_h += 1
-                }
-            }
-            for ow in 0..out_w {
-                let w_start = ow * sw
-                let valid_w: u64 = 0
-                for tw in 0..kw {
-                    let rw = w_start + tw * dw
-                    if options.count_include_pad {
-                        if rw < in_w + 2 * pw { valid_w += 1 }
-                    } else if rw >= pw && rw < in_w + pw {
-                        valid_w += 1
-                    }
-                }
-                let valid = valid_d * valid_h * valid_w
-                counts[(od * out_h + oh) * out_w + ow] =
-                    if valid > 0 { 1.0 / valid.to_f32() } else { 0.0 }
-            }
-        }
-    }
-    let inv_cnt = g.constant(Tensor.from_vec([1, out_d, out_h, out_w, 1], move counts)?)
-    g.mul(sums, inv_cnt)?
+    if options.divisor_override is .Some(0) { fail .InvalidHyperparameter }
+    let d = vpool_axis(
+        shape[1], kernel[0], pool_opts.stride_d.to_u64(), pool_opts.padding_d.to_u64(),
+        pool_opts.dilation_d.to_u64(), options.ceil_mode,
+    )?
+    let h = vpool_axis(
+        shape[2], kernel[1], pool_opts.stride_h.to_u64(), pool_opts.padding_h.to_u64(),
+        pool_opts.dilation_h.to_u64(), options.ceil_mode,
+    )?
+    let w = vpool_axis(
+        shape[3], kernel[2], pool_opts.stride_w.to_u64(), pool_opts.padding_w.to_u64(),
+        pool_opts.dilation_w.to_u64(), options.ceil_mode,
+    )?
+    let windows = vpool_windows3d(mut g, x, shape, d, h, w, 0.0)?
+    vpool_average(
+        mut g, windows, [shape[0], d.out_len, h.out_len, w.out_len, shape[4]],
+        [1, d.out_len, h.out_len, w.out_len, 1], d, h, w, options,
+    )?
 }
 
 // --- MaxPool with return_indices & ceil_mode + MaxUnpool1d/2d/3d ---
@@ -263,58 +306,20 @@ pub fn Graph.max_pool2d_with_indices(
 ) -> (Node, Node) fails { Error } {
     let shape = g.shape(x)?.to_vec()
     if shape.len() != 4 { fail .RankMismatch { expected: 4, actual: shape.len() } }
-    let n = shape[0]
-    let in_h = shape[1]
-    let in_w = shape[2]
-    let c = shape[3]
-    let kh = window.height
-    let kw = window.width
-    let sh = window.stride
-    let sw = window.effective_stride_w()
-    let ph = window.padding_h()
-    let pw = window.effective_padding_w()
-    let dh = window.effective_dilation_h()
-    let dw = window.effective_dilation_w()
-    if ph > kh / 2 || pw > kw / 2 { fail .InvalidHyperparameter }
-    let (out_h, extra_h) = vpool_ceil_axis(in_h, kh, sh, ph, dh, ceil_mode)?
-    let (out_w, extra_w) = vpool_ceil_axis(in_w, kw, sw, pw, dw, ceil_mode)?
-
-    let xp = if ph > 0 || pw > 0 || extra_h > 0 || extra_w > 0 {
-        g.pad(
-            x,
-            [(0, 0), (ph, ph + extra_h), (pw, pw + extra_w), (0, 0)],
-            .Constant(std.f32.NEG_INFINITY),
-        )?
-    } else {
-        x
+    if window.padding_h() > window.height / 2 || window.effective_padding_w() > window.width / 2 {
+        fail .InvalidHyperparameter
     }
-    let unpadded = Window.asymmetric(kh, kw, sh, sw, 0, 0, dh, dw)?
-    let patches = g.unfold(xp, unpadded)?
-    let k_area = kh * kw
-    let flat = g.reshape(patches, [n, out_h, out_w, k_area, c])?
-    let vals = g.reshape(g.max_axis(flat, 3)?, [n, out_h, out_w, c])?
-    let local_arg = g.argmax(flat, 3)?
-
-    // Map local kernel index `[0..kh*kw)` to flattened input spatial index `ih * in_w + iw`.
-    let lut = Vec.filled(out_h * out_w * k_area, 0.0f32)
-    for oh in 0..out_h {
-        for ow in 0..out_w {
-            let base = (oh * out_w + ow) * k_area
-            for th in 0..kh {
-                let rh = (oh * sh + th * dh).to_i64() - ph.to_i64()
-                let ch_clamped = std.num.clamp(rh, 0, (in_h - 1).to_i64()).to_u64()
-                for tw in 0..kw {
-                    let rw = (ow * sw + tw * dw).to_i64() - pw.to_i64()
-                    let cw_clamped = std.num.clamp(rw, 0, (in_w - 1).to_i64()).to_u64()
-                    lut[base + th * kw + tw] = (ch_clamped * in_w + cw_clamped).to_f32()
-                }
-            }
-        }
-    }
-    let lut_node = g.constant(Tensor.from_vec([1, out_h, out_w, k_area, 1], move lut)?)
-    let lut_b = g.broadcast_to(lut_node, [n, out_h, out_w, k_area, c])?
-    let global_idx = g.reshape(g.gather(lut_b, local_arg, 3)?, [n, out_h, out_w, c])?
-    (vals, global_idx)
+    let h = vpool_axis(
+        shape[1], window.height, window.stride, window.padding_h(), window.effective_dilation_h(), ceil_mode,
+    )?
+    let w = vpool_axis(
+        shape[2], window.width, window.effective_stride_w(), window.effective_padding_w(),
+        window.effective_dilation_w(), ceil_mode,
+    )?
+    let windows = vpool_windows2d(mut g, x, shape, h, w, std.f32.NEG_INFINITY)?
+    vpool_max_indices(
+        mut g, windows, [shape[0], h.out_len, w.out_len, shape[3]], POOL_UNIT_AXIS, h, w,
+    )?
 }
 
 /// Differentiable NLC 1D max pooling returning `(values, indices)` with optional `ceil_mode`.
@@ -346,83 +351,27 @@ pub fn Graph.max_pool3d_with_indices(
 ) -> (Node, Node) fails { Error } {
     let shape = g.shape(x)?.to_vec()
     if shape.len() != 5 { fail .RankMismatch { expected: 5, actual: shape.len() } }
-    let n = shape[0]
-    let in_d = shape[1]
-    let in_h = shape[2]
-    let in_w = shape[3]
-    let c = shape[4]
-    let kd = kernel[0]
-    let kh = kernel[1]
-    let kw = kernel[2]
-    let sd = pool_opts.stride_d.to_u64()
-    let sh = pool_opts.stride_h.to_u64()
-    let sw = pool_opts.stride_w.to_u64()
-    let pd = pool_opts.padding_d.to_u64()
-    let ph = pool_opts.padding_h.to_u64()
-    let pw = pool_opts.padding_w.to_u64()
-    let dd = pool_opts.dilation_d.to_u64()
-    let dh = pool_opts.dilation_h.to_u64()
-    let dw = pool_opts.dilation_w.to_u64()
-    if pd > kd / 2 || ph > kh / 2 || pw > kw / 2 { fail .InvalidHyperparameter }
-    let (out_d, extra_d) = vpool_ceil_axis(in_d, kd, sd, pd, dd, ceil_mode)?
-    let (out_h, extra_h) = vpool_ceil_axis(in_h, kh, sh, ph, dh, ceil_mode)?
-    let (out_w, extra_w) = vpool_ceil_axis(in_w, kw, sw, pw, dw, ceil_mode)?
-
-    let xp = if pd > 0 || ph > 0 || pw > 0 || extra_d > 0 || extra_h > 0 || extra_w > 0 {
-        g.pad(
-            x,
-            [(0, 0), (pd, pd + extra_d), (ph, ph + extra_h), (pw, pw + extra_w), (0, 0)],
-            .Constant(std.f32.NEG_INFINITY),
-        )?
-    } else {
-        x
+    if pool_opts.padding_d.to_u64() > kernel[0] / 2
+        || pool_opts.padding_h.to_u64() > kernel[1] / 2
+        || pool_opts.padding_w.to_u64() > kernel[2] / 2 {
+        fail .InvalidHyperparameter
     }
-    let win3d = Window3d {
-        depth: kd.to_u32(),
-        height: kh.to_u32(),
-        width: kw.to_u32(),
-        stride_d: sd.to_u32(),
-        stride_h: sh.to_u32(),
-        stride_w: sw.to_u32(),
-        padding_d: 0,
-        padding_h: 0,
-        padding_w: 0,
-        dilation_d: dd.to_u32(),
-        dilation_h: dh.to_u32(),
-        dilation_w: dw.to_u32(),
-    }
-    let patches = g.unfold3d(xp, win3d)?
-    let k_vol = kd * kh * kw
-    let flat = g.reshape(patches, [n, out_d, out_h, out_w, k_vol, c])?
-    let vals = g.reshape(g.max_axis(flat, 4)?, [n, out_d, out_h, out_w, c])?
-    let local_arg = g.argmax(flat, 4)?
-
-    let lut = Vec.filled(out_d * out_h * out_w * k_vol, 0.0f32)
-    for od in 0..out_d {
-        for oh in 0..out_h {
-            for ow in 0..out_w {
-                let base = ((od * out_h + oh) * out_w + ow) * k_vol
-                for td in 0..kd {
-                    let rd = (od * sd + td * dd).to_i64() - pd.to_i64()
-                    let cd = std.num.clamp(rd, 0, (in_d - 1).to_i64()).to_u64()
-                    for th in 0..kh {
-                        let rh = (oh * sh + th * dh).to_i64() - ph.to_i64()
-                        let ch = std.num.clamp(rh, 0, (in_h - 1).to_i64()).to_u64()
-                        for tw in 0..kw {
-                            let rw = (ow * sw + tw * dw).to_i64() - pw.to_i64()
-                            let cw = std.num.clamp(rw, 0, (in_w - 1).to_i64()).to_u64()
-                            let flat_in = (cd * in_h + ch) * in_w + cw
-                            lut[base + (td * kh + th) * kw + tw] = flat_in.to_f32()
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let lut_node = g.constant(Tensor.from_vec([1, out_d, out_h, out_w, k_vol, 1], move lut)?)
-    let lut_b = g.broadcast_to(lut_node, [n, out_d, out_h, out_w, k_vol, c])?
-    let global_idx = g.reshape(g.gather(lut_b, local_arg, 4)?, [n, out_d, out_h, out_w, c])?
-    (vals, global_idx)
+    let d = vpool_axis(
+        shape[1], kernel[0], pool_opts.stride_d.to_u64(), pool_opts.padding_d.to_u64(),
+        pool_opts.dilation_d.to_u64(), ceil_mode,
+    )?
+    let h = vpool_axis(
+        shape[2], kernel[1], pool_opts.stride_h.to_u64(), pool_opts.padding_h.to_u64(),
+        pool_opts.dilation_h.to_u64(), ceil_mode,
+    )?
+    let w = vpool_axis(
+        shape[3], kernel[2], pool_opts.stride_w.to_u64(), pool_opts.padding_w.to_u64(),
+        pool_opts.dilation_w.to_u64(), ceil_mode,
+    )?
+    let windows = vpool_windows3d(mut g, x, shape, d, h, w, std.f32.NEG_INFINITY)?
+    vpool_max_indices(
+        mut g, windows, [shape[0], d.out_len, h.out_len, w.out_len, shape[4]], d, h, w,
+    )?
 }
 
 /// Differentiable NLC 1D max unpooling inverting `max_pool1d_with_indices`.
@@ -441,6 +390,35 @@ pub fn Graph.max_unpool1d(
     g.scatter_add(zeros, indices, x, 1)?
 }
 
+// Scatters pooled `x` back to spatial extents `size` through flattened spatial `indices`.
+priv fn vpool_unpool(
+    mut g: Graph,
+    x: Node,
+    indices: Node,
+    size: [u64],
+) -> Node fails { Error } {
+    let shape = g.shape(x)?.to_vec()
+    let last = size.len() + 1
+    if shape.len() != last + 1 || !shape.view_of().eq(g.shape(indices)?) { fail .IncompatibleShapes }
+    for s in size {
+        if s == 0 { fail .InvalidHyperparameter }
+    }
+    let n = shape[0]
+    let c = shape[last]
+    let in_area: u64 = 1
+    let out_area: u64 = 1
+    for i in 0..size.len() {
+        in_area *= shape[i + 1]
+        out_area *= size[i]
+        shape[i + 1] = size[i]
+    }
+    let x_flat = g.reshape(x, [n, in_area, c])?
+    let idx_flat = g.reshape(indices, [n, in_area, c])?
+    let zeros = g.constant(Tensor.zeros([n, out_area, c])?)
+    let scattered = g.scatter_add(zeros, idx_flat, x_flat, 1)?
+    g.reshape(scattered, shape)?
+}
+
 /// Differentiable NHWC 2D max unpooling inverting `max_pool2d_with_indices`.
 pub fn Graph.max_unpool2d(
     mut g: Graph,
@@ -449,18 +427,7 @@ pub fn Graph.max_unpool2d(
     output_h: u64,
     output_w: u64,
 ) -> Node fails { Error } {
-    let sh = g.shape(x)?.to_vec()
-    if sh.len() != 4 || !sh.view_of().eq(g.shape(indices)?) { fail .IncompatibleShapes }
-    if output_h == 0 || output_w == 0 { fail .InvalidHyperparameter }
-    let n = sh[0]
-    let in_hw = sh[1] * sh[2]
-    let c = sh[3]
-    let out_hw = output_h * output_w
-    let x_flat = g.reshape(x, [n, in_hw, c])?
-    let idx_flat = g.reshape(indices, [n, in_hw, c])?
-    let zeros = g.constant(Tensor.zeros([n, out_hw, c])?)
-    let scattered = g.scatter_add(zeros, idx_flat, x_flat, 1)?
-    g.reshape(scattered, [n, output_h, output_w, c])?
+    vpool_unpool(mut g, x, indices, [output_h, output_w])?
 }
 
 /// Differentiable NDHWC 3D max unpooling inverting `max_pool3d_with_indices`.
@@ -470,20 +437,7 @@ pub fn Graph.max_unpool3d(
     indices: Node,
     output_size: [u64; 3],
 ) -> Node fails { Error } {
-    let sh = g.shape(x)?.to_vec()
-    if sh.len() != 5 || !sh.view_of().eq(g.shape(indices)?) { fail .IncompatibleShapes }
-    if output_size[0] == 0 || output_size[1] == 0 || output_size[2] == 0 {
-        fail .InvalidHyperparameter
-    }
-    let n = sh[0]
-    let in_vol = sh[1] * sh[2] * sh[3]
-    let c = sh[4]
-    let out_vol = output_size[0] * output_size[1] * output_size[2]
-    let x_flat = g.reshape(x, [n, in_vol, c])?
-    let idx_flat = g.reshape(indices, [n, in_vol, c])?
-    let zeros = g.constant(Tensor.zeros([n, out_vol, c])?)
-    let scattered = g.scatter_add(zeros, idx_flat, x_flat, 1)?
-    g.reshape(scattered, [n, output_size[0], output_size[1], output_size[2], c])?
+    vpool_unpool(mut g, x, indices, output_size)?
 }
 
 /// NLC 1D max unpooling layer.
@@ -622,8 +576,7 @@ priv fn vpool_adaptive_axis_graph(
     out_len: u64,
     is_max: bool,
 ) -> Node fails { Error } {
-    let sh = g.shape(x)?.to_vec()
-    let in_len = sh[axis]
+    let in_len = g.shape(x)?[axis]
     if out_len == 0 { fail .InvalidHyperparameter }
     if in_len == out_len { return x }
     let bins: Vec<Node> = Vec.with_capacity(out_len)
@@ -631,8 +584,7 @@ priv fn vpool_adaptive_axis_graph(
         let start = (i * in_len) / out_len
         let end = ((i + 1) * in_len + out_len - 1) / out_len
         let sl = g.narrow(x, axis, start, end - start)?
-        let reduced = if is_max { g.max_axis(sl, axis)? } else { g.mean_axis(sl, axis)? }
-        bins.push(reduced)
+        bins.push(vision_pool_reduce(mut g, sl, axis, is_max)?)
     }
     g.concat(bins, axis)?
 }
@@ -787,20 +739,18 @@ pub fn Graph.lp_pool1d(
     stride: u64,
     ceil_mode: bool = false,
 ) -> Node fails { Error } {
-    if !norm_type.is_finite() || norm_type <= 0.0 || kernel_size == 0 || stride == 0 {
-        fail .InvalidHyperparameter
-    }
+    let _ = LPPool1d.new(norm_type, kernel_size, stride)?
     let sh = g.shape(x)?.to_vec()
     if sh.len() != 3 { fail .RankMismatch { expected: 3, actual: sh.len() } }
-    let (out_l, extra) = vpool_ceil_axis(sh[1], kernel_size, stride, 0, 1, ceil_mode)?
-    let xp = if extra > 0 { g.pad(x, [(0, 0), (0, extra), (0, 0)], .Constant(0.0))? } else { x }
-    let x4 = g.reshape(xp, [sh[0], 1, sh[1] + extra, sh[2]])?
+    let l = vpool_axis(sh[1], kernel_size, stride, 0, 1, ceil_mode)?
+    let xp = vpool_pad(mut g, x, [(0, 0), l.pads(), (0, 0)], 0.0)?
+    let x4 = g.reshape(xp, [sh[0], 1, sh[1] + l.extra, sh[2]])?
     let win = Window.asymmetric(1, kernel_size, 1, stride, 0, 0, 1, 1)?
     let patches = g.unfold(x4, win)?
-    let flat = g.reshape(patches, [sh[0], out_l, kernel_size, sh[2]])?
+    let flat = g.reshape(patches, [sh[0], l.out_len, kernel_size, sh[2]])?
     let mag = g.maximum(g.abs(flat)?, g.scalar(1.0e-12))?
     let powered = g.pow(mag, g.scalar(norm_type))?
-    let summed = g.reshape(g.sum_axis(powered, 2)?, [sh[0], out_l, sh[2]])?
+    let summed = g.reshape(g.sum_axis(powered, 2)?, [sh[0], l.out_len, sh[2]])?
     g.pow(g.maximum(summed, g.scalar(1.0e-12))?, g.scalar(1.0 / norm_type))?
 }
 
@@ -842,26 +792,14 @@ pub fn Graph.lp_pool2d(
     stride: [u64; 2],
     ceil_mode: bool = false,
 ) -> Node fails { Error } {
-    if !norm_type.is_finite() || norm_type <= 0.0
-        || kernel[0] == 0 || kernel[1] == 0
-        || stride[0] == 0 || stride[1] == 0 {
-        fail .InvalidHyperparameter
-    }
+    let _ = LPPool2d.new(norm_type, kernel, stride)?
     let sh = g.shape(x)?.to_vec()
     if sh.len() != 4 { fail .RankMismatch { expected: 4, actual: sh.len() } }
-    let (out_h, extra_h) = vpool_ceil_axis(sh[1], kernel[0], stride[0], 0, 1, ceil_mode)?
-    let (out_w, extra_w) = vpool_ceil_axis(sh[2], kernel[1], stride[1], 0, 1, ceil_mode)?
-    let xp = if extra_h > 0 || extra_w > 0 {
-        g.pad(x, [(0, 0), (0, extra_h), (0, extra_w), (0, 0)], .Constant(0.0))?
-    } else {
-        x
-    }
-    let win = Window.asymmetric(kernel[0], kernel[1], stride[0], stride[1], 0, 0, 1, 1)?
-    let patches = g.unfold(xp, win)?
-    let k_area = kernel[0] * kernel[1]
-    let flat = g.reshape(patches, [sh[0], out_h, out_w, k_area, sh[3]])?
+    let h = vpool_axis(sh[1], kernel[0], stride[0], 0, 1, ceil_mode)?
+    let w = vpool_axis(sh[2], kernel[1], stride[1], 0, 1, ceil_mode)?
+    let flat = vpool_windows2d(mut g, x, sh, h, w, 0.0)?
     let mag = g.maximum(g.abs(flat)?, g.scalar(1.0e-12))?
     let powered = g.pow(mag, g.scalar(norm_type))?
-    let summed = g.reshape(g.sum_axis(powered, 3)?, [sh[0], out_h, out_w, sh[3]])?
+    let summed = g.reshape(g.sum_axis(powered, 3)?, [sh[0], h.out_len, w.out_len, sh[3]])?
     g.pow(g.maximum(summed, g.scalar(1.0e-12))?, g.scalar(1.0 / norm_type))?
 }
