@@ -325,9 +325,7 @@ priv fn can_lower_paged_attn_native(
     if k_sh.len() != 4 || bt_sh.len() != 2 || cl_sh.len() != 1 { return false }
     let dh = q_sh[q_sh.len() - 1]
     if dh == 0 || dh > 256 { return false }
-    is_float_cuda_dtype(DType.from_heme(q_step.dtype))
-        && is_float_cuda_dtype(DType.from_heme(k_step.dtype))
-        && is_float_cuda_dtype(DType.from_heme(v_step.dtype))
+    step_is_float(q_step) && step_is_float(k_step) && step_is_float(v_step)
 }
 
 priv fn can_lower_flash_attn_varlen_native(
@@ -351,9 +349,7 @@ priv fn can_lower_flash_attn_varlen_native(
     if cu_q_sh[0] < 2 || cu_q_sh[0] != cu_k_sh[0] { return false }
     let dh = q_sh[2]
     if dh == 0 || dh > 256 { return false }
-    is_float_cuda_dtype(DType.from_heme(q_step.dtype))
-        && is_float_cuda_dtype(DType.from_heme(k_step.dtype))
-        && is_float_cuda_dtype(DType.from_heme(v_step.dtype))
+    step_is_float(q_step) && step_is_float(k_step) && step_is_float(v_step)
 }
 
 priv fn is_cf_primary_op_for(g: heme.Graph, steps: [heme.Step], step: heme.Step) -> bool {
@@ -462,6 +458,20 @@ priv fn bump_step_uses(g: heme.Graph, step: heme.Step, mut uses: Vec<u64>) {
     }
 }
 
+// Marks step `i` when its value is staged through the host: control flow, host-only operations
+// and everything read out of them. `staged` stays empty until the first such step.
+@inline(always)
+priv fn mark_host_staged(g: heme.Graph, steps: [heme.Step], i: u64, mut staged: Vec<bool>) -> bool {
+    let step = steps[i]
+    let is_staged = is_cf_primary_op_for(g, steps, step)
+        || (!staged.is_empty() && step.op is .AuxOutput(primary, _) && staged[primary.index()])
+    if is_staged {
+        if staged.is_empty() { staged = Vec.filled(steps.len(), false) }
+        staged[i] = true
+    }
+    is_staged
+}
+
 priv struct Conv3dFusion {
     priv x: heme.Node
     priv weight: heme.Node
@@ -475,6 +485,44 @@ priv struct Conv3dFusion {
 
 priv fn step_is_float(step: heme.Step) -> bool {
     is_float_cuda_dtype(DType.from_heme(step.dtype))
+}
+
+// The fused form of a convolution of `x` by `weight` whose patches come from the `Unfold3d` step
+// `unfold`, when every shape and dtype agrees.
+priv fn conv3d_fusion(
+    steps: [heme.Step],
+    output: heme.Step,
+    x: heme.Node,
+    weight: heme.Node,
+    unfold: u64,
+    win: heme.Window3d,
+    groups: u64,
+    out_c: u64,
+) -> Option<Conv3dFusion> {
+    let x_step = steps[x.index()]
+    let w_step = steps[weight.index()]
+    let xs = x_step.shape.view_of()
+    let ws = w_step.shape.view_of()
+    let us = steps[unfold].shape.view_of()
+    let fits = xs.len() == 5 && ws.len() == 5 && us.len() == 8
+        && step_is_float(x_step) && step_is_float(w_step)
+        && xs[4] % groups == 0
+        && ws[0] == win.depth.to_u64()
+        && ws[1] == win.height.to_u64()
+        && ws[2] == win.width.to_u64()
+        && ws[3] == xs[4] / groups
+        && ws[4] == out_c
+        && output.shape[0] == us[0] * us[1] * us[2] * us[3]
+    if !fits { return .None }
+    .Some(Conv3dFusion { x, weight, win, groups, out_d: us[1], out_h: us[2], out_w: us[3], out_c })
+}
+
+// Skips the steps of a chain a fused op replaces, up to the first one something else reads.
+priv fn skip_chain(mut skip: Vec<bool>, uses: [u64], chain: [u64]) {
+    for i in chain {
+        if uses[i] != 1 { return }
+        skip[i] = true
+    }
 }
 
 // Detects `Graph.conv3d_with` (`groups == 1` and `groups > 1`) patterns for BOTH inference
@@ -504,41 +552,12 @@ priv fn detect_conv3d_fusions(
             && st.shape.len() == 2
             && step_is_float(st) {
             let li = lhs.index()
-            let ri = rhs.index()
-            if steps[li].op is .Reshape(u_node) {
-                let ui = u_node.index()
-                if steps[ui].op is .Unfold3d(x_node, win)
-                    && steps[ri].op is .Reshape(w_node) {
-                    let xi = x_node.index()
-                    let wi = w_node.index()
-                    let xs = steps[xi].shape.view_of()
-                    let ws = steps[wi].shape.view_of()
-                    let us = steps[ui].shape.view_of()
-                    if xs.len() == 5 && ws.len() == 5 && us.len() == 8
-                        && step_is_float(steps[xi]) && step_is_float(steps[wi])
-                        && ws[0] == win.depth.to_u64()
-                        && ws[1] == win.height.to_u64()
-                        && ws[2] == win.width.to_u64()
-                        && ws[3] == xs[4]
-                        && st.shape[0] == us[0] * us[1] * us[2] * us[3]
-                        && st.shape[1] == ws[4] {
-                        if uses[li] == 1 {
-                            skip[li] = true
-                            if uses[ui] == 1 { skip[ui] = true }
-                        }
-                        fusions[i] = .Some(Conv3dFusion {
-                            x: x_node,
-                            weight: w_node,
-                            win,
-                            groups: 1,
-                            out_d: us[1],
-                            out_h: us[2],
-                            out_w: us[3],
-                            out_c: ws[4],
-                        })
-                    }
-                }
-            }
+            let .Reshape(u_node) = steps[li].op else { continue }
+            let ui = u_node.index()
+            let .Unfold3d(x_node, win) = steps[ui].op else { continue }
+            let .Reshape(w_node) = steps[rhs.index()].op else { continue }
+            fusions[i] = conv3d_fusion(steps, st, x_node, w_node, ui, win, 1, st.shape[1])
+            if fusions[i].is_some() { skip_chain(mut skip, uses, [li, ui]) }
             continue
         }
 
@@ -564,48 +583,12 @@ priv fn detect_conv3d_fusions(
             let rwi = rw_node.index()
             let .Reshape(w_node) = steps[rwi].op else { continue }
 
-            let xi = x_node.index()
-            let wi = w_node.index()
-            let xs = steps[xi].shape.view_of()
-            let ws = steps[wi].shape.view_of()
-            let us = steps[ui].shape.view_of()
             let groups = st.shape[1]
-            let out_per_g = st.shape[2]
-            if xs.len() == 5 && ws.len() == 5 && us.len() == 8
-                && groups > 1 && xs[4] % groups == 0 && ws[4] == groups * out_per_g
-                && step_is_float(steps[xi]) && step_is_float(steps[wi])
-                && ws[0] == win.depth.to_u64()
-                && ws[1] == win.height.to_u64()
-                && ws[2] == win.width.to_u64()
-                && ws[3] == xs[4] / groups
-                && st.shape[0] == us[0] * us[1] * us[2] * us[3] {
-                if uses[mmi] == 1 {
-                    skip[mmi] = true
-                    if uses[r2i] == 1 {
-                        skip[r2i] = true
-                        if uses[p1i] == 1 {
-                            skip[p1i] = true
-                            if uses[r1i] == 1 {
-                                skip[r1i] = true
-                                if uses[ui] == 1 { skip[ui] = true }
-                            }
-                        }
-                    }
-                    if uses[pwi] == 1 {
-                        skip[pwi] = true
-                        if uses[rwi] == 1 { skip[rwi] = true }
-                    }
-                }
-                fusions[i] = .Some(Conv3dFusion {
-                    x: x_node,
-                    weight: w_node,
-                    win,
-                    groups,
-                    out_d: us[1],
-                    out_h: us[2],
-                    out_w: us[3],
-                    out_c: ws[4],
-                })
+            if groups < 2 { continue }
+            fusions[i] = conv3d_fusion(steps, st, x_node, w_node, ui, win, groups, groups * st.shape[2])
+            if fusions[i].is_some() {
+                skip_chain(mut skip, uses, [mmi, r2i, p1i, r1i, ui])
+                if uses[mmi] == 1 { skip_chain(mut skip, uses, [pwi, rwi]) }
             }
         }
     }
@@ -623,28 +606,139 @@ priv fn emit_op(
     slot_id
 }
 
+priv fn emit_bytes(mut ops: Vec<EmittedOp>, count: u64, dtype: u32, move bytes: Vec<u8>) -> u64 {
+    emit_op(mut ops, Spec { count, dtype: dtype.to_u64() }, .Bytes(move bytes), true)
+}
+
+priv fn emit_f32(mut ops: Vec<EmittedOp>, move values: Vec<f32>) -> u64 {
+    let spec = Spec { count: values.len(), dtype: DTYPE_F32.to_u64() }
+    emit_op(mut ops, move spec, .F32(move values), false)
+}
+
+priv fn emit_zeros(mut ops: Vec<EmittedOp>, dt: DType, count: u64) -> u64 fails { Error } {
+    if dt == .F32 { return emit_f32(mut ops, Vec.filled(count, 0.0)) }
+    emit_bytes(mut ops, count, dtype_code(dt), Vec.filled(dt.byte_size(count)?, 0u8))
+}
+
+// Takes `cols` of the `src_cols` middle-axis entries of `x`, from `start` in steps of `stride`.
+priv fn emit_slice(
+    mut ops: Vec<EmittedOp>,
+    x: u64,
+    src_cols: u64,
+    start: u64,
+    stride: u64,
+    rows: u64,
+    cols: u64,
+    inner: u64,
+    dt: DType,
+) -> u64 {
+    let spec = Spec {
+        op: OP_SLICE,
+        a: x,
+        count: rows * cols * inner,
+        rows,
+        cols,
+        inner,
+        dtype: dtype_code(dt).to_u64(),
+    }
+    spec.left[0] = src_cols
+    spec.left[1] = start
+    spec.left[2] = stride
+    emit_op(mut ops, move spec, .None, dt != .F32)
+}
+
+// Joins `a` and `b` along their middle axis.
+priv fn emit_concat(
+    mut ops: Vec<EmittedOp>,
+    a: u64,
+    b: u64,
+    rows: u64,
+    a_cols: u64,
+    b_cols: u64,
+    inner: u64,
+    dt: DType,
+) -> u64 {
+    let cols = a_cols + b_cols
+    let spec = Spec {
+        op: OP_CONCAT,
+        a,
+        b,
+        count: rows * cols * inner,
+        rows,
+        cols,
+        inner,
+        dtype: dtype_code(dt).to_u64(),
+    }
+    spec.left[0] = a_cols
+    spec.left[1] = b_cols
+    emit_op(mut ops, move spec, .None, dt != .F32)
+}
+
+priv fn matmul_spec(a: u64, b: u64, count: u64, rows: u64, cols: u64, inner: u64, dt: DType) -> Spec {
+    Spec { op: OP_MATMUL, a, b, count, rows, cols, inner, dtype: dtype_code(dt).to_u64() }
+}
+
 // --- Compressed `Op.QuantizedLeaf` + `Op.QuantizedMatmul` Lowering (`HE_QMATMUL`) ---
 
+// How a stored quantized weight is multiplied: by the native kernel of a `QUANT_*` flag, as a
+// dense matrix, or as integers scaled to a dense matrix on the device first.
 @derive(Copy)
+priv enum QuantKernel {
+    Native(u64)
+    Dense
+    Scaled
+}
+
+@derive(Copy)
+priv struct QuantSlots {
+    priv kernel: QuantKernel
+    priv w_slot: u64
+    priv s_slot: u64 = 0
+    priv zp_slot: Option<u64> = .None
+    priv scale_axis_mode: u64 = 0
+}
+
 priv struct CachedQuantSlots {
     priv weight_idx: u64
     priv transpose_w: bool
     priv x_is_i8: bool
-    priv mode: u64
-    priv w_slot: u64
-    priv s_slot: u64
-    priv zp_slot: u64
-    priv has_zp: bool
-    priv scale_axis_mode: u64
+    priv slots: QuantSlots
 }
 
-priv const QMODE_W4A16_INT4: u64 = 1
-priv const QMODE_Q8_0: u64 = 2
-priv const QMODE_FALLBACK: u64 = 3
-priv const QMODE_W4A16_NF4: u64 = 4
-priv const QMODE_Q4_0: u64 = 5
-priv const QMODE_W8A8: u64 = 6
-priv const QMODE_DEQ_DENSE: u64 = 7
+// Places the weight of output column `out_c` and input row `in_k` in a row-major matrix that
+// is multiplied as stored or transposed.
+@derive(Copy)
+priv struct WeightLayout {
+    priv k: u64
+    priv n: u64
+    priv transposed: bool
+}
+
+priv fn WeightLayout.new(rows: u64, cols: u64, transposed: bool) -> WeightLayout {
+    if transposed { WeightLayout { k: cols, n: rows, transposed } } else { WeightLayout { k: rows, n: cols, transposed } }
+}
+
+// A choice between two strides, so that the loop over a stored row stays a plain copy.
+priv fn WeightLayout.at(w: WeightLayout, out_c: u64, in_k: u64) -> u64 {
+    if w.transposed { out_c * w.k + in_k } else { in_k * w.n + out_c }
+}
+
+// The 32 weights of output column `out_c` from input row `k_base` on.
+priv fn WeightLayout.block<T: Copy>(w: WeightLayout, vals: [T], out_c: u64, k_base: u64) -> [T; 32] {
+    let out: [T; 32] = [vals[0]; 32]
+    for j in 0..32 { out[j] = vals[w.at(out_c, k_base + j)] }
+    out
+}
+
+// The `[K, N]` matrix a native matmul reads.
+priv fn WeightLayout.dense(w: WeightLayout, vals: [f32]) -> Vec<f32> {
+    if !w.transposed { return vals.to_vec() }
+    let out = Vec.filled(w.k * w.n, 0.0f32)
+    for in_k in 0..w.k {
+        for out_c in 0..w.n { out[in_k * w.n + out_c] = vals[w.at(out_c, in_k)] }
+    }
+    out
+}
 
 priv const CUDA_NF4_TABLE: [f32; 16] = [
     -1.0, -0.6961928, -0.52507305, -0.3949175,
@@ -668,10 +762,35 @@ priv fn encode_nf4_nibble(v: f32) -> u8 {
     idx
 }
 
-priv fn decode_i4_signed(raw: [u8], idx: u64) -> i32 {
+// Element `idx` of packed signed 4-bit weights plus 8: the offset-binary nibble that the
+// compressed 4-bit kernels store.
+@inline(always)
+priv fn offset_i4_nibble(raw: [u8], idx: u64) -> u8 {
     let byte = raw[idx / 2]
-    let nib = if (idx & 1) == 0 { byte & 0x0Fu8 } else { (byte >> 4) & 0x0Fu8 }
-    if (nib & 0x08u8) != 0u8 { nib.to_i32() - 16 } else { nib.to_i32() }
+    (if (idx & 1) == 0 { byte & 0x0Fu8 } else { byte >> 4 }) ^ 0x08u8
+}
+
+// The half-precision step a 32-weight block stores, with its inverse.
+@derive(Copy)
+priv struct BlockStep {
+    priv bits: u16
+    priv value: f32
+    priv inv: f32
+}
+
+priv fn BlockStep.new(step: f32) -> BlockStep {
+    let bits = heme.f32_to_f16_bits(step)
+    let value = heme.f16_bits_to_f32(bits)
+    BlockStep { bits, value, inv: if value != 0.0 { 1.0 / value } else { 0.0 } }
+}
+
+priv fn block_abs_max(block: [f32]) -> f32 {
+    let amax: f32 = 0.0
+    for v in block {
+        let av = v.abs()
+        if av > amax { amax = av }
+    }
+    amax
 }
 
 priv fn scale_fits_f16(sc: f32) -> bool {
@@ -703,13 +822,9 @@ priv fn quant_can_use_q8_0(q: heme.QuantizedTensor, k: u64, transpose_w: bool) -
     true
 }
 
-priv fn quant_can_use_q4_0(q: heme.QuantizedTensor, k: u64, transpose_w: bool) -> bool {
-    if q.is_blockwise() || q.bits() != 4u8 || !q.is_signed() || k % 32 != 0 { return false }
-    if q.channel_axis().is_none() || !quant_axis_matches_out(q, transpose_w) { return false }
-    for p in q.params() {
-        if p.zero_point != 0 || !scale_fits_f16(p.scale) { return false }
-    }
-    true
+priv fn quant_column_scale(q: heme.QuantizedTensor, out_c: u64) -> f32 {
+    let params = q.params()
+    if q.channel_axis().is_some() { params[out_c].scale } else { params[0].scale }
 }
 
 priv fn quant_clamp_i8(v: f32) -> i8 {
@@ -725,32 +840,20 @@ priv fn quant_clamp_q4_0(v: f32) -> u8 {
     (c + 8).to_u8() & 0x0Fu8
 }
 
-priv fn blockwise_4bit_prefer_nf4(vals: [f32], w_cols: u64, transpose_w: bool, n: u64, k: u64) -> bool {
+priv fn blockwise_4bit_prefer_nf4(vals: [f32], w: WeightLayout) -> bool {
     let nf4_err: f64 = 0.0
     let q40_err: f64 = 0.0
-    let sample_n = std.num.min(n, 8)
-    let blocks_per_row = k / 32
+    let sample_n = std.num.min(w.n, 8)
     for out_c in 0..sample_n {
-        for blk in 0..blocks_per_row {
-            let k_base = blk * 32
-            let amax: f32 = 0.0
-            for j in 0..32 {
-                let in_k = k_base + j
-                let idx = if transpose_w { out_c * w_cols + in_k } else { in_k * w_cols + out_c }
-                let av = vals[idx].abs()
-                if av > amax { amax = av }
-            }
+        for blk in 0..w.k / 32 {
+            let block = w.block(vals, out_c, blk * 32)
+            let amax = block_abs_max(block)
             if amax == 0.0 { continue }
-            let d_nf4 = heme.f16_bits_to_f32(heme.f32_to_f16_bits(amax))
-            let inv_nf4 = if d_nf4 != 0.0 { 1.0 / d_nf4 } else { 0.0 }
-            let d_q40 = heme.f16_bits_to_f32(heme.f32_to_f16_bits(amax / 7.0))
-            let inv_q40 = if d_q40 != 0.0 { 1.0 / d_q40 } else { 0.0 }
-            for j in 0..32 {
-                let in_k = k_base + j
-                let idx = if transpose_w { out_c * w_cols + in_k } else { in_k * w_cols + out_c }
-                let v = vals[idx]
-                let vn = CUDA_NF4_TABLE[encode_nf4_nibble(v * inv_nf4).to_u64()] * d_nf4
-                let vq = (quant_clamp_q4_0(v * inv_q40).to_i32() - 8).to_f32() * d_q40
+            let nf4 = BlockStep.new(amax)
+            let q40 = BlockStep.new(amax / 7.0)
+            for v in block {
+                let vn = CUDA_NF4_TABLE[encode_nf4_nibble(v * nf4.inv).to_u64()] * nf4.value
+                let vq = (quant_clamp_q4_0(v * q40.inv).to_i32() - 8).to_f32() * q40.value
                 let dn = (v - vn).to_f64()
                 let dq = (v - vq).to_f64()
                 nf4_err += dn * dn
@@ -761,214 +864,89 @@ priv fn blockwise_4bit_prefer_nf4(vals: [f32], w_cols: u64, transpose_w: bool, n
     nf4_err <= q40_err
 }
 
-priv fn prepare_quant_weight(
+// Blockwise / QLoRA storage (`q.is_blockwise()`): NEVER misinterpret NF4/blockwise weights as
+// flat signed INT4! Emit native `HE_QUANT_W4A16_NF4`, `HE_QUANT_Q4_0`, or `HE_QUANT_Q8_0` when
+// `k % 32 == 0`, or exact dequantized dense matmul otherwise.
+priv fn emit_blockwise_weight(
     q: heme.QuantizedTensor,
-    weight_idx: u64,
+    w: WeightLayout,
+    mut ops: Vec<EmittedOp>,
+) -> QuantSlots {
+    let deq = q.dequantize()
+    let vals = deq.data()
+    let blocks_per_row = w.k / 32
+    if q.bits() == 4u8 && w.k % 32 == 0 {
+        let use_nf4 = blockwise_4bit_prefer_nf4(vals, w)
+        let out_bytes: Vec<u8> = Vec.with_capacity(w.n * blocks_per_row * 18)
+        for out_c in 0..w.n {
+            for blk in 0..blocks_per_row {
+                let block = w.block(vals, out_c, blk * 32)
+                let amax = block_abs_max(block)
+                if use_nf4 {
+                    let step = BlockStep.new(amax)
+                    out_bytes.push_u16_le(step.bits)
+                    for pair in 0..16 {
+                        let lo = encode_nf4_nibble(block[pair * 2] * step.inv)
+                        let hi = encode_nf4_nibble(block[pair * 2 + 1] * step.inv)
+                        out_bytes.push_byte(lo | (hi << 4))
+                    }
+                } else {
+                    let step = BlockStep.new(amax / 7.0)
+                    out_bytes.push_u16_le(step.bits)
+                    for j in 0..16 {
+                        let lo = quant_clamp_q4_0(block[j] * step.inv)
+                        let hi = quant_clamp_q4_0(block[j + 16] * step.inv)
+                        out_bytes.push_byte(lo | (hi << 4))
+                    }
+                }
+            }
+        }
+        let (flag, w_dt) = if use_nf4 { (QUANT_W4A16_NF4, DTYPE_Q4_NF4) } else { (QUANT_Q4_0, DTYPE_Q4_0) }
+        let w_slot = emit_bytes(mut ops, w.n * w.k, w_dt, move out_bytes)
+        return QuantSlots { kernel: .Native(flag), w_slot }
+    }
+    if q.bits() == 8u8 && w.k % 32 == 0 {
+        let out_bytes: Vec<u8> = Vec.with_capacity(w.n * blocks_per_row * 34)
+        for out_c in 0..w.n {
+            for blk in 0..blocks_per_row {
+                let block = w.block(vals, out_c, blk * 32)
+                let step = BlockStep.new(block_abs_max(block) / 127.0)
+                out_bytes.push_u16_le(step.bits)
+                for v in block { out_bytes.push_byte(quant_clamp_i8(v * step.inv).to_u8()) }
+            }
+        }
+        let w_slot = emit_bytes(mut ops, w.n * w.k, DTYPE_Q8_0, move out_bytes)
+        return QuantSlots { kernel: .Native(QUANT_Q8_0), w_slot }
+    }
+    // Small K not divisible by 32: emit exact `[K, N]` dense weight for native HE_MATMUL.
+    QuantSlots { kernel: .Dense, w_slot: emit_f32(mut ops, w.dense(vals)) }
+}
+
+priv fn emit_quant_weight(
+    q: heme.QuantizedTensor,
+    w: WeightLayout,
     transpose_w: bool,
     x_is_i8: bool,
     m_rows: u64,
     mut ops: Vec<EmittedOp>,
-    mut cache: Vec<CachedQuantSlots>,
-) -> CachedQuantSlots {
-    for entry in cache {
-        if entry.weight_idx == weight_idx
-            && entry.transpose_w == transpose_w
-            && entry.x_is_i8 == x_is_i8 {
-            return entry
-        }
-    }
-    let w_shape = q.shape()
-    let w_rows = w_shape[0]
-    let w_cols = w_shape[1]
-    let k = if transpose_w { w_cols } else { w_rows }
-    let n = if transpose_w { w_rows } else { w_cols }
+) -> QuantSlots {
+    // 0. Blockwise storage has its own per-block scales.
+    if q.is_blockwise() { return emit_blockwise_weight(q, w, mut ops) }
+
+    let k = w.k
+    let n = w.n
     let raw = q.bytes()
     let params = q.params()
-
-    // 0. Blockwise / QLoRA storage (`q.is_blockwise()`): NEVER misinterpret NF4/blockwise
-    //    weights as flat signed INT4! Emit native `HE_QUANT_W4A16_NF4`, `HE_QUANT_Q4_0`, or
-    //    `HE_QUANT_Q8_0` when `k % 32 == 0`, or exact dequantized dense matmul otherwise.
-    if q.is_blockwise() {
-        let deq = q.dequantize()
-        let vals = deq.data()
-        if q.bits() == 4u8 && k % 32 == 0 {
-            let blocks_per_row = k / 32
-            let use_nf4 = blockwise_4bit_prefer_nf4(vals, w_cols, transpose_w, n, k)
-            let out_bytes: Vec<u8> = Vec.with_capacity(n * blocks_per_row * 18)
-            for out_c in 0..n {
-                for blk in 0..blocks_per_row {
-                    let k_base = blk * 32
-                    let amax: f32 = 0.0
-                    for j in 0..32 {
-                        let in_k = k_base + j
-                        let idx = if transpose_w {
-                            out_c * w_cols + in_k
-                        } else {
-                            in_k * w_cols + out_c
-                        }
-                        let av = vals[idx].abs()
-                        if av > amax { amax = av }
-                    }
-                    if use_nf4 {
-                        let d_bits = heme.f32_to_f16_bits(amax)
-                        let d_val = heme.f16_bits_to_f32(d_bits)
-                        let inv_d = if d_val != 0.0 { 1.0 / d_val } else { 0.0 }
-                        out_bytes.push_u16_le(d_bits)
-                        for pair in 0..16 {
-                            let k0 = k_base + pair * 2
-                            let k1 = k0 + 1
-                            let i0 = if transpose_w {
-                                out_c * w_cols + k0
-                            } else {
-                                k0 * w_cols + out_c
-                            }
-                            let i1 = if transpose_w {
-                                out_c * w_cols + k1
-                            } else {
-                                k1 * w_cols + out_c
-                            }
-                            let lo = encode_nf4_nibble(vals[i0] * inv_d)
-                            let hi = encode_nf4_nibble(vals[i1] * inv_d)
-                            out_bytes.push_byte(lo | (hi << 4))
-                        }
-                    } else {
-                        let d_bits = heme.f32_to_f16_bits(amax / 7.0)
-                        let d_val = heme.f16_bits_to_f32(d_bits)
-                        let inv_d = if d_val != 0.0 { 1.0 / d_val } else { 0.0 }
-                        out_bytes.push_u16_le(d_bits)
-                        for j in 0..16 {
-                            let k0 = k_base + j
-                            let k1 = k_base + j + 16
-                            let i0 = if transpose_w {
-                                out_c * w_cols + k0
-                            } else {
-                                k0 * w_cols + out_c
-                            }
-                            let i1 = if transpose_w {
-                                out_c * w_cols + k1
-                            } else {
-                                k1 * w_cols + out_c
-                            }
-                            let lo = quant_clamp_q4_0(vals[i0] * inv_d)
-                            let hi = quant_clamp_q4_0(vals[i1] * inv_d)
-                            out_bytes.push_byte(lo | (hi << 4))
-                        }
-                    }
-                }
-            }
-            let w_dt = if use_nf4 { DTYPE_Q4_NF4.to_u64() } else { DTYPE_Q4_0.to_u64() }
-            let w_slot = emit_op(mut ops, Spec { count: n * k, dtype: w_dt }, .Bytes(move out_bytes), true)
-            let res = CachedQuantSlots {
-                weight_idx,
-                transpose_w,
-                x_is_i8,
-                mode: if use_nf4 { QMODE_W4A16_NF4 } else { QMODE_Q4_0 },
-                w_slot,
-                s_slot: 0,
-                zp_slot: 0,
-                has_zp: false,
-                scale_axis_mode: 0,
-            }
-            cache.push(res)
-            return res
-        }
-        if q.bits() == 8u8 && k % 32 == 0 {
-            let blocks_per_row = k / 32
-            let out_bytes: Vec<u8> = Vec.with_capacity(n * blocks_per_row * 34)
-            for out_c in 0..n {
-                for blk in 0..blocks_per_row {
-                    let k_base = blk * 32
-                    let amax: f32 = 0.0
-                    for j in 0..32 {
-                        let in_k = k_base + j
-                        let idx = if transpose_w {
-                            out_c * w_cols + in_k
-                        } else {
-                            in_k * w_cols + out_c
-                        }
-                        let av = vals[idx].abs()
-                        if av > amax { amax = av }
-                    }
-                    let d_bits = heme.f32_to_f16_bits(amax / 127.0)
-                    let d_val = heme.f16_bits_to_f32(d_bits)
-                    let inv_d = if d_val != 0.0 { 1.0 / d_val } else { 0.0 }
-                    out_bytes.push_u16_le(d_bits)
-                    for j in 0..32 {
-                        let in_k = k_base + j
-                        let idx = if transpose_w {
-                            out_c * w_cols + in_k
-                        } else {
-                            in_k * w_cols + out_c
-                        }
-                        out_bytes.push_byte(quant_clamp_i8(vals[idx] * inv_d).to_u8())
-                    }
-                }
-            }
-            let w_slot = emit_op(
-                mut ops,
-                Spec { count: n * k, dtype: DTYPE_Q8_0.to_u64() },
-                .Bytes(move out_bytes),
-                true,
-            )
-            let res = CachedQuantSlots {
-                weight_idx,
-                transpose_w,
-                x_is_i8,
-                mode: QMODE_Q8_0,
-                w_slot,
-                s_slot: 0,
-                zp_slot: 0,
-                has_zp: false,
-                scale_axis_mode: 0,
-            }
-            cache.push(res)
-            return res
-        }
-        // Small K not divisible by 32: emit exact `[K, N]` dense weight for native HE_MATMUL.
-        let dense_w = Vec.filled(k * n, 0.0f32)
-        for in_k in 0..k {
-            for out_c in 0..n {
-                let idx = if transpose_w { out_c * w_cols + in_k } else { in_k * w_cols + out_c }
-                dense_w[in_k * n + out_c] = vals[idx]
-            }
-        }
-        let w_slot = emit_op(
-            mut ops,
-            Spec { count: k * n, dtype: DTYPE_F32.to_u64() },
-            .F32(move dense_w),
-            false,
-        )
-        let res = CachedQuantSlots {
-            weight_idx,
-            transpose_w,
-            x_is_i8,
-            mode: QMODE_DEQ_DENSE,
-            w_slot,
-            s_slot: 0,
-            zp_slot: 0,
-            has_zp: false,
-            scale_axis_mode: 0,
-        }
-        cache.push(res)
-        return res
-    }
+    let symmetric_by_column = q.is_signed() && quant_all_zero_zp(params)
+        && quant_axis_matches_out(q, transpose_w)
 
     // 1. Native `HE_QUANT_W8A8` when activations are `I8` and weights are symmetric signed `I8`.
-    if x_is_i8 && q.bits() == 8u8 && q.is_signed() && quant_all_zero_zp(params)
-        && quant_axis_matches_out(q, transpose_w) {
+    if x_is_i8 && q.bits() == 8u8 && symmetric_by_column {
         let w_bytes = Vec.filled(n * k, 0u8)
         for out_c in 0..n {
-            for in_k in 0..k {
-                let idx = if transpose_w { out_c * w_cols + in_k } else { in_k * w_cols + out_c }
-                w_bytes[out_c * k + in_k] = raw[idx]
-            }
+            for in_k in 0..k { w_bytes[out_c * k + in_k] = raw[w.at(out_c, in_k)] }
         }
-        let w_slot = emit_op(
-            mut ops,
-            Spec { count: n * k, dtype: DTYPE_I8.to_u64() },
-            .Bytes(move w_bytes),
-            true,
-        )
+        let w_slot = emit_bytes(mut ops, n * k, DTYPE_I8, move w_bytes)
         let scales: Vec<f32> = if q.channel_axis().is_some() {
             let sc: Vec<f32> = Vec.with_capacity(m_rows + n)
             for _ in 0..m_rows { sc.push(1.0) }
@@ -977,156 +955,57 @@ priv fn prepare_quant_weight(
         } else {
             [1.0f32, params[0].scale]
         }
-        let s_slot = emit_op(
-            mut ops,
-            Spec { count: scales.len(), dtype: DTYPE_F32.to_u64() },
-            .F32(move scales),
-            false,
-        )
-        let res = CachedQuantSlots {
-            weight_idx,
-            transpose_w,
-            x_is_i8,
-            mode: QMODE_W8A8,
-            w_slot,
-            s_slot,
-            zp_slot: 0,
-            has_zp: false,
-            scale_axis_mode: 0,
-        }
-        cache.push(res)
-        return res
+        let s_slot = emit_f32(mut ops, move scales)
+        return QuantSlots { kernel: .Native(QUANT_W8A8), w_slot, s_slot }
     }
 
-    // 2. Native GGML `HE_QUANT_Q4_0` for per-channel symmetric 4-bit weights (`k % 32 == 0`).
-    if quant_can_use_q4_0(q, k, transpose_w) {
-        let blocks_per_row = k / 32
-        let out_bytes: Vec<u8> = Vec.with_capacity(n * blocks_per_row * 18)
-        for out_c in 0..n {
-            let d_bits = heme.f32_to_f16_bits(params[out_c].scale)
-            for blk in 0..blocks_per_row {
-                out_bytes.push_u16_le(d_bits)
-                let k_base = blk * 32
-                for j in 0..16 {
-                    let k0 = k_base + j
-                    let k1 = k_base + j + 16
-                    let i0 = if transpose_w { out_c * w_cols + k0 } else { k0 * w_cols + out_c }
-                    let i1 = if transpose_w { out_c * w_cols + k1 } else { k1 * w_cols + out_c }
-                    let lo = (decode_i4_signed(raw, i0) + 8).to_u8() & 0x0Fu8
-                    let hi = (decode_i4_signed(raw, i1) + 8).to_u8() & 0x0Fu8
-                    out_bytes.push_byte(lo | (hi << 4))
-                }
-            }
-        }
-        let w_slot = emit_op(
-            mut ops,
-            Spec { count: n * k, dtype: DTYPE_Q4_0.to_u64() },
-            .Bytes(move out_bytes),
-            true,
-        )
-        let res = CachedQuantSlots {
-            weight_idx,
-            transpose_w,
-            x_is_i8,
-            mode: QMODE_Q4_0,
-            w_slot,
-            s_slot: 0,
-            zp_slot: 0,
-            has_zp: false,
-            scale_axis_mode: 0,
-        }
-        cache.push(res)
-        return res
-    }
-
-    // 3. Native compressed 4-bit `HE_QUANT_W4A16_INT4` (`[N, K/2]` packed U8 + `[N]` F32 scales).
-    if q.bits() == 4u8 && q.is_signed() && quant_all_zero_zp(params)
-        && quant_axis_matches_out(q, transpose_w) && k >= 2 && k % 2 == 0 {
+    // 2. Native compressed 4-bit `HE_QUANT_W4A16_INT4` (`[N, K/2]` packed U8 + `[N]` F32 scales).
+    if q.bits() == 4u8 && symmetric_by_column && k >= 2 && k % 2 == 0 {
         let half_k = k / 2
         let packed = Vec.filled(n * half_k, 0u8)
         for out_c in 0..n {
             for in_pair in 0..half_k {
-                let k0 = in_pair * 2
-                let k1 = k0 + 1
-                let idx0 = if transpose_w { out_c * w_cols + k0 } else { k0 * w_cols + out_c }
-                let idx1 = if transpose_w { out_c * w_cols + k1 } else { k1 * w_cols + out_c }
-                let q0 = (decode_i4_signed(raw, idx0) + 8).to_u8() & 0x0Fu8
-                let q1 = (decode_i4_signed(raw, idx1) + 8).to_u8() & 0x0Fu8
-                packed[out_c * half_k + in_pair] = q0 | (q1 << 4)
+                let at = w.at(out_c, in_pair * 2)
+                let next = if transpose_w { at + 1 } else { at + n }
+                packed[out_c * half_k + in_pair] = offset_i4_nibble(raw, at) | (offset_i4_nibble(raw, next) << 4)
             }
         }
-        let scales = Vec.from_fn(n) { out_c =>
-            if q.channel_axis().is_some() { params[out_c].scale } else { params[0].scale }
-        }
-        let w_spec = Spec { count: n * half_k, dtype: DTYPE_U8.to_u64() }
-        let w_slot = emit_op(mut ops, move w_spec, .Bytes(move packed), true)
-        let s_spec = Spec { count: n, dtype: DTYPE_F32.to_u64() }
-        let s_slot = emit_op(mut ops, move s_spec, .F32(move scales), false)
-        let res = CachedQuantSlots {
-            weight_idx,
-            transpose_w,
-            x_is_i8,
-            mode: QMODE_W4A16_INT4,
-            w_slot,
-            s_slot,
-            zp_slot: 0,
-            has_zp: false,
-            scale_axis_mode: 0,
-        }
-        cache.push(res)
-        return res
+        let scales = Vec.from_fn(n) { out_c => quant_column_scale(q, out_c) }
+        let w_slot = emit_bytes(mut ops, n * half_k, DTYPE_U8, move packed)
+        let s_slot = emit_f32(mut ops, move scales)
+        return QuantSlots { kernel: .Native(QUANT_W4A16_INT4), w_slot, s_slot }
     }
 
-    // 4. Native block-compressed `HE_QUANT_Q8_0` (`[N, K]` 34 bytes per 32 weights).
+    // 3. Native block-compressed `HE_QUANT_Q8_0` (`[N, K]` 34 bytes per 32 weights).
     if quant_can_use_q8_0(q, k, transpose_w) {
         let blocks_per_row = k / 32
         let out_bytes: Vec<u8> = Vec.with_capacity(n * blocks_per_row * 34)
         for out_c in 0..n {
-            let sc = if q.channel_axis().is_some() { params[out_c].scale } else { params[0].scale }
-            let d_bits = heme.f32_to_f16_bits(sc)
+            let d_bits = heme.f32_to_f16_bits(quant_column_scale(q, out_c))
             for blk in 0..blocks_per_row {
                 out_bytes.push_u16_le(d_bits)
-                let k_base = blk * 32
-                for j in 0..32 {
-                    let in_k = k_base + j
-                    let idx = if transpose_w { out_c * w_cols + in_k } else { in_k * w_cols + out_c }
-                    out_bytes.push_byte(raw[idx])
-                }
+                out_bytes.push_bytes(w.block(raw, out_c, blk * 32))
             }
         }
-        let w_spec = Spec { count: n * k, dtype: DTYPE_Q8_0.to_u64() }
-        let w_slot = emit_op(mut ops, move w_spec, .Bytes(move out_bytes), true)
-        let res = CachedQuantSlots {
-            weight_idx,
-            transpose_w,
-            x_is_i8,
-            mode: QMODE_Q8_0,
-            w_slot,
-            s_slot: 0,
-            zp_slot: 0,
-            has_zp: false,
-            scale_axis_mode: 0,
-        }
-        cache.push(res)
-        return res
+        let w_slot = emit_bytes(mut ops, n * k, DTYPE_Q8_0, move out_bytes)
+        return QuantSlots { kernel: .Native(QUANT_Q8_0), w_slot }
     }
 
-    // 5. Compressed 1-byte/elem `I8` / `U8` fallback in `[K, N]` layout for arbitrary K / asymmetric U8.
-    let is_signed = q.is_signed()
+    // 4. Compressed 1-byte/elem `I8` / `U8` fallback in `[K, N]` layout for arbitrary K / asymmetric U8.
+    let packed = q.bits() == 4u8
     let mat_bytes = Vec.filled(k * n, 0u8)
     for in_k in 0..k {
         for out_c in 0..n {
-            let idx = if transpose_w { out_c * w_cols + in_k } else { in_k * w_cols + out_c }
-            let b: u8 = if q.bits() == 4u8 {
-                decode_i4_signed(raw, idx).to_i8().to_u8()
+            let idx = w.at(out_c, in_k)
+            let b: u8 = if packed {
+                offset_i4_nibble(raw, idx).wrapping_sub(8u8)
             } else {
                 raw[idx]
             }
             mat_bytes[in_k * n + out_c] = b
         }
     }
-    let w_dt: u64 = if is_signed { DTYPE_I8.to_u64() } else { DTYPE_U8.to_u64() }
-    let w_slot = emit_op(mut ops, Spec { count: k * n, dtype: w_dt }, .Bytes(move mat_bytes), true)
+    let w_slot = emit_bytes(mut ops, k * n, if q.is_signed() { DTYPE_I8 } else { DTYPE_U8 }, move mat_bytes)
 
     // Scale axis in [K, N]: 0 = scalar, 1 = broadcast over K ([N] per-col), 2 = broadcast over N ([K] per-row).
     let scale_axis_mode: u64 = match q.channel_axis() {
@@ -1135,33 +1014,60 @@ priv fn prepare_quant_weight(
         .Some(1) => if transpose_w { 2 } else { 1 }
         _ => 0
     }
-    let scale_vals: Vec<f32> = [p.scale for p in params]
-    let s_slot = emit_op(mut ops, Spec { count: scale_vals.len(), dtype: DTYPE_F32.to_u64() }, .F32(move scale_vals), false)
+    let s_slot = emit_f32(mut ops, [p.scale for p in params])
+    let zp_slot: Option<u64> = if quant_all_zero_zp(params) {
+        .None
+    } else {
+        .Some(emit_f32(mut ops, [p.zero_point.to_f32() for p in params]))
+    }
+    QuantSlots { kernel: .Scaled, w_slot, s_slot, zp_slot, scale_axis_mode }
+}
 
-    let has_zp = for p in params {
-        if p.zero_point != 0 { break true }
+priv fn prepare_quant_weight(
+    q: heme.QuantizedTensor,
+    w: WeightLayout,
+    weight_idx: u64,
+    transpose_w: bool,
+    x_is_i8: bool,
+    m_rows: u64,
+    mut ops: Vec<EmittedOp>,
+    mut cache: Vec<CachedQuantSlots>,
+) -> QuantSlots {
+    for entry in cache {
+        if entry.weight_idx == weight_idx
+            && entry.transpose_w == transpose_w
+            && entry.x_is_i8 == x_is_i8 {
+            return entry.slots
+        }
+    }
+    let slots = emit_quant_weight(q, w, transpose_w, x_is_i8, m_rows, mut ops)
+    cache.push(CachedQuantSlots { weight_idx, transpose_w, x_is_i8, slots })
+    slots
+}
+
+priv fn apply_quant_scale_map(mut spec: Spec, mode: u64, k: u64, n: u64) {
+    if mode == 0 {
+        index_map(mut spec, [k * n], [1], [0])
+    } else if mode == 1 {
+        index_map(mut spec, [k, n], [n, 1], [0, 1])
     } else {
-        false
+        index_map(mut spec, [k, n], [n, 1], [1, 0])
     }
-    let zp_slot: u64 = if has_zp {
-        let zp_vals: Vec<f32> = [p.zero_point.to_f32() for p in params]
-        emit_op(mut ops, Spec { count: zp_vals.len(), dtype: DTYPE_F32.to_u64() }, .F32(move zp_vals), false)
-    } else {
-        0
+}
+
+// Compressed I8/U8 fallback: HE_CAST(I8/U8 -> F32) -> optional SUB(zp) -> MUL(scale).
+priv fn emit_scaled_weight(prep: QuantSlots, w: WeightLayout, mut ops: Vec<EmittedOp>) -> u64 {
+    let count = w.k * w.n
+    let dtype = DTYPE_F32.to_u64()
+    let cur_slot = emit_op(mut ops, Spec { op: OP_CAST, a: prep.w_slot, count, dtype }, .None, true)
+    if prep.zp_slot is .Some(zp_slot) {
+        let sub_spec = Spec { op: OP_SUB, a: cur_slot, b: zp_slot, count, dtype }
+        apply_quant_scale_map(mut sub_spec, prep.scale_axis_mode, w.k, w.n)
+        cur_slot = emit_op(mut ops, move sub_spec, .None, false)
     }
-    let res = CachedQuantSlots {
-        weight_idx,
-        transpose_w,
-        x_is_i8,
-        mode: QMODE_FALLBACK,
-        w_slot,
-        s_slot,
-        zp_slot,
-        has_zp,
-        scale_axis_mode,
-    }
-    cache.push(res)
-    res
+    let mul_spec = Spec { op: OP_MUL, a: cur_slot, b: prep.s_slot, count, dtype }
+    apply_quant_scale_map(mut mul_spec, prep.scale_axis_mode, w.k, w.n)
+    emit_op(mut ops, move mul_spec, .None, false)
 }
 
 priv fn emit_quantized_matmul(
@@ -1176,142 +1082,24 @@ priv fn emit_quantized_matmul(
     mut cache: Vec<CachedQuantSlots>,
 ) -> u64 fails { heme.Error } {
     let q = g.read_quantized(weight)?
-    let w_shape = q.shape()
-    let k = if transpose_w { w_shape[1] } else { w_shape[0] }
-    let n = if transpose_w { w_shape[0] } else { w_shape[1] }
-    let m = out_count / n
-    let out_dt_code = dtype_code(out_dt).to_u64()
+    let w = WeightLayout.new(q.shape()[0], q.shape()[1], transpose_w)
+    let m = out_count / w.n
     let prep = prepare_quant_weight(
-        q, weight.index(), transpose_w, x_dtype == .I8, m, mut ops, mut cache,
+        q, w, weight.index(), transpose_w, x_dtype == .I8, m, mut ops, mut cache,
     )
-
-    if prep.mode == QMODE_W4A16_INT4 {
-        let spec = Spec {
-            op: OP_QMATMUL,
-            a: x_slot,
-            b: prep.w_slot,
-            c: prep.s_slot,
-            count: out_count,
-            rows: m,
-            cols: n,
-            inner: k,
-            flags: QUANT_W4A16_INT4,
-            dtype: out_dt_code,
+    let spec = matmul_spec(x_slot, prep.w_slot, out_count, m, w.n, w.k, out_dt)
+    match prep.kernel {
+        .Native(flag) => {
+            spec.op = OP_QMATMUL
+            spec.c = prep.s_slot
+            spec.flags = flag
+            if flag == QUANT_W4A16_INT4 { spec.left[0] = w.k }
+            return emit_op(mut ops, move spec, .None, true)
         }
-        spec.left[0] = k
-        return emit_op(mut ops, move spec, .None, true)
+        .Dense => {}
+        .Scaled => { spec.b = emit_scaled_weight(prep, w, mut ops) }
     }
-    if prep.mode == QMODE_W4A16_NF4 {
-        let spec = Spec {
-            op: OP_QMATMUL,
-            a: x_slot,
-            b: prep.w_slot,
-            count: out_count,
-            rows: m,
-            cols: n,
-            inner: k,
-            flags: QUANT_W4A16_NF4,
-            dtype: out_dt_code,
-        }
-        return emit_op(mut ops, move spec, .None, true)
-    }
-    if prep.mode == QMODE_Q4_0 {
-        let spec = Spec {
-            op: OP_QMATMUL,
-            a: x_slot,
-            b: prep.w_slot,
-            count: out_count,
-            rows: m,
-            cols: n,
-            inner: k,
-            flags: QUANT_Q4_0,
-            dtype: out_dt_code,
-        }
-        return emit_op(mut ops, move spec, .None, true)
-    }
-    if prep.mode == QMODE_W8A8 {
-        let spec = Spec {
-            op: OP_QMATMUL,
-            a: x_slot,
-            b: prep.w_slot,
-            c: prep.s_slot,
-            count: out_count,
-            rows: m,
-            cols: n,
-            inner: k,
-            flags: QUANT_W8A8,
-            dtype: out_dt_code,
-        }
-        return emit_op(mut ops, move spec, .None, true)
-    }
-    if prep.mode == QMODE_Q8_0 {
-        let spec = Spec {
-            op: OP_QMATMUL,
-            a: x_slot,
-            b: prep.w_slot,
-            count: out_count,
-            rows: m,
-            cols: n,
-            inner: k,
-            flags: QUANT_Q8_0,
-            dtype: out_dt_code,
-        }
-        return emit_op(mut ops, move spec, .None, true)
-    }
-    if prep.mode == QMODE_DEQ_DENSE {
-        let mm_spec = Spec {
-            op: OP_MATMUL,
-            a: x_slot,
-            b: prep.w_slot,
-            count: out_count,
-            rows: m,
-            cols: n,
-            inner: k,
-            dtype: out_dt_code,
-        }
-        return emit_op(mut ops, move mm_spec, .None, out_dt != .F32)
-    }
-
-    // Compressed I8/U8 fallback: HE_CAST(I8/U8 -> F32) -> optional SUB(zp) -> MUL(scale) -> HE_MATMUL.
-    let kn = k * n
-    let wf_slot = emit_op(
-        mut ops,
-        Spec { op: OP_CAST, a: prep.w_slot, count: kn, dtype: DTYPE_F32.to_u64() },
-        .None,
-        true,
-    )
-    let cur_slot = wf_slot
-    if prep.has_zp {
-        let sub_spec = Spec {
-            op: OP_SUB,
-            a: cur_slot,
-            b: prep.zp_slot,
-            count: kn,
-            dtype: DTYPE_F32.to_u64(),
-        }
-        apply_quant_scale_map(mut sub_spec, prep.scale_axis_mode, k, n)
-        cur_slot = emit_op(mut ops, move sub_spec, .None, false)
-    }
-    let mul_spec = Spec {
-        op: OP_MUL,
-        a: cur_slot,
-        b: prep.s_slot,
-        count: kn,
-        dtype: DTYPE_F32.to_u64(),
-    }
-    apply_quant_scale_map(mut mul_spec, prep.scale_axis_mode, k, n)
-    let w_deq_slot = emit_op(mut ops, move mul_spec, .None, false)
-    let mm_spec = Spec {
-        op: OP_MATMUL,
-        a: x_slot,
-        b: w_deq_slot,
-        count: out_count,
-        rows: m,
-        cols: n,
-        inner: k,
-        dtype: out_dt_code,
-    }
-    emit_op(mut ops, move mm_spec, .None, out_dt != .F32)
+    emit_op(mut ops, move spec, .None, out_dt != .F32)
 }
 
 // --- Native GPU Lowering for `SparseLeaf`/`SparseMatmul` and `Structured24Leaf`/`Structured24Matmul` ---
@@ -1321,6 +1109,15 @@ priv struct CachedDenseWeightSlot {
     priv weight_idx: u64
     priv transposed: bool
     priv slot_id: u64
+}
+
+priv fn cached_dense_slot(cache: [CachedDenseWeightSlot], weight: heme.Node, transposed: bool) -> Option<u64> {
+    for entry in cache {
+        if entry.weight_idx == weight.index() && entry.transposed == transposed {
+            return .Some(entry.slot_id)
+        }
+    }
+    .None
 }
 
 priv fn emit_sparse_matmul(
@@ -1337,38 +1134,22 @@ priv fn emit_sparse_matmul(
     let csr = g.read_sparse(sparse_node)?
     let out_m = if transpose_s { csr.cols() } else { csr.rows() }
     let in_k = if transpose_s { csr.rows() } else { csr.cols() }
-    let w_slot: u64 = for entry in cache {
-        if entry.weight_idx == sparse_node.index() && entry.transposed == transpose_s {
-            break entry.slot_id
-        }
+    let w_slot: u64 = if cached_dense_slot(cache, sparse_node, transpose_s) is .Some(slot) {
+        slot
     } else {
         let dense_w = if transpose_s { csr.transpose().to_dense()? } else { csr.to_dense()? }
-        let sid = emit_op(
-            mut ops,
-            Spec { count: out_m * in_k, dtype: DTYPE_F32.to_u64() },
-            .F32(dense_w.data().to_vec()),
-            false,
-        )
+        let slot_id = emit_f32(mut ops, dense_w.data().to_vec())
         cache.push(CachedDenseWeightSlot {
             weight_idx: sparse_node.index(),
             transposed: transpose_s,
-            slot_id: sid,
+            slot_id,
         })
-        sid
+        slot_id
     }
     let rank = dense_shape.len()
     let cols: u64 = if rank == 1 { 1 } else { dense_shape[rank - 1] }
     let batches = out_count / (out_m * cols)
-    let mm_spec = Spec {
-        op: OP_MATMUL,
-        a: w_slot,
-        b: dense_slot,
-        count: out_count,
-        rows: out_m,
-        cols,
-        inner: in_k,
-        dtype: dtype_code(out_dt).to_u64(),
-    }
+    let mm_spec = matmul_spec(w_slot, dense_slot, out_count, out_m, cols, in_k, out_dt)
     if batches > 1 {
         mm_spec.rank = 1
         mm_spec.dims[0] = batches
@@ -1389,52 +1170,19 @@ priv fn emit_structured24_matmul(
     mut cache: Vec<CachedDenseWeightSlot>,
 ) -> u64 fails { heme.Error } {
     let s24 = g.read_structured24(weight_node)?
-    let w_rows = s24.rows()
-    let w_cols = s24.cols()
-    let k = if transpose_w { w_cols } else { w_rows }
-    let n = if transpose_w { w_rows } else { w_cols }
-    let w_slot: u64 = for entry in cache {
-        if entry.weight_idx == weight_node.index() && entry.transposed == transpose_w {
-            break entry.slot_id
-        }
+    let w = WeightLayout.new(s24.rows(), s24.cols(), transpose_w)
+    let w_slot: u64 = if cached_dense_slot(cache, weight_node, transpose_w) is .Some(slot) {
+        slot
     } else {
-        let dense_raw = s24.to_dense()?
-        let w_vals: Vec<f32> = if transpose_w {
-            let td = dense_raw.data()
-            let t = Vec.filled(k * n, 0.0f32)
-            for r in 0..w_rows {
-                for c in 0..w_cols {
-                    t[c * w_rows + r] = td[r * w_cols + c]
-                }
-            }
-            t
-        } else {
-            dense_raw.data().to_vec()
-        }
-        let sid = emit_op(
-            mut ops,
-            Spec { count: k * n, dtype: DTYPE_F32.to_u64() },
-            .F32(move w_vals),
-            false,
-        )
+        let slot_id = emit_f32(mut ops, w.dense(s24.to_dense()?.data()))
         cache.push(CachedDenseWeightSlot {
             weight_idx: weight_node.index(),
             transposed: transpose_w,
-            slot_id: sid,
+            slot_id,
         })
-        sid
+        slot_id
     }
-    let m = out_count / n
-    let mm_spec = Spec {
-        op: OP_MATMUL,
-        a: x_slot,
-        b: w_slot,
-        count: out_count,
-        rows: m,
-        cols: n,
-        inner: k,
-        dtype: dtype_code(out_dt).to_u64(),
-    }
+    let mm_spec = matmul_spec(x_slot, w_slot, out_count, out_count / w.n, w.n, w.k, out_dt)
     emit_op(mut ops, move mm_spec, .None, out_dt != .F32)
 }
 
@@ -1600,6 +1348,49 @@ priv fn ensure_slot_dtype(
     emit_op(mut ops, move cast_spec, .None, true)
 }
 
+// Packs K and V into one `[rows, 2, plane]` slot in the dtype of K.
+priv fn emit_packed_kv(
+    slot_table: [u64],
+    nodes: [Binding],
+    k: heme.Node,
+    v: heme.Node,
+    rows: u64,
+    plane: u64,
+    mut ops: Vec<EmittedOp>,
+) -> u64 {
+    let k_dt = nodes[k.index()].native_dtype
+    let v_dt = nodes[v.index()].native_dtype
+    let v_slot = ensure_slot_dtype(slot_table[v.index()], v_dt, k_dt, rows * plane, mut ops)
+    emit_concat(mut ops, slot_table[k.index()], v_slot, rows, 1, 1, plane, k_dt)
+}
+
+// Packs two index tensors into one slot: integers stay in the dtype of the first, and only
+// plain `f32` storage keeps floats.
+priv fn emit_packed_indices(
+    slot_table: [u64],
+    nodes: [Binding],
+    a: heme.Node,
+    b: heme.Node,
+    a_cols: u64,
+    b_cols: u64,
+    inner: u64,
+    options: SessionOptions,
+    mut ops: Vec<EmittedOp>,
+) -> u64 {
+    let a_dt = nodes[a.index()].native_dtype
+    let b_dt = nodes[b.index()].native_dtype
+    let dt: DType = if a_dt is .I32 | .I64 {
+        a_dt
+    } else if a_dt is .F32 && options.storage_dtype == .F32 && b_dt is .F32 {
+        .F32
+    } else {
+        .I32
+    }
+    let a_slot = ensure_slot_dtype(slot_table[a.index()], a_dt, dt, a_cols * inner, mut ops)
+    let b_slot = ensure_slot_dtype(slot_table[b.index()], b_dt, dt, b_cols * inner, mut ops)
+    emit_concat(mut ops, a_slot, b_slot, 1, a_cols, b_cols, inner, dt)
+}
+
 priv fn emit_paged_attn(
     g: heme.Graph,
     steps: [heme.Step],
@@ -1611,15 +1402,9 @@ priv fn emit_paged_attn(
     mut ops: Vec<EmittedOp>,
 ) -> u64 fails { heme.Error } {
     let sp = g.paged_attn_spec(node)?
-    let q_idx = sp.q.index()
-    let k_idx = sp.k_cache.index()
-    let v_idx = sp.v_cache.index()
-    let bt_idx = sp.block_tables.index()
-    let cl_idx = sp.context_lens.index()
-
-    let q_sh = steps[q_idx].shape.view_of()
-    let k_sh = steps[k_idx].shape.view_of()
-    let bt_sh = steps[bt_idx].shape.view_of()
+    let q_sh = steps[sp.q.index()].shape.view_of()
+    let k_sh = steps[sp.k_cache.index()].shape.view_of()
+    let bt_sh = steps[sp.block_tables.index()].shape.view_of()
     let num_seqs = q_sh[0]
     let hq = if q_sh.len() == 3 { q_sh[1] } else { q_sh[2] }
     let dh = q_sh[q_sh.len() - 1]
@@ -1627,57 +1412,18 @@ priv fn emit_paged_attn(
     let hkv = k_sh[1]
     let block_size = k_sh[2]
     let max_blocks_per_seq = bt_sh[1]
-    let kv_plane = hkv * block_size * dh
-
-    let k_dt = nodes[k_idx].native_dtype
-    let v_dt = nodes[v_idx].native_dtype
-    let k_slot = slot_table[k_idx]
-    let v_slot = ensure_slot_dtype(slot_table[v_idx], v_dt, k_dt, num_blocks * kv_plane, mut ops)
-
     // Pack K and V into `[num_blocks, 2, Hkv, block_size, Dh]` matching `HE_PAGED_ATTN`.
-    let kv_spec = Spec {
-        op: OP_CONCAT,
-        a: k_slot,
-        b: v_slot,
-        count: 2 * num_blocks * kv_plane,
-        rows: num_blocks,
-        cols: 2,
-        inner: kv_plane,
-        dtype: dtype_code(k_dt).to_u64(),
-    }
-    kv_spec.left[0] = 1
-    kv_spec.left[1] = 1
-    let kv_slot = emit_op(mut ops, move kv_spec, .None, k_dt != .F32)
-
+    let kv_slot = emit_packed_kv(
+        slot_table, nodes, sp.k_cache, sp.v_cache, num_blocks, hkv * block_size * dh, mut ops,
+    )
     // Pack `context_lens [num_seqs]` and `block_tables [num_seqs * max_blocks_per_seq]` into meta slot.
-    let cl_dt = nodes[cl_idx].native_dtype
-    let bt_dt = nodes[bt_idx].native_dtype
-    let meta_dt: DType = if cl_dt is .I32 | .I64 {
-        cl_dt
-    } else if cl_dt is .F32 && options.storage_dtype == .F32 && bt_dt is .F32 {
-        .F32
-    } else {
-        .I32
-    }
-    let bt_count = num_seqs * max_blocks_per_seq
-    let cl_slot = ensure_slot_dtype(slot_table[cl_idx], cl_dt, meta_dt, num_seqs, mut ops)
-    let bt_slot = ensure_slot_dtype(slot_table[bt_idx], bt_dt, meta_dt, bt_count, mut ops)
-    let meta_spec = Spec {
-        op: OP_CONCAT,
-        a: cl_slot,
-        b: bt_slot,
-        count: num_seqs + bt_count,
-        rows: 1,
-        cols: num_seqs + bt_count,
-        inner: 1,
-        dtype: dtype_code(meta_dt).to_u64(),
-    }
-    meta_spec.left[0] = num_seqs
-    meta_spec.left[1] = bt_count
-    let meta_slot = emit_op(mut ops, move meta_spec, .None, meta_dt != .F32)
+    let meta_slot = emit_packed_indices(
+        slot_table, nodes, sp.context_lens, sp.block_tables, num_seqs,
+        num_seqs * max_blocks_per_seq, 1, options, mut ops,
+    )
 
     let pa_spec = lower_paged_attn_spec(
-        slot_table[q_idx],
+        slot_table[sp.q.index()],
         kv_slot,
         meta_slot,
         num_seqs,
@@ -1705,72 +1451,25 @@ priv fn emit_flash_attn_varlen(
     mut ops: Vec<EmittedOp>,
 ) -> u64 fails { heme.Error } {
     let sp = g.flash_attn_varlen_spec(node)?
-    let q_idx = sp.q.index()
-    let k_idx = sp.k.index()
-    let v_idx = sp.v.index()
-    let cu_q_idx = sp.cu_seqlens_q.index()
-    let cu_k_idx = sp.cu_seqlens_k.index()
-
-    let q_sh = steps[q_idx].shape.view_of()
-    let k_sh = steps[k_idx].shape.view_of()
-    let cu_q_sh = steps[cu_q_idx].shape.view_of()
+    let q_sh = steps[sp.q.index()].shape.view_of()
+    let k_sh = steps[sp.k.index()].shape.view_of()
     let total_q = q_sh[0]
     let hq = q_sh[1]
     let dh = q_sh[2]
     let total_k = k_sh[0]
     let hkv = k_sh[1]
-    let cu_len = cu_q_sh[0]
+    let cu_len = steps[sp.cu_seqlens_q.index()].shape[0]
     let num_seqs = cu_len - 1
-    let kv_plane = total_k * hkv * dh
-
-    let k_dt = nodes[k_idx].native_dtype
-    let v_dt = nodes[v_idx].native_dtype
-    let k_slot = slot_table[k_idx]
-    let v_slot = ensure_slot_dtype(slot_table[v_idx], v_dt, k_dt, kv_plane, mut ops)
 
     // Pack K and V into `[2, total_k, Hkv, Dh]` matching `HE_OP_FLASH_ATTN_VARLEN`.
-    let kv_spec = Spec {
-        op: OP_CONCAT,
-        a: k_slot,
-        b: v_slot,
-        count: 2 * kv_plane,
-        rows: 1,
-        cols: 2,
-        inner: kv_plane,
-        dtype: dtype_code(k_dt).to_u64(),
-    }
-    kv_spec.left[0] = 1
-    kv_spec.left[1] = 1
-    let kv_slot = emit_op(mut ops, move kv_spec, .None, k_dt != .F32)
-
+    let kv_slot = emit_packed_kv(slot_table, nodes, sp.k, sp.v, 1, total_k * hkv * dh, mut ops)
     // Pack `cu_seqlens_q [num_seqs + 1]` and `cu_seqlens_k [num_seqs + 1]` into `[2, num_seqs + 1]`.
-    let cu_q_dt = nodes[cu_q_idx].native_dtype
-    let cu_k_dt = nodes[cu_k_idx].native_dtype
-    let cu_dt: DType = if cu_q_dt is .I32 | .I64 {
-        cu_q_dt
-    } else if cu_q_dt is .F32 && options.storage_dtype == .F32 && cu_k_dt is .F32 {
-        .F32
-    } else {
-        .I32
-    }
-    let cu_q_slot = ensure_slot_dtype(slot_table[cu_q_idx], cu_q_dt, cu_dt, cu_len, mut ops)
-    let cu_k_slot = ensure_slot_dtype(slot_table[cu_k_idx], cu_k_dt, cu_dt, cu_len, mut ops)
-    let cu_spec = Spec {
-        op: OP_CONCAT,
-        a: cu_q_slot,
-        b: cu_k_slot,
-        count: 2 * cu_len,
-        rows: 1,
-        cols: 2,
-        inner: cu_len,
-        dtype: dtype_code(cu_dt).to_u64(),
-    }
-    cu_spec.left[0] = 1
-    cu_spec.left[1] = 1
-    let cu_slot = emit_op(mut ops, move cu_spec, .None, cu_dt != .F32)
+    let cu_slot = emit_packed_indices(
+        slot_table, nodes, sp.cu_seqlens_q, sp.cu_seqlens_k, 1, 1, cu_len, options, mut ops,
+    )
 
     let fa_spec = lower_flash_attn_varlen_spec(
-        slot_table[q_idx],
+        slot_table[sp.q.index()],
         kv_slot,
         cu_slot,
         num_seqs,
@@ -1846,10 +1545,11 @@ priv fn emit_unfold3d(
     out_shape: [u64],
     x_slot: u64,
     w: heme.Window3d,
-    dt_code: u64,
-    use_typed: bool,
+    dt: DType,
     mut ops: Vec<EmittedOp>,
 ) -> u64 {
+    let dt_code = dtype_code(dt).to_u64()
+    let use_typed = dt != .F32
     let n = x_shape[0]
     let d_in = x_shape[1]
     let h_in = x_shape[2]
@@ -1890,42 +1590,16 @@ priv fn emit_unfold3d(
     let unf_slot = emit_op(mut ops, move unf_spec, .None, use_typed)
 
     let spatial_patch = out_h * out_w * kh * kw * c_in
-    let slice_count = n * out_d * spatial_patch
     let slice_slots: Vec<u64> = Vec.with_capacity(kd)
     for td in 0..kd {
-        let sl_spec = Spec {
-            op: OP_SLICE,
-            a: unf_slot,
-            count: slice_count,
-            rows: n,
-            cols: out_d,
-            inner: spatial_patch,
-            dtype: dt_code,
-        }
-        sl_spec.left[0] = d_pad
-        sl_spec.left[1] = td * dd
-        sl_spec.left[2] = sd
-        slice_slots.push(emit_op(mut ops, move sl_spec, .None, use_typed))
+        slice_slots.push(emit_slice(mut ops, unf_slot, d_pad, td * dd, sd, n, out_d, spatial_patch, dt))
     }
 
-    if kd == 1 { return slice_slots[0] }
     let cat_rows = n * out_d * out_h * out_w
     let cat_inner = kh * kw * c_in
     let acc_slot = slice_slots[0]
     for td in 1..kd {
-        let cat_spec = Spec {
-            op: OP_CONCAT,
-            a: acc_slot,
-            b: slice_slots[td],
-            count: cat_rows * (td + 1) * cat_inner,
-            rows: cat_rows,
-            cols: td + 1,
-            inner: cat_inner,
-            dtype: dt_code,
-        }
-        cat_spec.left[0] = td
-        cat_spec.left[1] = 1
-        acc_slot = emit_op(mut ops, move cat_spec, .None, use_typed)
+        acc_slot = emit_concat(mut ops, acc_slot, slice_slots[td], cat_rows, td, 1, cat_inner, dt)
     }
     acc_slot
 }
@@ -1936,10 +1610,10 @@ priv fn emit_fold3d(
     patch_slot: u64,
     w: heme.Window3d,
     dt: DType,
-    use_typed: bool,
     mut ops: Vec<EmittedOp>,
 ) -> u64 fails { Error } {
     let dt_code = dtype_code(dt).to_u64()
+    let use_typed = dt != .F32
     let n = vol_shape[0]
     let d_in = vol_shape[1]
     let h_in = vol_shape[2]
@@ -1957,13 +1631,7 @@ priv fn emit_fold3d(
     let d_pad = d_in + 2 * pd
     let pad_count = n * d_pad * h_in * w_in * c_in
 
-    let acc_slot: u64 = if dt != .F32 {
-        let zbytes = Vec.filled(dt.byte_size(pad_count)?, 0u8)
-        emit_op(mut ops, Spec { count: pad_count, dtype: dt_code }, .Bytes(move zbytes), true)
-    } else {
-        emit_op(mut ops, Spec { count: pad_count, dtype: dt_code }, .F32(Vec.filled(pad_count, 0.0)), false)
-    }
-
+    let acc_slot = emit_zeros(mut ops, dt, pad_count)?
     let win2d = make_2d_window(w)
     let slice_rows = n * out_d * out_h * out_w
     let slice_inner = kh * kw * c_in
@@ -1973,26 +1641,14 @@ priv fn emit_fold3d(
         let p_slot = if kd == 1 {
             patch_slot
         } else {
-            let sl = Spec {
-                op: OP_SLICE,
-                a: patch_slot,
-                count: slice_rows * slice_inner,
-                rows: slice_rows,
-                cols: 1,
-                inner: slice_inner,
-                dtype: dt_code,
-            }
-            sl.left[0] = kd
-            sl.left[1] = td
-            sl.left[2] = 1
-            emit_op(mut ops, move sl, .None, use_typed)
+            emit_slice(mut ops, patch_slot, kd, td, 1, slice_rows, 1, slice_inner, dt)
         }
         let f_spec = Spec { op: OP_FOLD, a: p_slot, count: fold_count, dtype: dt_code }
         image_spec(mut f_spec, [n * out_d, h_in, w_in, c_in], [n * out_d, out_h, out_w, kh, kw, c_in], win2d)
         let folded_slot = emit_op(mut ops, move f_spec, .None, use_typed)
 
         let idx_vals = Vec.from_fn(out_d) { od => (od * sd + td * dd).to_f32() }
-        let idx_slot = emit_op(mut ops, Spec { count: out_d, dtype: DTYPE_F32.to_u64() }, .F32(move idx_vals), false)
+        let idx_slot = emit_f32(mut ops, move idx_vals)
 
         let iadd = Spec {
             op: OP_INDEX_ADD,
@@ -2010,65 +1666,100 @@ priv fn emit_fold3d(
     }
 
     if pd == 0 { return acc_slot }
-    let crop = Spec {
-        op: OP_SLICE,
-        a: acc_slot,
-        count: n * d_in * h_in * w_in * c_in,
-        rows: n,
-        cols: d_in,
-        inner: h_in * w_in * c_in,
-        dtype: dt_code,
-    }
-    crop.left[0] = d_pad
-    crop.left[1] = pd
-    crop.left[2] = 1
-    emit_op(mut ops, move crop, .None, use_typed)
+    emit_slice(mut ops, acc_slot, d_pad, pd, 1, n, d_in, h_in * w_in * c_in, dt)
 }
 
 // --- Full ABI v4 Plan Compilation ---
 
-priv fn apply_quant_scale_map(mut spec: Spec, mode: u64, k: u64, n: u64) {
-    if mode == 0 {
-        index_map(mut spec, [k * n], [1], [0])
-    } else if mode == 1 {
-        index_map(mut spec, [k, n], [n, 1], [0, 1])
-    } else {
-        index_map(mut spec, [k, n], [n, 1], [1, 0])
+priv fn new_plan(step_count: u64, total_shape_dims: u64, collect_meta: bool) -> Plan {
+    Plan {
+        nodes: Vec.with_capacity(step_count),
+        shape_pool: Vec.with_capacity(total_shape_dims),
+        op_labels: if collect_meta { Vec.with_capacity(step_count) } else { [] },
+        node_names: [],
+        count: 0,
+        ops: [],
+        cf_entries: [],
     }
 }
 
-priv fn push_binding(
-    mut nodes: Vec<Binding>,
-    mut shape_pool: Vec<u64>,
-    mut op_labels: Vec<OpLabel>,
+// Records the slot of the next step after `plan.count` operations were emitted. A `virtual` step
+// has no slot of its own because the operation that reads it absorbed it.
+@inline(always)
+priv fn bind_step(
+    mut plan: Plan,
+    g: heme.Graph,
     step: heme.Step,
     numel: u64,
     native_dtype: DType,
-    leaf: Option<heme.Leaf>,
-    slot_id: u64,
-    prefix: u64,
-    is_reshape: bool,
+    slot: u64,
     is_virtual: bool,
-    op_label: OpLabel,
     collect_meta: bool,
 ) {
-    let shape_off = shape_pool.len().to_u32()
-    let shape_len = step.shape.len().to_u32()
-    for d in step.shape { shape_pool.push(d) }
-    nodes.push(Binding {
+    let shape_off = plan.shape_pool.len().to_u32()
+    for d in step.shape { plan.shape_pool.push(d) }
+    if collect_meta {
+        if g.node_name(step.node) is .Some(name) { plan.node_names.push((plan.nodes.len(), move name)) }
+        plan.op_labels.push(step_op_label(step.op))
+    }
+    plan.nodes.push(Binding {
         node: step.node,
-        slot: slot_id,
-        prefix,
+        slot,
+        prefix: plan.count,
         numel,
         shape_off,
-        shape_len,
+        shape_len: step.shape.len().to_u32(),
         heme_dtype: step.dtype,
         native_dtype,
-        leaf,
-        is_reshape,
+        leaf: if step.op is .Leaf(kind) { .Some(kind) } else { .None },
+        is_reshape: !is_virtual && step.op is .Reshape(_),
         is_virtual,
     })
-    if collect_meta { op_labels.push(op_label) }
+}
+
+priv fn push_staging_entry(mut plan: Plan, step: heme.Step, slot: u64) {
+    plan.cf_entries.push(CfStagingEntry {
+        node: step.node,
+        step_index: plan.nodes.len(),
+        slot,
+        heme_dtype: step.dtype,
+    })
+}
+
+priv fn emit_conv3d(
+    cf: Conv3dFusion,
+    xs: [u64],
+    slot_table: [u64],
+    dt: DType,
+    mut ops: Vec<EmittedOp>,
+) -> u64 {
+    let w = cf.win
+    let voxels = xs[0] * cf.out_d * cf.out_h * cf.out_w
+    let spec = Spec {
+        op: OP_CONV3D,
+        a: slot_table[cf.x.index()],
+        b: slot_table[cf.weight.index()],
+        count: voxels * cf.out_c,
+        rows: voxels,
+        cols: cf.out_c,
+        inner: w.depth.to_u64() * w.height.to_u64() * w.width.to_u64() * (xs[4] / cf.groups),
+        rank: 5,
+        dtype: dtype_code(dt).to_u64(),
+    }
+    for i in 0..5 { spec.dims[i] = xs[i] }
+    spec.dims[5] = cf.out_d
+    spec.dims[6] = cf.out_h
+    spec.dims[7] = cf.out_w
+    spec.dims[8] = cf.out_c
+    let window = [
+        w.depth, w.height, w.width,
+        w.stride_d, w.stride_h, w.stride_w,
+        w.padding_d, w.padding_h, w.padding_w,
+        w.dilation_d, w.dilation_h, w.dilation_w,
+    ]
+    for i in 0..window.len() { spec.left[i] = window[i].to_u64() }
+    spec.left[12] = cf.groups
+    emit_op(mut ops, move spec, .None, dt != .F32)
 }
 
 priv fn validate_direct_op(op: heme.Op) fails { heme.Error } {
@@ -2108,15 +1799,7 @@ priv fn compile_plan(
     g: heme.Graph,
     options: SessionOptions,
 ) -> Plan fails { Error, heme.Error } {
-    compile_plan_ex(g, options, true)?
-}
-
-priv fn compile_plan_ex(
-    g: heme.Graph,
-    options: SessionOptions,
-    collect_meta: bool,
-) -> Plan fails { Error, heme.Error } {
-    compile_plan_with_plugins(g, options, collect_meta, [])?
+    compile_plan_with_plugins(g, options, true, [])?
 }
 
 priv fn compile_plan_with_plugins(
@@ -2128,10 +1811,9 @@ priv fn compile_plan_with_plugins(
     let steps = g.steps()
     let n = steps.len()
     let first_cf_idx = n
-    let has_cf = false
     let has_unfold3d = false
     let total_shape_dims: u64 = 0
-    let is_cf_step: Vec<bool> = []
+    let staged: Vec<bool> = []
 
     for i in 0..n {
         let step = steps[i]
@@ -2140,15 +1822,8 @@ priv fn compile_plan_with_plugins(
         total_shape_dims += rank
         if step.op is .Unfold3d(_, _) {
             has_unfold3d = true
-        } else if is_cf_primary_op_for(g, steps, step) {
-            if !has_cf {
-                has_cf = true
-                is_cf_step = Vec.filled(n, false)
-            }
-            is_cf_step[i] = true
-            if i < first_cf_idx { first_cf_idx = i }
-        } else if has_cf && step.op is .AuxOutput(primary, _) && is_cf_step[primary.index()] {
-            is_cf_step[i] = true
+        } else if mark_host_staged(g, steps, i, mut staged) && i < first_cf_idx {
+            first_cf_idx = i
         }
     }
 
@@ -2169,13 +1844,9 @@ priv fn compile_plan_with_plugins(
         conv3d_fusions = move cf
     }
 
-    let nodes: Vec<Binding> = Vec.with_capacity(n)
-    let shape_pool: Vec<u64> = Vec.with_capacity(total_shape_dims)
-    let op_labels: Vec<OpLabel> = if collect_meta { Vec.with_capacity(n) } else { [] }
-    let node_names: Vec<(u64, str)> = []
+    let plan = new_plan(n, total_shape_dims, collect_meta)
+    plan.ops = Vec.with_capacity(n)
     let slot_table = Vec.filled(n, 0u64)
-    let ops: Vec<EmittedOp> = Vec.with_capacity(n)
-    let cf_entries: Vec<CfStagingEntry> = []
     let quant_cache: Vec<CachedQuantSlots> = []
     let sparse_cache: Vec<CachedDenseWeightSlot> = []
     let s24_cache: Vec<CachedDenseWeightSlot> = []
@@ -2185,201 +1856,88 @@ priv fn compile_plan_with_plugins(
         let dims = step.shape.view_of()
         let count = heme.elements(dims)?
         let cuda_dt = DType.from_heme(step.dtype)
-        if collect_meta {
-            if g.node_name(step.node) is .Some(nm) {
-                node_names.push((i, move nm))
-            }
-        }
 
         if (step.op is .QuantizedLeaf(_) | .SparseLeaf(_) | .Structured24Leaf(_))
             || (has_unfold3d && skip_fused[i]) {
-            push_binding(
-                mut nodes, mut shape_pool, mut op_labels, step, count, cuda_dt, .None, 0, ops.len(),
-                false, true, step_op_label(step.op), collect_meta,
-            )
+            bind_step(mut plan, g, step, count, cuda_dt, 0, true, collect_meta)
             continue
         }
 
         if step.op is .Reshape(source) {
-            let src_b = nodes[source.index()]
-            let src_slot = src_b.slot
-            let src_dt = src_b.native_dtype
-            slot_table[i] = src_slot
-            push_binding(
-                mut nodes, mut shape_pool, mut op_labels, step, count, src_dt, .None, src_slot,
-                ops.len(), true, false, .Reshape, collect_meta,
-            )
+            let src = plan.nodes[source.index()]
+            slot_table[i] = src.slot
+            bind_step(mut plan, g, step, count, src.native_dtype, src.slot, false, collect_meta)
             continue
         }
 
-        if has_cf && is_cf_step[i] {
-            let dt_code = dtype_code(cuda_dt).to_u64()
-            let native_dt = resolve_native_slot_dtype(cuda_dt, 0, count, options.storage_dtype)
-            let slot_id = if cuda_dt != .F32 {
-                let zbytes = Vec.filled(cuda_dt.byte_size(count)?, 0u8)
-                emit_op(mut ops, Spec { count, dtype: dt_code }, .Bytes(move zbytes), true)
-            } else {
-                emit_op(mut ops, Spec { count, dtype: dt_code }, .F32(Vec.filled(count, 0.0)), false)
-            }
-            slot_table[i] = slot_id
-            cf_entries.push(CfStagingEntry {
-                node: step.node,
-                step_index: i,
-                slot: slot_id,
-                heme_dtype: step.dtype,
-            })
-            push_binding(
-                mut nodes, mut shape_pool, mut op_labels, step, count, native_dt, .None, slot_id,
-                ops.len(), false, false, step_op_label(step.op), collect_meta,
-            )
-            continue
-        }
-
-        if has_unfold3d && conv3d_fusions[i] is .Some(cf) {
-            let xs = steps[cf.x.index()].shape.view_of()
-            let kd = cf.win.depth.to_u64()
-            let kh = cf.win.height.to_u64()
-            let kw = cf.win.width.to_u64()
-            let k_elems = kd * kh * kw * (xs[4] / cf.groups)
-            let m_vox = xs[0] * cf.out_d * cf.out_h * cf.out_w
-            let spec_count = m_vox * cf.out_c
-            let spec = Spec {
-                op: OP_CONV3D,
-                a: slot_table[cf.x.index()],
-                b: slot_table[cf.weight.index()],
-                count: spec_count,
-                rows: m_vox,
-                cols: cf.out_c,
-                inner: k_elems,
-                rank: 5,
-                flags: 0,
-                dtype: dtype_code(cuda_dt).to_u64(),
-            }
-            spec.dims[0] = xs[0]
-            spec.dims[1] = xs[1]
-            spec.dims[2] = xs[2]
-            spec.dims[3] = xs[3]
-            spec.dims[4] = xs[4]
-            spec.dims[5] = cf.out_d
-            spec.dims[6] = cf.out_h
-            spec.dims[7] = cf.out_w
-            spec.dims[8] = cf.out_c
-            spec.left[0] = kd
-            spec.left[1] = kh
-            spec.left[2] = kw
-            spec.left[3] = cf.win.stride_d.to_u64()
-            spec.left[4] = cf.win.stride_h.to_u64()
-            spec.left[5] = cf.win.stride_w.to_u64()
-            spec.left[6] = cf.win.padding_d.to_u64()
-            spec.left[7] = cf.win.padding_h.to_u64()
-            spec.left[8] = cf.win.padding_w.to_u64()
-            spec.left[9] = cf.win.dilation_d.to_u64()
-            spec.left[10] = cf.win.dilation_h.to_u64()
-            spec.left[11] = cf.win.dilation_w.to_u64()
-            spec.left[12] = cf.groups
-            let native_dt = resolve_native_slot_dtype(cuda_dt, OP_CONV3D, spec_count, options.storage_dtype)
-            let slot_id = emit_op(mut ops, move spec, .None, cuda_dt != .F32)
-            slot_table[i] = slot_id
-            push_binding(
-                mut nodes, mut shape_pool, mut op_labels, step, count, native_dt, .None, slot_id,
-                ops.len(), false, false, .Conv3d, collect_meta,
-            )
-            continue
-        }
-
-        let (slot_id, native_dt, leaf, label): (u64, DType, Option<heme.Leaf>, OpLabel) = match step.op {
-            .QuantizedMatmul { x, weight, transpose_w } => {
-                let x_dt = nodes[x.index()].native_dtype
-                let sid = emit_quantized_matmul(
-                    g, weight, transpose_w, slot_table[x.index()], x_dt, count, cuda_dt,
-                    mut ops, mut quant_cache,
+        let is_staged = !staged.is_empty() && staged[i]
+        let fusion: Option<Conv3dFusion> = if has_unfold3d && !is_staged { conv3d_fusions[i] } else { .None }
+        let slot_id: u64 = if is_staged {
+            let slot = emit_zeros(mut plan.ops, cuda_dt, count)?
+            push_staging_entry(mut plan, step, slot)
+            slot
+        } else if fusion is .Some(cf) {
+            emit_conv3d(cf, steps[cf.x.index()].shape.view_of(), slot_table, cuda_dt, mut plan.ops)
+        } else {
+            match step.op {
+                .QuantizedMatmul { x, weight, transpose_w } => emit_quantized_matmul(
+                    g, weight, transpose_w, slot_table[x.index()], plan.nodes[x.index()].native_dtype,
+                    count, cuda_dt, mut plan.ops, mut quant_cache,
                 )?
-                (sid, resolve_native_slot_dtype(cuda_dt, OP_QMATMUL, count, options.storage_dtype),
-                    .None, .QuantizedMatmul)
-            }
-            .SparseMatmul { sparse, dense, transpose_s } => {
-                let sid = emit_sparse_matmul(
+                .SparseMatmul { sparse, dense, transpose_s } => emit_sparse_matmul(
                     g, sparse, transpose_s, slot_table[dense.index()],
-                    steps[dense.index()].shape.view_of(), count, cuda_dt, mut ops, mut sparse_cache,
+                    steps[dense.index()].shape.view_of(), count, cuda_dt, mut plan.ops,
+                    mut sparse_cache,
                 )?
-                (sid, resolve_native_slot_dtype(cuda_dt, OP_MATMUL, count, options.storage_dtype),
-                    .None, .SparseMatmul)
-            }
-            .Structured24Matmul { x, weight, transpose_w } => {
-                let sid = emit_structured24_matmul(
-                    g, weight, transpose_w, slot_table[x.index()], count, cuda_dt,
-                    mut ops, mut s24_cache,
+                .Structured24Matmul { x, weight, transpose_w } => emit_structured24_matmul(
+                    g, weight, transpose_w, slot_table[x.index()], count, cuda_dt, mut plan.ops,
+                    mut s24_cache,
                 )?
-                (sid, resolve_native_slot_dtype(cuda_dt, OP_MATMUL, count, options.storage_dtype),
-                    .None, .Structured24Matmul)
-            }
-            .Unfold3d(x, win) => {
-                let sid = emit_unfold3d(
-                    steps[x.index()].shape.view_of(), dims, slot_table[x.index()], win,
-                    dtype_code(cuda_dt).to_u64(), cuda_dt != .F32, mut ops,
+                .Unfold3d(x, win) => emit_unfold3d(
+                    steps[x.index()].shape.view_of(), dims, slot_table[x.index()], win, cuda_dt,
+                    mut plan.ops,
                 )
-                (sid, resolve_native_slot_dtype(cuda_dt, OP_UNFOLD, count, options.storage_dtype),
-                    .None, .Unfold3d)
-            }
-            .Fold3d(patches, win) => {
-                let sid = emit_fold3d(
+                .Fold3d(patches, win) => emit_fold3d(
                     steps[patches.index()].shape.view_of(), dims, slot_table[patches.index()], win,
-                    cuda_dt, cuda_dt != .F32, mut ops,
+                    cuda_dt, mut plan.ops,
                 )?
-                (sid, resolve_native_slot_dtype(cuda_dt, OP_FOLD, count, options.storage_dtype),
-                    .None, .Fold3d)
-            }
-            .PagedAttn(_) => {
-                let sid = emit_paged_attn(
-                    g, steps, slot_table, nodes, step.node, cuda_dt, options, mut ops,
+                .PagedAttn(_) => emit_paged_attn(
+                    g, steps, slot_table, plan.nodes, step.node, cuda_dt, options, mut plan.ops,
                 )?
-                (sid, resolve_native_slot_dtype(cuda_dt, OP_PAGED_ATTN, count, options.storage_dtype),
-                    .None, .PagedAttn)
-            }
-            .FlashAttnVarlen(_) => {
-                let sid = emit_flash_attn_varlen(
-                    g, steps, slot_table, nodes, step.node, cuda_dt, options, mut ops,
+                .FlashAttnVarlen(_) => emit_flash_attn_varlen(
+                    g, steps, slot_table, plan.nodes, step.node, cuda_dt, options, mut plan.ops,
                 )?
-                (sid, resolve_native_slot_dtype(cuda_dt, OP_FLASH_ATTN_VARLEN, count, options.storage_dtype),
-                    .None, .FlashAttnVarlen)
-            }
-            .Custom(_) => {
-                let sid = emit_custom_op(
-                    g, slot_table, step.node, count, cuda_dt, custom_plugins, mut ops,
+                .Custom(_) => emit_custom_op(
+                    g, slot_table, step.node, count, cuda_dt, custom_plugins, mut plan.ops,
                 )?
-                (sid, resolve_native_slot_dtype(cuda_dt, OP_CUSTOM, count, options.storage_dtype),
-                    .None, .Custom)
-            }
-            _ => {
-                let spec = lower_with_slots(steps, step, slot_table, nodes, count, cuda_dt)?
-                let ndt = resolve_native_slot_dtype(cuda_dt, spec.op, count, options.storage_dtype)
-                let lf: Option<heme.Leaf> = if step.op is .Leaf(kind) { .Some(kind) } else { .None }
-                let (init, use_typed): (EmittedInit, bool) = if step.op is .Leaf(_) {
-                    if cuda_dt != .F32 {
-                        let tt = g.typed_read(step.node)?
-                        (.Bytes(tt.bytes().to_vec()), true)
+                _ => {
+                    let spec = lower_with_slots(steps, step, slot_table, plan.nodes, count, cuda_dt)?
+                    let (init, use_typed): (EmittedInit, bool) = if step.op is .Leaf(_) {
+                        if cuda_dt != .F32 {
+                            (.Bytes(g.typed_read(step.node)?.bytes().to_vec()), true)
+                        } else {
+                            (.GraphLeaf(step.node), false)
+                        }
                     } else {
-                        (.GraphLeaf(step.node), false)
+                        (.None, cuda_dt != .F32 || step.op is .Cast(_, _))
                     }
-                } else {
-                    (.None, cuda_dt != .F32 || step.op is .Cast(_, _))
+                    emit_op(mut plan.ops, move spec, move init, use_typed)
                 }
-                (emit_op(mut ops, move spec, move init, use_typed), ndt, lf, step_op_label(step.op))
             }
         }
+        plan.count = plan.ops.len()
         slot_table[i] = slot_id
-        push_binding(
-            mut nodes, mut shape_pool, mut op_labels, step, count, native_dt, leaf, slot_id,
-            ops.len(), false, false, label, collect_meta,
+        let native_dt = resolve_native_slot_dtype(
+            cuda_dt, plan.ops[slot_id].spec.op, count, options.storage_dtype,
         )
+        bind_step(mut plan, g, step, count, native_dt, slot_id, false, collect_meta)
+        if collect_meta && fusion.is_some() { plan.op_labels[i] = .Conv3d }
     }
-
-    let total = ops.len()
-    Plan { nodes, shape_pool, op_labels, node_names, count: total, ops, cf_entries }
+    plan
 }
 
 /// Streams a single-device plan straight into `Native.append`/`append_typed` without materializing
-/// `Vec<EmittedOp>`, falling back to `compile_plan_ex` only for multi-op expansions (`Unfold3d`,
+/// `Vec<EmittedOp>`, falling back to `compile_plan` only for multi-op expansions (`Unfold3d`,
 /// `Fold3d`, `QuantizedMatmul`). Preserves exact validation precedence prior to `open_native`.
 priv fn open_and_configure_direct(
     g: heme.Graph,
@@ -2401,11 +1959,10 @@ priv fn open_and_configure_with_plugins(
 ) -> (u64, Plan) needs { Native } fails { Error, heme.Error } {
     let steps = g.steps()
     let n = steps.len()
-    let has_cf = false
     let has_complex = !custom_plugins.is_empty()
     let non_emitted: u64 = 0
     let total_shape_dims: u64 = 0
-    let is_cf_step: Vec<bool> = []
+    let staged: Vec<bool> = []
 
     for i in 0..n {
         let step = steps[i]
@@ -2413,15 +1970,8 @@ priv fn open_and_configure_with_plugins(
         if rank > MAX_RANK { fail Error.RankLimit(rank) }
         total_shape_dims += rank
         let _ = DType.from_heme(step.dtype)
-        if is_cf_primary_op_for(g, steps, step) {
-            if !has_cf {
-                has_cf = true
-                is_cf_step = Vec.filled(n, false)
-            }
-            is_cf_step[i] = true
-        } else if has_cf && step.op is .AuxOutput(primary, _) && is_cf_step[primary.index()] {
-            is_cf_step[i] = true
-        } else if step.op is .Unfold3d(_, _) | .Fold3d(_, _)
+        if mark_host_staged(g, steps, i, mut staged) { continue }
+        if step.op is .Unfold3d(_, _) | .Fold3d(_, _)
             | .QuantizedMatmul { .. }
             | .SparseMatmul { .. }
             | .Structured24Matmul { .. }
@@ -2453,47 +2003,31 @@ priv fn open_and_configure_with_plugins(
     errdefer Native.close(handle)
     apply_options(handle, options)?
 
-    let nodes: Vec<Binding> = Vec.with_capacity(n)
-    let shape_pool: Vec<u64> = Vec.with_capacity(total_shape_dims)
-    let op_labels: Vec<OpLabel> = if collect_meta { Vec.with_capacity(n) } else { [] }
-    let node_names: Vec<(u64, str)> = []
+    let plan = new_plan(n, total_shape_dims, collect_meta)
     let slot_table = Vec.filled(n, 0u64)
-    let cf_entries: Vec<CfStagingEntry> = []
-    let emitted: u64 = 0
 
     for i in 0..n {
         let step = steps[i]
         let dims = step.shape.view_of()
         let count = slice_prod(dims, 0, dims.len())
         let cuda_dt = DType.from_heme(step.dtype)
-        if collect_meta {
-            if g.node_name(step.node) is .Some(nm) {
-                node_names.push((i, move nm))
-            }
-        }
 
         if step.op is .QuantizedLeaf(_) | .SparseLeaf(_) | .Structured24Leaf(_) {
-            push_binding(
-                mut nodes, mut shape_pool, mut op_labels, step, count, cuda_dt, .None, 0, emitted,
-                false, true, step_op_label(step.op), collect_meta,
-            )
+            bind_step(mut plan, g, step, count, cuda_dt, 0, true, collect_meta)
             continue
         }
 
         if step.op is .Reshape(source) {
-            let src_b = nodes[source.index()]
-            slot_table[i] = src_b.slot
-            push_binding(
-                mut nodes, mut shape_pool, mut op_labels, step, count, src_b.native_dtype, .None,
-                src_b.slot, emitted, true, false, .Reshape, collect_meta,
-            )
+            let src = plan.nodes[source.index()]
+            slot_table[i] = src.slot
+            bind_step(mut plan, g, step, count, src.native_dtype, src.slot, false, collect_meta)
             continue
         }
 
-        if has_cf && is_cf_step[i] {
-            let dt_code = dtype_code(cuda_dt).to_u64()
-            let native_dt = resolve_native_slot_dtype(cuda_dt, 0, count, options.storage_dtype)
-            let spec = Spec { count, dtype: dt_code }
+        let slot_id = plan.count
+        let op_code: u64 = 0
+        if !staged.is_empty() && staged[i] {
+            let spec = Spec { count, dtype: dtype_code(cuda_dt).to_u64() }
             if cuda_dt != .F32 {
                 let zbytes = Vec.filled(cuda_dt.byte_size(count)?, 0u8)
                 check_status(Native.append_typed(handle, spec, zbytes))?
@@ -2501,61 +2035,33 @@ priv fn open_and_configure_with_plugins(
                 let zvals = Vec.filled(count, 0.0f32)
                 check_status(Native.append(handle, spec, zvals))?
             }
-            let slot_id = emitted
-            emitted += 1
-            slot_table[i] = slot_id
-            cf_entries.push(CfStagingEntry {
-                node: step.node,
-                step_index: i,
-                slot: slot_id,
-                heme_dtype: step.dtype,
-            })
-            let lbl = if collect_meta { step_op_label(step.op) } else { OpLabel.ExtendedOp }
-            push_binding(
-                mut nodes, mut shape_pool, mut op_labels, step, count, native_dt, .None, slot_id,
-                emitted, false, false, lbl, collect_meta,
-            )
-            continue
-        }
-
-        let spec = lower_with_slots(steps, step, slot_table, nodes, count, cuda_dt)?
-        let ndt = resolve_native_slot_dtype(cuda_dt, spec.op, count, options.storage_dtype)
-        let lf: Option<heme.Leaf> = if step.op is .Leaf(kind) { .Some(kind) } else { .None }
-        if step.op is .Leaf(_) {
-            if cuda_dt != .F32 {
-                let tt = g.typed_read(step.node)?
-                check_status(Native.append_typed(handle, spec, tt.bytes()))?
-            } else {
-                check_status(Native.append(handle, spec, g.read(step.node)?.data()))?
-            }
-        } else if cuda_dt != .F32 || step.op is .Cast(_, _) {
-            check_status(Native.append_typed(handle, spec, []))?
+            push_staging_entry(mut plan, step, slot_id)
         } else {
-            check_status(Native.append(handle, spec, []))?
+            let spec = lower_with_slots(steps, step, slot_table, plan.nodes, count, cuda_dt)?
+            op_code = spec.op
+            if step.op is .Leaf(_) {
+                if cuda_dt != .F32 {
+                    let tt = g.typed_read(step.node)?
+                    check_status(Native.append_typed(handle, spec, tt.bytes()))?
+                } else {
+                    check_status(Native.append(handle, spec, g.read(step.node)?.data()))?
+                }
+            } else if cuda_dt != .F32 || step.op is .Cast(_, _) {
+                check_status(Native.append_typed(handle, spec, []))?
+            } else {
+                check_status(Native.append(handle, spec, []))?
+            }
         }
-        let slot_id = emitted
-        emitted += 1
+        plan.count += 1
         slot_table[i] = slot_id
-        let lbl = if collect_meta { step_op_label(step.op) } else { OpLabel.ExtendedOp }
-        push_binding(
-            mut nodes, mut shape_pool, mut op_labels, step, count, ndt, lf, slot_id,
-            emitted, false, false, lbl, collect_meta,
-        )
+        let native_dt = resolve_native_slot_dtype(cuda_dt, op_code, count, options.storage_dtype)
+        bind_step(mut plan, g, step, count, native_dt, slot_id, false, collect_meta)
     }
 
     for update in g.updates() {
         check_status(Native.update(
             handle, slot_table[update.target.index()], slot_table[update.source.index()],
         ))?
-    }
-    let plan = Plan {
-        nodes,
-        shape_pool,
-        op_labels,
-        node_names,
-        count: emitted,
-        ops: [],
-        cf_entries,
     }
     (handle, move plan)
 }

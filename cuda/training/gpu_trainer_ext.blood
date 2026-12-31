@@ -189,22 +189,11 @@ priv fn gt_assign_batch_inputs(
     }
 }
 
-priv fn gt_session_eval_loss(
-    mut session: Session,
-    loss_node: heme.Node,
-    loss_slot: u64,
-    loss_fast: bool,
-) -> f32 needs { Native } fails { Error, heme.Error } {
-    session.forward_to(loss_node)?
-    if loss_fast {
-        gt_read_slot_scalar(session.handle, loss_slot)?
-    } else {
-        session.read(loss_node)?.item()?
-    }
-}
-
-priv fn gt_map_cuda_err<T>(mut ge: Option<Error>, e: Error) -> T fails { heme.Error } {
-    gt_fail(mut ge, e)?
+/// Position in a caller-owned list of batches.
+@derive(Copy)
+priv struct GtCursor {
+    pos: u64
+    len: u64
 }
 
 /// Trains a `Session` over pre-collated multi-input batches supporting arbitrary combinations of
@@ -219,103 +208,67 @@ pub fn GpuTrainer.fit_session_multi_input(
     on_epoch: (heme.EpochSummary) -> bool fails E,
 ) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error, E } {
     let .Some(loss_node) = session.loss else { fail heme.Error.NoOptimizer }
-    let loss_b = plan_lookup(session.plan, loss_node)?
-    let loss_fast = session.cf_host.is_none()
-        && loss_b.shape_len == 0
-        && !loss_b.is_virtual
-        && is_float_cuda_dtype(loss_b.native_dtype)
-    let loss_slot = loss_b.slot
-    let (ckpt_slots, ckpt_elems, ckpt_dtypes) = gt_collect_plan_checkpoint_slots(session.plan)
-    let cur_lr = gt_session_initial_lr(session)?
-    let train_cursor: u64 = 0
-    let eval_cursor: u64 = 0
-    let eval_seed_seen: Option<u64> = .None
-    let gpu_err: Option<Error> = .None
-
-    let sums = try {
-        gt.trainer.fit_custom_closures(
-            { op =>
-                try {
-                    try {
-                        match op {
-                            .BeginEpoch { .. } => {
-                                train_cursor = 0
-                                eval_cursor = 0
-                                eval_seed_seen = .None
-                                if train_batches.is_empty() { fail heme.Error.EmptyAxis(0) }
-                                heme.CustomBackendReply.Count(train_batches.len())
-                            }
-                            .TrainBatch(_) => {
-                                if train_cursor >= train_batches.len() {
-                                    return .Ok(.Step(.None))
-                                }
-                                let bi = train_cursor
-                                train_cursor += 1
-                                gt_assign_batch_inputs(mut session, train_batches[bi])?
-                                let loss = session.train_step()?
-                                .Step(.Some(heme.TrainStepResult {
-                                    loss, did_update: true, skipped: false,
-                                }))
-                            }
-                            .EvalBatch { seed, .. } => {
-                                let .Some(evs) = eval_batches else { return .Ok(.EvalLoss(.None)) }
-                                if eval_seed_seen != .Some(seed) {
-                                    eval_cursor = 0
-                                    eval_seed_seen = .Some(seed)
-                                }
-                                if eval_cursor >= evs.len() { return .Ok(.EvalLoss(.None)) }
-                                let bi = eval_cursor
-                                eval_cursor += 1
-                                gt_assign_batch_inputs(mut session, evs[bi])?
-                                let ev_loss = gt_session_eval_loss(
-                                    mut session, loss_node, loss_slot, loss_fast,
-                                )?
-                                .EvalLoss(.Some(ev_loss))
-                            }
-                            .SetLr(lr) => { session.set_lr(lr)?; cur_lr = lr; .Ok }
-                            .GetLr => .Lr(cur_lr)
-                            .SetMode(mode) => {
-                                match mode { .Train => session.train()?, .Eval => session.eval()? }
-                                .Ok
-                            }
-                            .Checkpoint => .Bytes(gt_snapshot_typed_slots(
-                                session.handle, ckpt_slots, ckpt_elems, ckpt_dtypes,
-                            )?),
-                            .Restore(bytes) => {
-                                let handles: [u64; 1] = [session.handle]
-                                session.ready = 0
-                                gt_restore_typed_slots(
-                                    handles, ckpt_slots, ckpt_elems, ckpt_dtypes, bytes,
-                                )?
-                                .Ok
-                            }
-                        }
-                    } catch {
-                        Error.NonFinite => gt_map_cuda_err(mut gpu_err, .NonFinite)?
-                        Error.InvalidPlan => gt_map_cuda_err(mut gpu_err, .InvalidPlan)?
-                        Error.Runtime(c) => gt_map_cuda_err(mut gpu_err, .Runtime(c))?
-                        Error.Allocation => gt_map_cuda_err(mut gpu_err, .Allocation)?
-                        Error.Blas => gt_map_cuda_err(mut gpu_err, .Blas)?
-                        Error.NoDevice => gt_map_cuda_err(mut gpu_err, .NoDevice)?
-                        Error.Load => gt_map_cuda_err(mut gpu_err, .Load)?
-                        Error.IncompatibleBackend => gt_map_cuda_err(mut gpu_err, .IncompatibleBackend)?
-                        Error.Unsupported => gt_map_cuda_err(mut gpu_err, .Unsupported)?
-                        Error.RankLimit(k) => gt_map_cuda_err(mut gpu_err, .RankLimit(k))?
-                        _ => ?
-                    }
-                }
-            },
-            on_step,
-            on_epoch,
-        )?
-    } catch {
-        heme.Error.BadFormat => {
-            if gpu_err is .Some(ge) { fail ge }
-            fail heme.Error.BadFormat
-        }
-        _ => ?
+    let io = gt_session_io(session, loss_node, .None, .None, gt.skip_partial)?
+    let init_lr = gt_session_initial_lr(session)?
+    let avg = gt_averaging(.None, .None, false)
+    let train = GtCursor { pos: 0, len: train_batches.len() }
+    let eval: Option<GtCursor> = if eval_batches is .Some(evs) {
+        .Some(GtCursor { pos: 0, len: evs.len() })
+    } else {
+        .None
     }
-    sums
+
+    gt_run_source<GtCursor, u64, u64>(
+        mut gt.trainer, mut train, mut eval, init_lr,
+        { mut cur, _, _ => cur.pos = 0; .Ok(cur.len) },
+        { mut cur, _ =>
+            if cur.pos >= cur.len { return .Ok(.None) }
+            cur.pos += 1
+            .Ok(.Some(cur.pos - 1))
+        },
+        { move i => .Ok(.Some(i)) },
+        { op, batch, mut ge =>
+            try {
+                try {
+                    if batch is .Some(i) {
+                        let batches = if op is .TrainBatch(_) { train_batches } else { eval_batches ?? [] }
+                        gt_assign_batch_inputs(mut session, batches[i])?
+                    }
+                    gt_session_op(mut session, io, mut avg, op)?
+                } catch {
+                    Error.NonFinite => gt_fail(mut ge, .NonFinite)?
+                    Error.InvalidPlan => gt_fail(mut ge, .InvalidPlan)?
+                    Error.Runtime(c) => gt_fail(mut ge, .Runtime(c))?
+                    Error.Allocation => gt_fail(mut ge, .Allocation)?
+                    Error.Blas => gt_fail(mut ge, .Blas)?
+                    Error.NoDevice => gt_fail(mut ge, .NoDevice)?
+                    Error.Load => gt_fail(mut ge, .Load)?
+                    Error.IncompatibleBackend => gt_fail(mut ge, .IncompatibleBackend)?
+                    Error.Unsupported => gt_fail(mut ge, .Unsupported)?
+                    Error.RankLimit(k) => gt_fail(mut ge, .RankLimit(k))?
+                    _ => ?
+                }
+            }
+        },
+        on_step, on_epoch,
+    )?
+}
+
+priv fn gt_typed_batches(
+    input_node: heme.Node,
+    target_node: Option<heme.Node>,
+    pairs: [(heme.TypedTensor, Option<heme.TypedTensor>)],
+) -> Vec<Vec<GpuBatchInput>> fails { heme.Error } {
+    let out: Vec<Vec<GpuBatchInput>> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        let items: Vec<GpuBatchInput> = [.Typed(input_node, pair.0.clone())]
+        if target_node is .Some(tn) {
+            let .Some(yt) = pair.1 else { fail .IncompatibleShapes }
+            items.push(.Typed(tn, yt.clone()))
+        }
+        out.push(move items)
+    }
+    out
 }
 
 /// Trains a `Session` over typed `(TypedTensor, Option<TypedTensor>)` feature/target batches.
@@ -327,38 +280,14 @@ pub fn GpuTrainer.fit_session_typed(
     train_batches: [(heme.TypedTensor, Option<heme.TypedTensor>)],
     eval_batches: Option<[(heme.TypedTensor, Option<heme.TypedTensor>)]>,
 ) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error } {
-    let tr: Vec<Vec<GpuBatchInput>> = Vec.with_capacity(train_batches.len())
-    for pair in train_batches {
-        let items: Vec<GpuBatchInput> = [.Typed(input_node, pair.0.clone())]
-        if target_node is .Some(tn) {
-            let .Some(yt) = pair.1 else { fail heme.Error.IncompatibleShapes }
-            items.push(.Typed(tn, yt.clone()))
-        }
-        tr.push(move items)
-    }
-    let ev_owned: Option<Vec<Vec<GpuBatchInput>>> = if eval_batches is .Some(evs) {
-        let out: Vec<Vec<GpuBatchInput>> = Vec.with_capacity(evs.len())
-        for pair in evs {
-            let items: Vec<GpuBatchInput> = [.Typed(input_node, pair.0.clone())]
-            if target_node is .Some(tn) {
-                let .Some(yt) = pair.1 else { fail heme.Error.IncompatibleShapes }
-                items.push(.Typed(tn, yt.clone()))
-            }
-            out.push(move items)
-        }
-        .Some(move out)
-    } else {
-        .None
-    }
-    if ev_owned is .Some(v) {
-        gt.fit_session_multi_input(
-            mut session, tr, .Some(v.view_of()), { _, _, _ => {} }, { _ => true },
-        )?
-    } else {
-        gt.fit_session_multi_input(
-            mut session, tr, .None, { _, _, _ => {} }, { _ => true },
+    let train = gt_typed_batches(input_node, target_node, train_batches)?
+    if eval_batches is .Some(evs) {
+        let eval = gt_typed_batches(input_node, target_node, evs)?
+        return gt.fit_session_multi_input(
+            mut session, train, .Some(eval.view_of()), { _, _, _ => {} }, { _ => true },
         )?
     }
+    gt.fit_session_multi_input(mut session, train, .None, { _, _, _ => {} }, { _ => true })?
 }
 
 // --- 3. IndexedDataLoader, SequenceDataLoader, PrefetchDataLoader, AsyncPrefetchDataLoader ---
@@ -390,126 +319,22 @@ pub fn GpuTrainer.fit_session_indexed_with_callbacks(
     on_step: (u64, f32, f32) -> () fails E,
     on_epoch: (heme.EpochSummary) -> bool fails E,
 ) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error, E } {
-    let .Some(loss_node) = session.loss else { fail heme.Error.NoOptimizer }
-    let loss_b = plan_lookup(session.plan, loss_node)?
-    let loss_fast = session.cf_host.is_none()
-        && loss_b.shape_len == 0
-        && !loss_b.is_virtual
-        && is_float_cuda_dtype(loss_b.native_dtype)
-    let loss_slot = loss_b.slot
-    let in_shape = plan_shape(session.plan, plan_lookup(session.plan, input_node)?).to_vec()
-    let tgt_shape = plan_shape(session.plan, plan_lookup(session.plan, target_index_node)?).to_vec()
-    let (ckpt_slots, ckpt_elems, ckpt_dtypes) = gt_collect_plan_checkpoint_slots(session.plan)
-    let cur_lr = gt_session_initial_lr(session)?
-    let skip_partial = gt.skip_partial
-    let eval_seed_seen: Option<u64> = .None
-    let gpu_err: Option<Error> = .None
-
-    let sums = try {
-        gt.trainer.fit_custom_closures(
-            { op =>
-                try {
-                    try {
-                        match op {
-                            .BeginEpoch { seed, .. } => {
-                                let rng = std.rand.seeded(seed)
-                                train_loader.reset(mut rng)
-                                eval_seed_seen = .None
-                                let nb = train_loader.num_batches()
-                                if nb == 0 { fail heme.Error.EmptyAxis(0) }
-                                heme.CustomBackendReply.Count(nb)
-                            }
-                            .TrainBatch(_) => {
-                                let reply: heme.CustomBackendReply = loop {
-                                    let .Some((bx, by)) = train_loader.next_batch() else {
-                                        break .Step(.None)
-                                    }
-                                    if !bx.shape().eq(in_shape) || !by.shape().eq(tgt_shape) {
-                                        if skip_partial { continue }
-                                        fail heme.Error.IncompatibleShapes
-                                    }
-                                    session.assign(input_node, bx)?
-                                    session.assign_indices(target_index_node, by)?
-                                    let loss = session.train_step()?
-                                    break .Step(.Some(heme.TrainStepResult {
-                                        loss, did_update: true, skipped: false,
-                                    }))
-                                }
-                                reply
-                            }
-                            .EvalBatch { seed, .. } => {
-                                let reply: heme.CustomBackendReply =
-                                    if move eval_loader.take() is .Some(ev) {
-                                        defer { eval_loader = .Some(move ev) }
-                                        if eval_seed_seen != .Some(seed) {
-                                            let erng = std.rand.seeded(seed)
-                                            ev.reset(mut erng)
-                                            eval_seed_seen = .Some(seed)
-                                        }
-                                        loop {
-                                            let .Some((bx, by)) = ev.next_batch() else {
-                                                break .EvalLoss(.None)
-                                            }
-                                            if !bx.shape().eq(in_shape) || !by.shape().eq(tgt_shape) {
-                                                if skip_partial { continue }
-                                                fail heme.Error.IncompatibleShapes
-                                            }
-                                            session.assign(input_node, bx)?
-                                            session.assign_indices(target_index_node, by)?
-                                            let ev_loss = gt_session_eval_loss(
-                                                mut session, loss_node, loss_slot, loss_fast,
-                                            )?
-                                            break .EvalLoss(.Some(ev_loss))
-                                        }
-                                    } else {
-                                        .EvalLoss(.None)
-                                    }
-                                reply
-                            }
-                            .SetLr(lr) => { session.set_lr(lr)?; cur_lr = lr; .Ok }
-                            .GetLr => .Lr(cur_lr)
-                            .SetMode(mode) => {
-                                match mode { .Train => session.train()?, .Eval => session.eval()? }
-                                .Ok
-                            }
-                            .Checkpoint => .Bytes(gt_snapshot_typed_slots(
-                                session.handle, ckpt_slots, ckpt_elems, ckpt_dtypes,
-                            )?),
-                            .Restore(bytes) => {
-                                let handles: [u64; 1] = [session.handle]
-                                session.ready = 0
-                                gt_restore_typed_slots(
-                                    handles, ckpt_slots, ckpt_elems, ckpt_dtypes, bytes,
-                                )?
-                                .Ok
-                            }
-                        }
-                    } catch {
-                        Error.NonFinite => gt_map_cuda_err(mut gpu_err, .NonFinite)?
-                        Error.InvalidPlan => gt_map_cuda_err(mut gpu_err, .InvalidPlan)?
-                        Error.Runtime(c) => gt_map_cuda_err(mut gpu_err, .Runtime(c))?
-                        Error.Allocation => gt_map_cuda_err(mut gpu_err, .Allocation)?
-                        Error.Blas => gt_map_cuda_err(mut gpu_err, .Blas)?
-                        Error.NoDevice => gt_map_cuda_err(mut gpu_err, .NoDevice)?
-                        Error.Load => gt_map_cuda_err(mut gpu_err, .Load)?
-                        Error.IncompatibleBackend => gt_map_cuda_err(mut gpu_err, .IncompatibleBackend)?
-                        Error.Unsupported => gt_map_cuda_err(mut gpu_err, .Unsupported)?
-                        Error.RankLimit(k) => gt_map_cuda_err(mut gpu_err, .RankLimit(k))?
-                        _ => ?
-                    }
-                }
-            },
-            on_step,
-            on_epoch,
-        )?
-    } catch {
-        heme.Error.BadFormat => {
-            if gpu_err is .Some(ge) { fail ge }
-            fail heme.Error.BadFormat
-        }
-        _ => ?
-    }
-    sums
+    let avg = gt_averaging(.None, .None, false)
+    gt_fit_session_source(
+        mut gt, mut session, mut avg,
+        gt_float_leaves(input_node, .Some(target_index_node)), .Some(target_index_node),
+        mut train_loader, mut eval_loader,
+        { mut l, _, mut rng => l.reset(mut rng); .Ok(l.num_batches()) },
+        { mut l, _ => .Ok(l.next_batch()) },
+        { io, move batch =>
+            let (x, y) = move batch
+            if x.shape().eq(io.in_shape) && io.tgt_shape is .Some(tsh) && y.shape().eq(tsh) {
+                return .Ok(.Some(.Indexed(move x, move y)))
+            }
+            if io.skip_partial { .Ok(.None) } else { .Err(.IncompatibleShapes) }
+        },
+        on_step, on_epoch,
+    )?
 }
 
 /// Trains a `Session` using a `SequenceDataLoader` yielding `(PaddedBatch, Option<IndexTensor>)`,
@@ -543,141 +368,24 @@ pub fn GpuTrainer.fit_session_sequence_with_callbacks(
     on_step: (u64, f32, f32) -> () fails E,
     on_epoch: (heme.EpochSummary) -> bool fails E,
 ) -> Vec<heme.EpochSummary> needs { Native } fails { Error, heme.Error, E } {
-    let .Some(loss_node) = session.loss else { fail heme.Error.NoOptimizer }
-    let loss_b = plan_lookup(session.plan, loss_node)?
-    let loss_fast = session.cf_host.is_none()
-        && loss_b.shape_len == 0
-        && !loss_b.is_virtual
-        && is_float_cuda_dtype(loss_b.native_dtype)
-    let loss_slot = loss_b.slot
-    let tok_shape = plan_shape(session.plan, plan_lookup(session.plan, tokens_node)?).to_vec()
-    let (ckpt_slots, ckpt_elems, ckpt_dtypes) = gt_collect_plan_checkpoint_slots(session.plan)
-    let cur_lr = gt_session_initial_lr(session)?
-    let skip_partial = gt.skip_partial
-    let eval_seed_seen: Option<u64> = .None
-    let gpu_err: Option<Error> = .None
-
-    let sums = try {
-        gt.trainer.fit_custom_closures(
-            { op =>
-                try {
-                    try {
-                        match op {
-                            .BeginEpoch { seed, .. } => {
-                                let rng = std.rand.seeded(seed)
-                                train_loader.reset(mut rng)
-                                eval_seed_seen = .None
-                                let nb = train_loader.num_batches()
-                                if nb == 0 { fail heme.Error.EmptyAxis(0) }
-                                heme.CustomBackendReply.Count(nb)
-                            }
-                            .TrainBatch(_) => {
-                                let reply: heme.CustomBackendReply = loop {
-                                    let .Some((batch, y_opt)) = train_loader.next_batch()? else {
-                                        break .Step(.None)
-                                    }
-                                    if !batch.tokens.shape().eq(tok_shape) {
-                                        if skip_partial { continue }
-                                        fail heme.Error.IncompatibleShapes
-                                    }
-                                    session.assign_indices(tokens_node, batch.tokens)?
-                                    if mask_node is .Some(mn) { session.assign(mn, batch.mask)? }
-                                    if lengths_node is .Some(ln) {
-                                        session.assign_indices(ln, batch.lengths)?
-                                    }
-                                    if target_node is .Some(tn) {
-                                        let .Some(yt) = y_opt else { fail heme.Error.IncompatibleShapes }
-                                        session.assign_indices(tn, yt)?
-                                    }
-                                    let loss = session.train_step()?
-                                    break .Step(.Some(heme.TrainStepResult {
-                                        loss, did_update: true, skipped: false,
-                                    }))
-                                }
-                                reply
-                            }
-                            .EvalBatch { seed, .. } => {
-                                let reply: heme.CustomBackendReply =
-                                    if move eval_loader.take() is .Some(ev) {
-                                        defer { eval_loader = .Some(move ev) }
-                                        if eval_seed_seen != .Some(seed) {
-                                            let erng = std.rand.seeded(seed)
-                                            ev.reset(mut erng)
-                                            eval_seed_seen = .Some(seed)
-                                        }
-                                        loop {
-                                            let .Some((batch, y_opt)) = ev.next_batch()? else {
-                                                break .EvalLoss(.None)
-                                            }
-                                            if !batch.tokens.shape().eq(tok_shape) {
-                                                if skip_partial { continue }
-                                                fail heme.Error.IncompatibleShapes
-                                            }
-                                            session.assign_indices(tokens_node, batch.tokens)?
-                                            if mask_node is .Some(mn) { session.assign(mn, batch.mask)? }
-                                            if lengths_node is .Some(ln) {
-                                                session.assign_indices(ln, batch.lengths)?
-                                            }
-                                            if target_node is .Some(tn) {
-                                                let .Some(yt) = y_opt else {
-                                                    fail heme.Error.IncompatibleShapes
-                                                }
-                                                session.assign_indices(tn, yt)?
-                                            }
-                                            let ev_loss = gt_session_eval_loss(
-                                                mut session, loss_node, loss_slot, loss_fast,
-                                            )?
-                                            break .EvalLoss(.Some(ev_loss))
-                                        }
-                                    } else {
-                                        .EvalLoss(.None)
-                                    }
-                                reply
-                            }
-                            .SetLr(lr) => { session.set_lr(lr)?; cur_lr = lr; .Ok }
-                            .GetLr => .Lr(cur_lr)
-                            .SetMode(mode) => {
-                                match mode { .Train => session.train()?, .Eval => session.eval()? }
-                                .Ok
-                            }
-                            .Checkpoint => .Bytes(gt_snapshot_typed_slots(
-                                session.handle, ckpt_slots, ckpt_elems, ckpt_dtypes,
-                            )?),
-                            .Restore(bytes) => {
-                                let handles: [u64; 1] = [session.handle]
-                                session.ready = 0
-                                gt_restore_typed_slots(
-                                    handles, ckpt_slots, ckpt_elems, ckpt_dtypes, bytes,
-                                )?
-                                .Ok
-                            }
-                        }
-                    } catch {
-                        Error.NonFinite => gt_map_cuda_err(mut gpu_err, .NonFinite)?
-                        Error.InvalidPlan => gt_map_cuda_err(mut gpu_err, .InvalidPlan)?
-                        Error.Runtime(c) => gt_map_cuda_err(mut gpu_err, .Runtime(c))?
-                        Error.Allocation => gt_map_cuda_err(mut gpu_err, .Allocation)?
-                        Error.Blas => gt_map_cuda_err(mut gpu_err, .Blas)?
-                        Error.NoDevice => gt_map_cuda_err(mut gpu_err, .NoDevice)?
-                        Error.Load => gt_map_cuda_err(mut gpu_err, .Load)?
-                        Error.IncompatibleBackend => gt_map_cuda_err(mut gpu_err, .IncompatibleBackend)?
-                        Error.Unsupported => gt_map_cuda_err(mut gpu_err, .Unsupported)?
-                        Error.RankLimit(k) => gt_map_cuda_err(mut gpu_err, .RankLimit(k))?
-                        _ => ?
-                    }
-                }
-            },
-            on_step,
-            on_epoch,
-        )?
-    } catch {
-        heme.Error.BadFormat => {
-            if gpu_err is .Some(ge) { fail ge }
-            fail heme.Error.BadFormat
-        }
-        _ => ?
+    let to = GtLeaves {
+        input: tokens_node, mask: mask_node, lengths: lengths_node, target: target_node,
     }
-    sums
+    let avg = gt_averaging(.None, .None, false)
+    gt_fit_session_source(
+        mut gt, mut session, mut avg, to, .None,
+        mut train_loader, mut eval_loader,
+        { mut l, _, mut rng => l.reset(mut rng); .Ok(l.num_batches()) },
+        { mut l, _ => try { l.next_batch()? } },
+        { io, move raw =>
+            let (batch, labels) = move raw
+            if batch.tokens.shape().eq(io.in_shape) {
+                return .Ok(.Some(.Sequence(move batch, move labels)))
+            }
+            if io.skip_partial { .Ok(.None) } else { .Err(.IncompatibleShapes) }
+        },
+        on_step, on_epoch,
+    )?
 }
 
 /// Trains a `Session` using a parallel `PrefetchDataLoader` (`needs { Native, std.tasks.Tasks }`).
@@ -706,133 +414,15 @@ pub fn GpuTrainer.fit_session_prefetch_with_callbacks(
     on_step: (u64, f32, f32) -> () fails E,
     on_epoch: (heme.EpochSummary) -> bool fails E,
 ) -> Vec<heme.EpochSummary> needs { Native, std.tasks.Tasks } fails { Error, heme.Error, E } {
-    let .Some(loss_node) = session.loss else { fail heme.Error.NoOptimizer }
-    let loss_b = plan_lookup(session.plan, loss_node)?
-    let loss_fast = session.cf_host.is_none()
-        && loss_b.shape_len == 0
-        && !loss_b.is_virtual
-        && is_float_cuda_dtype(loss_b.native_dtype)
-    let loss_slot = loss_b.slot
-    let (in_shape, tgt_shape) = gt_extract_io_shapes(session.plan, input_node, target_node)?
-    let (ckpt_slots, ckpt_elems, ckpt_dtypes) = gt_collect_plan_checkpoint_slots(session.plan)
-    let cur_lr = gt_session_initial_lr(session)?
-    let skip_partial = gt.skip_partial
-    let eval_seed_seen: Option<u64> = .None
-    let gpu_err: Option<Error> = .None
-
-    let sums = try {
-        gt.trainer.fit_custom_closures(
-            { op =>
-                try {
-                    try {
-                        match op {
-                            .BeginEpoch { seed, .. } => {
-                                let rng = std.rand.seeded(seed)
-                                train_loader.reset(mut rng)
-                                eval_seed_seen = .None
-                                let nb = train_loader.num_batches()
-                                if nb == 0 { fail heme.Error.EmptyAxis(0) }
-                                heme.CustomBackendReply.Count(nb)
-                            }
-                            .TrainBatch(_) => {
-                                let reply: heme.CustomBackendReply = loop {
-                                    let .Some((bx, by)) = train_loader.next_batch()? else {
-                                        break .Step(.None)
-                                    }
-                                    if !gt_batch_shape_matches(bx, by, in_shape, tgt_shape, skip_partial)? {
-                                        continue
-                                    }
-                                    session.assign(input_node, bx)?
-                                    if target_node is .Some(tn) {
-                                        let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
-                                        session.assign(tn, yt)?
-                                    }
-                                    let loss = session.train_step()?
-                                    break .Step(.Some(heme.TrainStepResult {
-                                        loss, did_update: true, skipped: false,
-                                    }))
-                                }
-                                reply
-                            }
-                            .EvalBatch { seed, .. } => {
-                                let reply: heme.CustomBackendReply =
-                                    if move eval_loader.take() is .Some(ev) {
-                                        defer { eval_loader = .Some(move ev) }
-                                        if eval_seed_seen != .Some(seed) {
-                                            let erng = std.rand.seeded(seed)
-                                            ev.reset(mut erng)
-                                            eval_seed_seen = .Some(seed)
-                                        }
-                                        loop {
-                                            let .Some((bx, by)) = ev.next_batch()? else {
-                                                break .EvalLoss(.None)
-                                            }
-                                            if !gt_batch_shape_matches(
-                                                bx, by, in_shape, tgt_shape, skip_partial,
-                                            )? {
-                                                continue
-                                            }
-                                            session.assign(input_node, bx)?
-                                            if target_node is .Some(tn) {
-                                                let .Some(yt) = by else {
-                                                    fail heme.Error.IncompatibleShapes
-                                                }
-                                                session.assign(tn, yt)?
-                                            }
-                                            let ev_loss = gt_session_eval_loss(
-                                                mut session, loss_node, loss_slot, loss_fast,
-                                            )?
-                                            break .EvalLoss(.Some(ev_loss))
-                                        }
-                                    } else {
-                                        .EvalLoss(.None)
-                                    }
-                                reply
-                            }
-                            .SetLr(lr) => { session.set_lr(lr)?; cur_lr = lr; .Ok }
-                            .GetLr => .Lr(cur_lr)
-                            .SetMode(mode) => {
-                                match mode { .Train => session.train()?, .Eval => session.eval()? }
-                                .Ok
-                            }
-                            .Checkpoint => .Bytes(gt_snapshot_typed_slots(
-                                session.handle, ckpt_slots, ckpt_elems, ckpt_dtypes,
-                            )?),
-                            .Restore(bytes) => {
-                                let handles: [u64; 1] = [session.handle]
-                                session.ready = 0
-                                gt_restore_typed_slots(
-                                    handles, ckpt_slots, ckpt_elems, ckpt_dtypes, bytes,
-                                )?
-                                .Ok
-                            }
-                        }
-                    } catch {
-                        Error.NonFinite => gt_map_cuda_err(mut gpu_err, .NonFinite)?
-                        Error.InvalidPlan => gt_map_cuda_err(mut gpu_err, .InvalidPlan)?
-                        Error.Runtime(c) => gt_map_cuda_err(mut gpu_err, .Runtime(c))?
-                        Error.Allocation => gt_map_cuda_err(mut gpu_err, .Allocation)?
-                        Error.Blas => gt_map_cuda_err(mut gpu_err, .Blas)?
-                        Error.NoDevice => gt_map_cuda_err(mut gpu_err, .NoDevice)?
-                        Error.Load => gt_map_cuda_err(mut gpu_err, .Load)?
-                        Error.IncompatibleBackend => gt_map_cuda_err(mut gpu_err, .IncompatibleBackend)?
-                        Error.Unsupported => gt_map_cuda_err(mut gpu_err, .Unsupported)?
-                        Error.RankLimit(k) => gt_map_cuda_err(mut gpu_err, .RankLimit(k))?
-                        _ => ?
-                    }
-                }
-            },
-            on_step,
-            on_epoch,
-        )?
-    } catch {
-        heme.Error.BadFormat => {
-            if gpu_err is .Some(ge) { fail ge }
-            fail heme.Error.BadFormat
-        }
-        _ => ?
-    }
-    sums
+    let avg = gt_averaging(.None, .None, false)
+    gt_fit_session_source(
+        mut gt, mut session, mut avg, gt_float_leaves(input_node, target_node), target_node,
+        mut train_loader, mut eval_loader,
+        { mut l, _, mut rng => l.reset(mut rng); .Ok(l.num_batches()) },
+        { mut l, _ => try { l.next_batch()? } },
+        { io, move batch => try { gt_float_batch(io, move batch)? } },
+        on_step, on_epoch,
+    )?
 }
 
 /// Trains a `Session` using a double-buffered asynchronous `AsyncPrefetchDataLoader`
@@ -862,144 +452,19 @@ pub fn GpuTrainer.fit_session_async_prefetch_with_callbacks(
     on_step: (u64, f32, f32) -> () fails E,
     on_epoch: (heme.EpochSummary) -> bool fails E,
 ) -> Vec<heme.EpochSummary> needs { Native, std.tasks.Tasks } fails { Error, heme.Error, E } {
-    let .Some(loss_node) = session.loss else { fail heme.Error.NoOptimizer }
-    let loss_b = plan_lookup(session.plan, loss_node)?
-    let loss_fast = session.cf_host.is_none()
-        && loss_b.shape_len == 0
-        && !loss_b.is_virtual
-        && is_float_cuda_dtype(loss_b.native_dtype)
-    let loss_slot = loss_b.slot
-    let (in_shape, tgt_shape) = gt_extract_io_shapes(session.plan, input_node, target_node)?
-    let (ckpt_slots, ckpt_elems, ckpt_dtypes) = gt_collect_plan_checkpoint_slots(session.plan)
-    let cur_lr = gt_session_initial_lr(session)?
-    let skip_partial = gt.skip_partial
-    let epoch_train: Vec<(heme.Tensor, Option<heme.Tensor>)> = []
-    let train_pos: u64 = 0
-    let epoch_eval: Vec<(heme.Tensor, Option<heme.Tensor>)> = []
-    let eval_pos: u64 = 0
-    let eval_seed_seen: Option<u64> = .None
-    let gpu_err: Option<Error> = .None
-
-    let sums = try {
-        gt.trainer.fit_custom_closures(
-            { op =>
-                try {
-                    try {
-                        match op {
-                            .BeginEpoch { seed, .. } => {
-                                let rng = std.rand.seeded(seed)
-                                epoch_train = train_loader.epoch_batches(mut rng)?
-                                train_pos = 0
-                                epoch_eval.clear()
-                                eval_pos = 0
-                                eval_seed_seen = .None
-                                if epoch_train.is_empty() { fail heme.Error.EmptyAxis(0) }
-                                heme.CustomBackendReply.Count(epoch_train.len())
-                            }
-                            .TrainBatch(_) => {
-                                let reply: heme.CustomBackendReply = loop {
-                                    if train_pos >= epoch_train.len() { break .Step(.None) }
-                                    let idx = train_pos
-                                    train_pos += 1
-                                    let bx = epoch_train[idx].0
-                                    let by = epoch_train[idx].1
-                                    if !gt_batch_shape_matches(bx, by, in_shape, tgt_shape, skip_partial)? {
-                                        continue
-                                    }
-                                    session.assign(input_node, bx)?
-                                    if target_node is .Some(tn) {
-                                        let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
-                                        session.assign(tn, yt)?
-                                    }
-                                    let loss = session.train_step()?
-                                    break .Step(.Some(heme.TrainStepResult {
-                                        loss, did_update: true, skipped: false,
-                                    }))
-                                }
-                                reply
-                            }
-                            .EvalBatch { seed, .. } => {
-                                let reply: heme.CustomBackendReply =
-                                    if move eval_loader.take() is .Some(ev) {
-                                        defer { eval_loader = .Some(move ev) }
-                                        if eval_seed_seen != .Some(seed) {
-                                            let erng = std.rand.seeded(seed)
-                                            epoch_eval = ev.epoch_batches(mut erng)?
-                                            eval_pos = 0
-                                            eval_seed_seen = .Some(seed)
-                                        }
-                                        loop {
-                                            if eval_pos >= epoch_eval.len() { break .EvalLoss(.None) }
-                                            let idx = eval_pos
-                                            eval_pos += 1
-                                            let bx = epoch_eval[idx].0
-                                            let by = epoch_eval[idx].1
-                                            if !gt_batch_shape_matches(
-                                                bx, by, in_shape, tgt_shape, skip_partial,
-                                            )? {
-                                                continue
-                                            }
-                                            session.assign(input_node, bx)?
-                                            if target_node is .Some(tn) {
-                                                let .Some(yt) = by else {
-                                                    fail heme.Error.IncompatibleShapes
-                                                }
-                                                session.assign(tn, yt)?
-                                            }
-                                            let ev_loss = gt_session_eval_loss(
-                                                mut session, loss_node, loss_slot, loss_fast,
-                                            )?
-                                            break .EvalLoss(.Some(ev_loss))
-                                        }
-                                    } else {
-                                        .EvalLoss(.None)
-                                    }
-                                reply
-                            }
-                            .SetLr(lr) => { session.set_lr(lr)?; cur_lr = lr; .Ok }
-                            .GetLr => .Lr(cur_lr)
-                            .SetMode(mode) => {
-                                match mode { .Train => session.train()?, .Eval => session.eval()? }
-                                .Ok
-                            }
-                            .Checkpoint => .Bytes(gt_snapshot_typed_slots(
-                                session.handle, ckpt_slots, ckpt_elems, ckpt_dtypes,
-                            )?),
-                            .Restore(bytes) => {
-                                let handles: [u64; 1] = [session.handle]
-                                session.ready = 0
-                                gt_restore_typed_slots(
-                                    handles, ckpt_slots, ckpt_elems, ckpt_dtypes, bytes,
-                                )?
-                                .Ok
-                            }
-                        }
-                    } catch {
-                        Error.NonFinite => gt_map_cuda_err(mut gpu_err, .NonFinite)?
-                        Error.InvalidPlan => gt_map_cuda_err(mut gpu_err, .InvalidPlan)?
-                        Error.Runtime(c) => gt_map_cuda_err(mut gpu_err, .Runtime(c))?
-                        Error.Allocation => gt_map_cuda_err(mut gpu_err, .Allocation)?
-                        Error.Blas => gt_map_cuda_err(mut gpu_err, .Blas)?
-                        Error.NoDevice => gt_map_cuda_err(mut gpu_err, .NoDevice)?
-                        Error.Load => gt_map_cuda_err(mut gpu_err, .Load)?
-                        Error.IncompatibleBackend => gt_map_cuda_err(mut gpu_err, .IncompatibleBackend)?
-                        Error.Unsupported => gt_map_cuda_err(mut gpu_err, .Unsupported)?
-                        Error.RankLimit(k) => gt_map_cuda_err(mut gpu_err, .RankLimit(k))?
-                        _ => ?
-                    }
-                }
-            },
-            on_step,
-            on_epoch,
-        )?
-    } catch {
-        heme.Error.BadFormat => {
-            if gpu_err is .Some(ge) { fail ge }
-            fail heme.Error.BadFormat
-        }
-        _ => ?
-    }
-    sums
+    let avg = gt_averaging(.None, .None, false)
+    gt_fit_session_source(
+        mut gt, mut session, mut avg, gt_float_leaves(input_node, target_node), target_node,
+        mut train_loader, mut eval_loader,
+        { mut l, mut ready, mut rng => try {
+            ready = l.epoch_batches(mut rng)?
+            ready.reverse()
+            ready.len()
+        } },
+        { _, mut ready => .Ok(try { .Some(ready.pop()?) } catch { std.NotFound => .None }) },
+        { io, move batch => try { gt_float_batch(io, move batch)? } },
+        on_step, on_epoch,
+    )?
 }
 
 /// Runs one epoch directly overlapping `AsyncPrefetchDataLoader.with_session` background prefetch
@@ -1048,236 +513,21 @@ pub fn GpuTrainer.fit_amp_with_ema(
     mut eval_loader: Option<heme.DataLoader>,
 ) -> (Vec<heme.EpochSummary>, GpuEma) needs { Native } fails { Error, heme.Error } {
     let eval_resolved = amp_resolve_node(amp, eval_loss_node)?
-    let eval_b = plan_lookup(amp.session.plan, eval_resolved)?
-    let eval_fast = amp.session.cf_host.is_none()
-        && eval_b.shape_len == 0
-        && !eval_b.is_virtual
-        && is_float_cuda_dtype(eval_b.native_dtype)
-    let eval_slot = eval_b.slot
     let in_resolved = amp_resolve_node(amp, input_node)?
     let tgt_resolved: Option<heme.Node> = if target_node is .Some(tn) {
         .Some(amp_resolve_node(amp, tn)?)
     } else {
         .None
     }
-    let (in_shape, tgt_shape) = gt_extract_io_shapes(amp.session.plan, in_resolved, tgt_resolved)?
-    let (ckpt_slots, ckpt_elems, ckpt_dtypes) = gt_collect_plan_checkpoint_slots(amp.session.plan)
-    let init_lr = gt_session_initial_lr(amp.session)?
-    let skip_partial = gt.skip_partial
-    let ema_box: Option<GpuEma> = .Some(move ema)
-    let ema_swapped = false
-
-    let sums = gt_run_adapter(
-        mut gt.trainer, mut train_loader, mut eval_loader, init_lr,
-        { op, mut ge =>
-            try {
-                try {
-                    match op {
-                        .TrainBatch(bx, by) => {
-                            if !gt_batch_shape_matches(bx, by, in_shape, tgt_shape, skip_partial)? {
-                                return .Ok(.Skip)
-                            }
-                            amp.assign(input_node, bx)?
-                            if target_node is .Some(tn) {
-                                let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
-                                amp.assign(tn, yt)?
-                            }
-                            let out = amp.step()?
-                            if out.stepped {
-                                if move ema_box.take() is .Some(e) {
-                                    defer { ema_box = .Some(move e) }
-                                    e.update(amp.session)?
-                                }
-                            }
-                            .Step(heme.TrainStepResult {
-                                loss: out.loss,
-                                did_update: out.stepped,
-                                skipped: !out.loss.is_finite(),
-                            })
-                        }
-                        .EvalBatch(bx, by) => {
-                            if !gt_batch_shape_matches(bx, by, in_shape, tgt_shape, skip_partial)? {
-                                return .Ok(.Skip)
-                            }
-                            amp.assign(input_node, bx)?
-                            if target_node is .Some(tn) {
-                                let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
-                                amp.assign(tn, yt)?
-                            }
-                            amp.forward_to(eval_loss_node)?
-                            let ev_loss = if eval_fast {
-                                gt_read_slot_scalar(amp.session.handle, eval_slot)?
-                            } else {
-                                amp.read(eval_loss_node)?.item()?
-                            }
-                            .EvalLoss(ev_loss)
-                        }
-                        .SetLr(lr) => { amp.set_lr(lr)?; .Ok }
-                        .SetMode(mode) => {
-                            match mode {
-                                .Train => {
-                                    if ema_swapped {
-                                        if move ema_box.take() is .Some(e) {
-                                            defer { ema_box = .Some(move e) }
-                                            ema_swapped = false
-                                            e.restore(mut amp.session)?
-                                        }
-                                    }
-                                    amp.train()?
-                                }
-                                .Eval => {
-                                    amp.eval()?
-                                    if eval_with_ema && !ema_swapped {
-                                        if move ema_box.take() is .Some(e) {
-                                            defer { ema_box = .Some(move e) }
-                                            e.apply_to(mut amp.session)?
-                                            ema_swapped = true
-                                        }
-                                    }
-                                }
-                            }
-                            .Ok
-                        }
-                        .Checkpoint => .Bytes(gt_snapshot_typed_slots(
-                            amp.session.handle, ckpt_slots, ckpt_elems, ckpt_dtypes,
-                        )?),
-                        .Restore(bytes) => {
-                            let handles: [u64; 1] = [amp.session.handle]
-                            amp.session.ready = 0
-                            gt_restore_typed_slots(
-                                handles, ckpt_slots, ckpt_elems, ckpt_dtypes, bytes,
-                            )?
-                            .Ok
-                        }
-                    }
-                } catch {
-                    Error.NonFinite => gt_map_cuda_err(mut ge, .NonFinite)?
-                    Error.InvalidPlan => gt_map_cuda_err(mut ge, .InvalidPlan)?
-                    Error.Runtime(c) => gt_map_cuda_err(mut ge, .Runtime(c))?
-                    Error.Allocation => gt_map_cuda_err(mut ge, .Allocation)?
-                    Error.Blas => gt_map_cuda_err(mut ge, .Blas)?
-                    Error.NoDevice => gt_map_cuda_err(mut ge, .NoDevice)?
-                    Error.Load => gt_map_cuda_err(mut ge, .Load)?
-                    Error.IncompatibleBackend => gt_map_cuda_err(mut ge, .IncompatibleBackend)?
-                    Error.Unsupported => gt_map_cuda_err(mut ge, .Unsupported)?
-                    Error.RankLimit(k) => gt_map_cuda_err(mut ge, .RankLimit(k))?
-                    _ => ?
-                }
-            }
-        },
-        { _, _, _ => {} },
-        { _ => true },
+    let io = gt_session_io(
+        amp.session, eval_resolved, .Some(in_resolved), tgt_resolved, gt.skip_partial,
     )?
-    let .Some(out_ema) = move ema_box else { fail Error.InvalidPlan }
-    (move sums, move out_ema)
-}
-
-priv fn gt_fit_dist_ema_core(
-    mut gt: GpuTrainer,
-    mut dist: DistributedSession,
-    move ema: GpuEma,
-    eval_with_ema: bool,
-    input_node: heme.Node,
-    target_node: Option<heme.Node>,
-    mut train_loader: heme.DataLoader,
-    mut eval_loader: Option<heme.DataLoader>,
-    run_exec: (mut DistributedSession, Option<heme.Node>, mut Option<Error>) -> Result<f32, heme.Error>,
-) -> (Vec<heme.EpochSummary>, GpuEma) needs { Native } fails { Error, heme.Error } {
-    let .Some(loss_node) = dist.loss else { fail heme.Error.NoOptimizer }
-    let world = dist.world_size()
-    let (in_shape, tgt_shape) = gt_extract_io_shapes(dist.plan, input_node, target_node)?
-    let (param_slots, param_elems) = gt_collect_plan_param_slots(dist.plan)
-    let init_lr = gt_dist_initial_lr(dist)?
-    let skip_partial = gt.skip_partial
-    let ema_box: Option<GpuEma> = .Some(move ema)
-    let ema_swapped = false
-
-    let sums = gt_run_adapter(
-        mut gt.trainer, mut train_loader, mut eval_loader, init_lr,
-        { op, mut ge =>
-            try {
-                try {
-                    match op {
-                        .TrainBatch(bx, by) => {
-                            let .Some((xs, ys)) = gt_shard_batch_chunks(
-                                bx, by, in_shape, tgt_shape, world, skip_partial,
-                            )? else { return .Ok(.Skip) }
-                            dist.assign_shards(input_node, xs)?
-                            if target_node is .Some(tn) {
-                                let .Some(yt) = ys else { fail heme.Error.IncompatibleShapes }
-                                dist.assign_shards(tn, yt)?
-                            }
-                            let loss = run_exec(mut dist, .None, mut ge)?
-                            if move ema_box.take() is .Some(e) {
-                                defer { ema_box = .Some(move e) }
-                                e.update_distributed(dist)?
-                            }
-                            .Step(heme.TrainStepResult { loss, did_update: true, skipped: false })
-                        }
-                        .EvalBatch(bx, by) => {
-                            let .Some((xs, ys)) = gt_shard_batch_chunks(
-                                bx, by, in_shape, tgt_shape, world, skip_partial,
-                            )? else { return .Ok(.Skip) }
-                            dist.assign_shards(input_node, xs)?
-                            if target_node is .Some(tn) {
-                                let .Some(yt) = ys else { fail heme.Error.IncompatibleShapes }
-                                dist.assign_shards(tn, yt)?
-                            }
-                            .EvalLoss(run_exec(mut dist, .Some(loss_node), mut ge)?)
-                        }
-                        .SetLr(lr) => { dist.set_lr(lr)?; .Ok }
-                        .SetMode(mode) => {
-                            match mode {
-                                .Train => {
-                                    if ema_swapped {
-                                        if move ema_box.take() is .Some(e) {
-                                            defer { ema_box = .Some(move e) }
-                                            ema_swapped = false
-                                            e.restore_distributed(mut dist)?
-                                        }
-                                    }
-                                    dist.train()?
-                                }
-                                .Eval => {
-                                    dist.eval()?
-                                    if eval_with_ema && !ema_swapped {
-                                        if move ema_box.take() is .Some(e) {
-                                            defer { ema_box = .Some(move e) }
-                                            e.apply_to_distributed(mut dist)?
-                                            ema_swapped = true
-                                        }
-                                    }
-                                }
-                            }
-                            .Ok
-                        }
-                        .Checkpoint => .Bytes(gt_snapshot_handle_slots(
-                            dist.handles[0], param_slots, param_elems,
-                        )?),
-                        .Restore(bytes) => {
-                            gt_dist_restore(mut dist, param_slots, param_elems, bytes)?
-                            .Ok
-                        }
-                    }
-                } catch {
-                    Error.NonFinite => gt_map_cuda_err(mut ge, .NonFinite)?
-                    Error.InvalidPlan => gt_map_cuda_err(mut ge, .InvalidPlan)?
-                    Error.Runtime(c) => gt_map_cuda_err(mut ge, .Runtime(c))?
-                    Error.Allocation => gt_map_cuda_err(mut ge, .Allocation)?
-                    Error.Blas => gt_map_cuda_err(mut ge, .Blas)?
-                    Error.NoDevice => gt_map_cuda_err(mut ge, .NoDevice)?
-                    Error.Load => gt_map_cuda_err(mut ge, .Load)?
-                    Error.IncompatibleBackend => gt_map_cuda_err(mut ge, .IncompatibleBackend)?
-                    Error.Unsupported => gt_map_cuda_err(mut ge, .Unsupported)?
-                    Error.RankLimit(k) => gt_map_cuda_err(mut ge, .RankLimit(k))?
-                    _ => ?
-                }
-            }
-        },
-        { _, _, _ => {} },
-        { _ => true },
+    let avg = gt_averaging(.Some(move ema), .None, eval_with_ema)
+    let sums = gt_fit_amp_core(
+        mut gt.trainer, mut amp, io, mut avg, input_node, target_node,
+        mut train_loader, mut eval_loader, { _, _, _ => {} }, { _ => true },
     )?
-    let .Some(out_ema) = move ema_box else { fail Error.InvalidPlan }
+    let .Some(out_ema) = avg.ema.take() else { fail Error.InvalidPlan }
     (move sums, move out_ema)
 }
 
@@ -1292,30 +542,13 @@ pub fn GpuTrainer.fit_distributed_with_ema(
     mut train_loader: heme.DataLoader,
     mut eval_loader: Option<heme.DataLoader>,
 ) -> (Vec<heme.EpochSummary>, GpuEma) needs { Native } fails { Error, heme.Error } {
-    gt_fit_dist_ema_core(
-        mut gt, mut dist, move ema, eval_with_ema, input_node, target_node,
-        mut train_loader, mut eval_loader,
-        { mut d, eval_node, mut ge =>
-            try {
-                try {
-                    if eval_node is .Some(ln) { gt_mean_shard_loss(d.forward_shards(ln)?)? }
-                    else { d.train_step()? }
-                } catch {
-                    Error.NonFinite => gt_map_cuda_err(mut ge, .NonFinite)?
-                    Error.InvalidPlan => gt_map_cuda_err(mut ge, .InvalidPlan)?
-                    Error.Runtime(c) => gt_map_cuda_err(mut ge, .Runtime(c))?
-                    Error.Allocation => gt_map_cuda_err(mut ge, .Allocation)?
-                    Error.Blas => gt_map_cuda_err(mut ge, .Blas)?
-                    Error.NoDevice => gt_map_cuda_err(mut ge, .NoDevice)?
-                    Error.Load => gt_map_cuda_err(mut ge, .Load)?
-                    Error.IncompatibleBackend => gt_map_cuda_err(mut ge, .IncompatibleBackend)?
-                    Error.Unsupported => gt_map_cuda_err(mut ge, .Unsupported)?
-                    Error.RankLimit(k) => gt_map_cuda_err(mut ge, .RankLimit(k))?
-                    _ => ?
-                }
-            }
-        },
+    let avg = gt_averaging(.Some(move ema), .None, eval_with_ema)
+    let sums = gt_fit_dist_seq(
+        mut gt, mut dist, mut avg, input_node, target_node,
+        mut train_loader, mut eval_loader, { _, _, _ => {} }, { _ => true },
     )?
+    let .Some(out_ema) = avg.ema.take() else { fail Error.InvalidPlan }
+    (move sums, move out_ema)
 }
 
 /// Trains a `DistributedSession` composed with device-resident `GpuEma` concurrently across ranks.
@@ -1329,30 +562,13 @@ pub fn GpuTrainer.fit_distributed_parallel_with_ema(
     mut train_loader: heme.DataLoader,
     mut eval_loader: Option<heme.DataLoader>,
 ) -> (Vec<heme.EpochSummary>, GpuEma) needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    gt_fit_dist_ema_core(
-        mut gt, mut dist, move ema, eval_with_ema, input_node, target_node,
-        mut train_loader, mut eval_loader,
-        { mut d, eval_node, mut ge =>
-            try {
-                try {
-                    if eval_node is .Some(ln) { gt_mean_shard_loss(d.forward_shards_parallel(ln)?)? }
-                    else { d.train_step_parallel()? }
-                } catch {
-                    Error.NonFinite => gt_map_cuda_err(mut ge, .NonFinite)?
-                    Error.InvalidPlan => gt_map_cuda_err(mut ge, .InvalidPlan)?
-                    Error.Runtime(c) => gt_map_cuda_err(mut ge, .Runtime(c))?
-                    Error.Allocation => gt_map_cuda_err(mut ge, .Allocation)?
-                    Error.Blas => gt_map_cuda_err(mut ge, .Blas)?
-                    Error.NoDevice => gt_map_cuda_err(mut ge, .NoDevice)?
-                    Error.Load => gt_map_cuda_err(mut ge, .Load)?
-                    Error.IncompatibleBackend => gt_map_cuda_err(mut ge, .IncompatibleBackend)?
-                    Error.Unsupported => gt_map_cuda_err(mut ge, .Unsupported)?
-                    Error.RankLimit(k) => gt_map_cuda_err(mut ge, .RankLimit(k))?
-                    _ => ?
-                }
-            }
-        },
+    let avg = gt_averaging(.Some(move ema), .None, eval_with_ema)
+    let sums = gt_fit_dist_par(
+        mut gt, mut dist, mut avg, input_node, target_node,
+        mut train_loader, mut eval_loader, { _, _, _ => {} }, { _ => true },
     )?
+    let .Some(out_ema) = avg.ema.take() else { fail Error.InvalidPlan }
+    (move sums, move out_ema)
 }
 
 /// Trains a single-device GPU `Session` with device-resident Stochastic Weight Averaging (`GpuSwa`),
@@ -1368,116 +584,11 @@ pub fn GpuTrainer.fit_session_with_swa(
     mut train_loader: heme.DataLoader,
     mut eval_loader: Option<heme.DataLoader>,
 ) -> (Vec<heme.EpochSummary>, GpuSwa) needs { Native } fails { Error, heme.Error } {
-    let .Some(loss_node) = session.loss else { fail heme.Error.NoOptimizer }
-    let loss_b = plan_lookup(session.plan, loss_node)?
-    let loss_fast = session.cf_host.is_none()
-        && loss_b.shape_len == 0
-        && !loss_b.is_virtual
-        && is_float_cuda_dtype(loss_b.native_dtype)
-    let loss_slot = loss_b.slot
-    let (in_shape, tgt_shape) = gt_extract_io_shapes(session.plan, input_node, target_node)?
-    let (ckpt_slots, ckpt_elems, ckpt_dtypes) = gt_collect_plan_checkpoint_slots(session.plan)
-    let init_lr = gt_session_initial_lr(session)?
-    let skip_partial = gt.skip_partial
-    let swa_box: Option<GpuSwa> = .Some(move swa)
-    let swa_swapped = false
-    let step_idx: u64 = 0
-
-    let sums = gt_run_adapter(
-        mut gt.trainer, mut train_loader, mut eval_loader, init_lr,
-        { op, mut ge =>
-            try {
-                try {
-                    match op {
-                        .TrainBatch(bx, by) => {
-                            if !gt_batch_shape_matches(bx, by, in_shape, tgt_shape, skip_partial)? {
-                                return .Ok(.Skip)
-                            }
-                            session.assign(input_node, bx)?
-                            if target_node is .Some(tn) {
-                                let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
-                                session.assign(tn, yt)?
-                            }
-                            let loss = session.train_step()?
-                            if move swa_box.take() is .Some(sw) {
-                                defer { swa_box = .Some(move sw) }
-                                let _ = sw.maybe_update(session, step_idx)?
-                            }
-                            step_idx += 1
-                            .Step(heme.TrainStepResult { loss, did_update: true, skipped: false })
-                        }
-                        .EvalBatch(bx, by) => {
-                            if !gt_batch_shape_matches(bx, by, in_shape, tgt_shape, skip_partial)? {
-                                return .Ok(.Skip)
-                            }
-                            session.assign(input_node, bx)?
-                            if target_node is .Some(tn) {
-                                let .Some(yt) = by else { fail heme.Error.IncompatibleShapes }
-                                session.assign(tn, yt)?
-                            }
-                            let ev_loss = gt_session_eval_loss(
-                                mut session, loss_node, loss_slot, loss_fast,
-                            )?
-                            .EvalLoss(ev_loss)
-                        }
-                        .SetLr(lr) => { session.set_lr(lr)?; .Ok }
-                        .SetMode(mode) => {
-                            match mode {
-                                .Train => {
-                                    if swa_swapped {
-                                        if move swa_box.take() is .Some(sw) {
-                                            defer { swa_box = .Some(move sw) }
-                                            swa_swapped = false
-                                            sw.restore(mut session)?
-                                        }
-                                    }
-                                    session.train()?
-                                }
-                                .Eval => {
-                                    session.eval()?
-                                    if eval_with_swa && !swa_swapped {
-                                        if move swa_box.take() is .Some(sw) {
-                                            defer { swa_box = .Some(move sw) }
-                                            if sw.n_averaged() > 0 {
-                                                sw.apply_to(mut session)?
-                                                swa_swapped = true
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .Ok
-                        }
-                        .Checkpoint => .Bytes(gt_snapshot_typed_slots(
-                            session.handle, ckpt_slots, ckpt_elems, ckpt_dtypes,
-                        )?),
-                        .Restore(bytes) => {
-                            let handles: [u64; 1] = [session.handle]
-                            session.ready = 0
-                            gt_restore_typed_slots(
-                                handles, ckpt_slots, ckpt_elems, ckpt_dtypes, bytes,
-                            )?
-                            .Ok
-                        }
-                    }
-                } catch {
-                    Error.NonFinite => gt_map_cuda_err(mut ge, .NonFinite)?
-                    Error.InvalidPlan => gt_map_cuda_err(mut ge, .InvalidPlan)?
-                    Error.Runtime(c) => gt_map_cuda_err(mut ge, .Runtime(c))?
-                    Error.Allocation => gt_map_cuda_err(mut ge, .Allocation)?
-                    Error.Blas => gt_map_cuda_err(mut ge, .Blas)?
-                    Error.NoDevice => gt_map_cuda_err(mut ge, .NoDevice)?
-                    Error.Load => gt_map_cuda_err(mut ge, .Load)?
-                    Error.IncompatibleBackend => gt_map_cuda_err(mut ge, .IncompatibleBackend)?
-                    Error.Unsupported => gt_map_cuda_err(mut ge, .Unsupported)?
-                    Error.RankLimit(k) => gt_map_cuda_err(mut ge, .RankLimit(k))?
-                    _ => ?
-                }
-            }
-        },
-        { _, _, _ => {} },
-        { _ => true },
+    let avg = gt_averaging(.None, .Some(move swa), eval_with_swa)
+    let sums = gt_fit_session_core(
+        mut gt, mut session, mut avg, input_node, target_node,
+        mut train_loader, mut eval_loader, { _, _, _ => {} }, { _ => true },
     )?
-    let .Some(out_swa) = move swa_box else { fail Error.InvalidPlan }
+    let .Some(out_swa) = avg.swa.take() else { fail Error.InvalidPlan }
     (move sums, move out_swa)
 }

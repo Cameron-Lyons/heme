@@ -225,22 +225,30 @@ priv fn append_baked_op(handle: u64, op: EmittedOp) needs { Native } fails { Err
     }
 }
 
+// Loads `symbol` from `lib_path` and returns the operator id the backend gave it.
+priv fn register_custom_kernel(
+    handle: u64,
+    name: str,
+    lib_path: str,
+    symbol: str,
+) -> u64 needs { Native, std.mem.Arena } fails { Error } {
+    let cname = std.ffi.CStr.from_str(name) catch { std.Malformed => fail Error.InvalidPlan }
+    let clib = std.ffi.CStr.from_str(lib_path) catch { std.Malformed => fail Error.Load }
+    let csym = std.ffi.CStr.from_str(symbol) catch { std.Malformed => fail Error.Load }
+    let op_id: u64 = 0
+    check_status(Native.register_custom_op_lib(handle, cname, clib, csym, mut op_id))?
+    op_id
+}
+
 priv fn register_plugins_on_handle(
     handle: u64,
     plugins: [GpuCustomOpPlugin],
 ) -> Vec<u64> needs { Native } fails { Error } {
     if plugins.is_empty() { return [] }
     provide { std.mem.Arena } {
-        let ids: Vec<u64> = Vec.with_capacity(plugins.len())
-        for pl in plugins {
-            let cname = std.ffi.CStr.from_str(pl.name) catch { std.Malformed => fail Error.InvalidPlan }
-            let clib = std.ffi.CStr.from_str(pl.lib_path) catch { std.Malformed => fail Error.Load }
-            let csym = std.ffi.CStr.from_str(pl.symbol) catch { std.Malformed => fail Error.Load }
-            let op_id: u64 = 0
-            check_status(Native.register_custom_op_lib(handle, cname, clib, csym, mut op_id))?
-            ids.push(op_id)
+        Vec.from_fn(plugins.len()) { i =>
+            register_custom_kernel(handle, plugins[i].name, plugins[i].lib_path, plugins[i].symbol)?
         }
-        ids
     }
 }
 
@@ -411,14 +419,20 @@ pub fn Session.set_math_mode(
     mut s: Session,
     mode: MathMode,
 ) needs { Native } fails { Error } {
-    let next = SessionOptions {
-        math_mode: mode,
-        enable_buffer_pool: s.options.enable_buffer_pool,
-        storage_dtype: s.options.storage_dtype,
-    }
+    let next = SessionOptions { math_mode: mode, ..s.options }
     apply_options(s.handle, next)?
     s.options = next
     s.ready = 0
+}
+
+// Lends the host graph that stages control flow to `run`, when there is one.
+priv fn with_cf_host(
+    mut host: Option<heme.Graph>,
+    run: (mut heme.Graph) -> () fails E,
+) needs { Native } fails { E } {
+    let .Some(g) = move host.take() else { return }
+    defer { host = .Some(move g) }
+    run(mut g)?
 }
 
 priv fn sync_cf_eval_host(
@@ -460,52 +474,55 @@ priv fn sync_cf_write_device(
     for item in byte_writes { check_status(Native.write_bytes(handle, item.0, item.1))? }
 }
 
+priv fn stage_cf_prefix(
+    handle: u64,
+    plan: Plan,
+    mut host: Option<heme.Graph>,
+    limit_nodes: u64,
+) needs { Native } fails { Error, heme.Error } {
+    if plan.cf_entries.is_empty() { return }
+    with_cf_host(mut host) { mut host_g =>
+        let (f32_w, byte_w) = sync_cf_eval_host(plan.cf_entries, mut host_g, limit_nodes)?
+        sync_cf_write_device(handle, f32_w, byte_w)?
+    }?
+}
+
 priv fn sync_cf_prefix(
     mut s: Session,
     limit_nodes: u64,
 ) needs { Native } fails { Error, heme.Error } {
-    if s.plan.cf_entries.is_empty() { return }
-    let .Some(host_g) = move s.cf_host.take() else { return }
-    defer { s.cf_host = .Some(move host_g) }
-    let (f32_w, byte_w) = sync_cf_eval_host(s.plan.cf_entries, mut host_g, limit_nodes)?
-    sync_cf_write_device(s.handle, f32_w, byte_w)?
+    stage_cf_prefix(s.handle, s.plan, mut s.cf_host, limit_nodes)?
 }
 
 priv fn sync_cf_updates_host(
     handle: u64,
     plan: Plan,
     targets: [heme.Node],
-    mut host_g: heme.Graph,
+    mut host: Option<heme.Graph>,
 ) needs { Native } fails { Error, heme.Error } {
-    for target in targets {
-        let b = plan_lookup(plan, target)?
-        let is_state = b.leaf is .Some(.State)
-        if b.heme_dtype != .F32 && !is_state {
-            let expected = binding_byte_size(b, b.native_dtype)?
-            let raw = Vec.filled(expected, 0u8)
-            check_status(Native.read_bytes(handle, b.slot, mut raw.view_of_mut()))?
-            let tt = heme.TypedTensor.from_bytes(plan_shape(plan, b), b.heme_dtype, move raw)?
-            host_g.typed_assign(target, move tt)?
-        } else {
-            let vals = Vec.filled(b.numel, 0.0f32)
-            check_status(Native.read(handle, b.slot, mut vals.view_of_mut()))?
-            let t = heme.Tensor.from_vec(plan_shape(plan, b), move vals)?
-            if is_state {
-                host_g.set_buffer(target, move t)?
+    with_cf_host(mut host) { mut host_g =>
+        for target in targets {
+            let b = plan_lookup(plan, target)?
+            let is_state = b.leaf is .Some(.State)
+            if b.heme_dtype != .F32 && !is_state {
+                host_g.typed_assign(target, read_binding_typed(handle, b, plan_shape(plan, b))?)?
             } else {
-                host_g.assign(target, move t)?
+                let t = read_slot_tensor_with_elems(handle, b.slot, plan_shape(plan, b), b.numel)?
+                if is_state {
+                    host_g.set_buffer(target, move t)?
+                } else {
+                    host_g.assign(target, move t)?
+                }
             }
         }
-    }
+    }?
 }
 
 priv fn sync_cf_updates_from_device(
     mut s: Session,
 ) needs { Native } fails { Error, heme.Error } {
     if s.cf_update_targets.is_empty() { return }
-    let .Some(host_g) = move s.cf_host.take() else { return }
-    defer { s.cf_host = .Some(move host_g) }
-    sync_cf_updates_host(s.handle, s.plan, s.cf_update_targets, mut host_g)?
+    sync_cf_updates_host(s.handle, s.plan, s.cf_update_targets, mut s.cf_host)?
 }
 
 priv fn sync_cf_prefix_as_err(
@@ -563,10 +580,8 @@ pub fn Session.set_lr(mut s: Session, lr: f32) needs { Native } fails { Error, h
     for node in s.lr_nodes {
         check_status(Native.write(s.handle, slot(s.plan, node), scalar))?
     }
-    if move s.cf_host.take() is .Some(host_g) {
-        let res = try host_g.set_lr(lr)
-        s.cf_host = .Some(move host_g)
-        res?
+    if s.cf_host.is_some() {
+        with_cf_host(mut s.cf_host) { mut host_g => host_g.set_lr(lr)? }?
     }
     s.ready = 0
 }
@@ -582,10 +597,8 @@ pub fn Session.set_group_lr(
     if group >= s.lr_nodes.len() { fail heme.Error.OutOfBounds { axis: 0, index: group } }
     let scalar: [f32; 1] = [lr]
     check_status(Native.write(s.handle, slot(s.plan, s.lr_nodes[group]), scalar))?
-    if move s.cf_host.take() is .Some(host_g) {
-        let res = try host_g.set_group_lr(group, lr)
-        s.cf_host = .Some(move host_g)
-        res?
+    if s.cf_host.is_some() {
+        with_cf_host(mut s.cf_host) { mut host_g => host_g.set_group_lr(group, lr)? }?
     }
     s.ready = 0
 }
@@ -597,30 +610,21 @@ pub fn Session.set_hyperparam(
     node: heme.Node,
     value: f32,
 ) needs { Native } fails { Error, heme.Error } {
-    let step = plan_lookup(s.plan, node)?
-    if step.shape_len != 0 { fail heme.Error.NotScalar }
-    if !(step.leaf is .Some(.Data)) { fail heme.Error.ReadOnly }
-    if !value.is_finite() { fail heme.Error.InvalidHyperparameter }
-    let target_slot = step.slot
-    let scalar: [f32; 1] = [value]
-    check_status(Native.write(s.handle, target_slot, scalar))?
-    if move s.cf_host.take() is .Some(host_g) {
-        let res = try host_g.set_hyperparam(node, value)
-        s.cf_host = .Some(move host_g)
-        res?
+    replicas_set_hyperparam([s.handle], s.plan, node, value)?
+    if s.cf_host.is_some() {
+        with_cf_host(mut s.cf_host) { mut host_g => host_g.set_hyperparam(node, value)? }?
     }
     s.ready = 0
 }
 
 priv fn set_session_mode(mut s: Session, value: f32) needs { Native } fails { Error } {
     if s.mode_node is .Some(node) {
-        let scalar: [f32; 1] = [value]
-        check_status(Native.write(s.handle, slot(s.plan, node), scalar))?
+        write_scalar(s.handle, slot(s.plan, node), value)?
         s.ready = 0
     }
-    if move s.cf_host.take() is .Some(host_g) {
+    if s.cf_host.is_none() { return }
+    with_cf_host(mut s.cf_host) { mut host_g =>
         if value != 0.0 { host_g.train() } else { host_g.eval() }
-        s.cf_host = .Some(move host_g)
     }
 }
 
@@ -634,6 +638,59 @@ pub fn Session.eval(mut s: Session) needs { Native } fails { Error } {
     set_session_mode(mut s, 0.0)?
 }
 
+// Writes host `f32` values into a leaf, converting them when its buffer is not a float type.
+@inline(always)
+priv fn write_binding(
+    handle: u64,
+    b: Binding,
+    value: heme.Tensor,
+) needs { Native } fails { Error } {
+    if is_float_cuda_dtype(b.native_dtype) {
+        check_status(Native.write(handle, b.slot, value.data()))?
+    } else {
+        let tt = heme.TypedTensor.from_tensor(value, b.heme_dtype)
+        check_status(Native.write_bytes(handle, b.slot, tt.bytes()))?
+    }
+}
+
+priv fn read_binding_bytes(
+    handle: u64,
+    b: Binding,
+    dtype: DType,
+) -> Vec<u8> needs { Native } fails { Error } {
+    let raw = Vec.filled(binding_byte_size(b, dtype)?, 0u8)
+    check_status(Native.read_bytes(handle, b.slot, mut raw.view_of_mut()))?
+    raw
+}
+
+priv fn read_binding_typed(
+    handle: u64,
+    b: Binding,
+    shape: [u64],
+) -> heme.TypedTensor needs { Native } fails { Error, heme.Error } {
+    let raw = read_binding_bytes(handle, b, b.native_dtype)?
+    heme.TypedTensor.from_bytes(shape, b.heme_dtype, move raw)?
+}
+
+// Reads any buffer as host `f32` values.
+priv fn read_binding(
+    handle: u64,
+    b: Binding,
+    shape: [u64],
+) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    if is_float_cuda_dtype(b.native_dtype) {
+        return read_slot_tensor_with_elems(handle, b.slot, shape, b.numel)?
+    }
+    read_binding_typed(handle, b, shape)?.to_tensor()
+}
+
+priv fn readable_step(s: Session, node: heme.Node) -> view Binding from { s } fails { heme.Error } {
+    let step = plan_lookup(s.plan, node)?
+    if step.is_virtual { fail .UnsupportedOp }
+    if node.index() >= s.ready && step.leaf.is_none() { fail .NotEvaluated }
+    step
+}
+
 priv fn write_session_leaf(
     mut s: Session,
     node: heme.Node,
@@ -644,29 +701,20 @@ priv fn write_session_leaf(
     let allowed = if state_only {
         step.leaf is .Some(.State)
     } else {
-        step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)
+        is_assignable(step)
     }
     if !allowed { fail heme.Error.ReadOnly }
     if !value.shape().eq(plan_shape(s.plan, step)) { fail heme.Error.IncompatibleShapes }
-    let target_slot = step.slot
-    let native_dt = step.native_dtype
-    let h_dt = step.heme_dtype
     s.ready = 0
-    if is_float_cuda_dtype(native_dt) {
-        check_status(Native.write(s.handle, target_slot, value.data()))?
-    } else {
-        let tt = heme.TypedTensor.from_tensor(value, h_dt)
-        check_status(Native.write_bytes(s.handle, target_slot, tt.bytes()))?
-    }
-    if move s.cf_host.take() is .Some(host_g) {
-        let res = if state_only {
-            try host_g.set_buffer(node, value.clone())
+    write_binding(s.handle, step, value)?
+    if s.cf_host.is_none() { return }
+    with_cf_host(mut s.cf_host) { mut host_g =>
+        if state_only {
+            host_g.set_buffer(node, value.clone())?
         } else {
-            try host_g.assign(node, value.clone())
+            host_g.assign(node, value.clone())?
         }
-        s.cf_host = .Some(move host_g)
-        res?
-    }
+    }?
 }
 
 /// Replaces the device buffer values of a mutable `.Input`, `.Data`, or `.Parameter` leaf.
@@ -701,25 +749,17 @@ pub fn Session.assign_typed(
     value: heme.TypedTensor,
 ) needs { Native } fails { Error, heme.Error } {
     let step = plan_lookup(s.plan, node)?
-    if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter)) {
-        fail heme.Error.ReadOnly
-    }
+    if !is_assignable(step) { fail heme.Error.ReadOnly }
     if !value.shape().eq(plan_shape(s.plan, step)) { fail heme.Error.IncompatibleShapes }
     if value.dtype() != step.heme_dtype { fail heme.Error.UnsupportedDType }
-    let target_slot = step.slot
-    let h_dt = step.heme_dtype
-    let native_dt = step.native_dtype
     s.ready = 0
-    if h_dt == .F32 && native_dt != .F32 {
-        check_status(Native.write(s.handle, target_slot, value.to_tensor().data()))?
+    if step.heme_dtype == .F32 && step.native_dtype != .F32 {
+        check_status(Native.write(s.handle, step.slot, value.to_tensor().data()))?
     } else {
-        check_status(Native.write_bytes(s.handle, target_slot, value.bytes()))?
+        check_status(Native.write_bytes(s.handle, step.slot, value.bytes()))?
     }
-    if move s.cf_host.take() is .Some(host_g) {
-        let res = try host_g.typed_assign(node, value.clone())
-        s.cf_host = .Some(move host_g)
-        res?
-    }
+    if s.cf_host.is_none() { return }
+    with_cf_host(mut s.cf_host) { mut host_g => host_g.typed_assign(node, value.clone())? }?
 }
 
 /// Replaces the values of a persistent `.State` buffer leaf (e.g. `BatchNorm` running stats
@@ -740,29 +780,20 @@ pub fn Session.write_typed(
     raw: [u8],
 ) needs { Native } fails { Error, heme.Error } {
     let step = plan_lookup(s.plan, node)?
-    if !(step.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter) | .Some(.State)) {
-        fail heme.Error.ReadOnly
-    }
-    let expected = binding_byte_size(step, dtype)?
-    if raw.len() != expected { fail heme.Error.IncompatibleShapes }
-    let target_slot = step.slot
+    if !is_mutable_leaf(step) { fail heme.Error.ReadOnly }
+    if raw.len() != binding_byte_size(step, dtype)? { fail heme.Error.IncompatibleShapes }
     let is_state = step.leaf is .Some(.State)
     s.ready = 0
-    check_status(Native.write_bytes(s.handle, target_slot, raw))?
-    if move s.cf_host.take() is .Some(host_g) {
-        let shape_copy = plan_shape(s.plan, s.plan.nodes[node.index()]).to_vec()
-        let res: Result<(), heme.Error> = try {
-            let h_dt = dtype.to_heme()?
-            let tt = heme.TypedTensor.from_bytes(shape_copy, h_dt, raw.to_vec())?
-            if is_state {
-                host_g.set_buffer(node, tt.to_tensor())?
-            } else {
-                host_g.typed_assign(node, move tt)?
-            }
+    check_status(Native.write_bytes(s.handle, step.slot, raw))?
+    let shape = plan_shape(s.plan, s.plan.nodes[node.index()])
+    with_cf_host(mut s.cf_host) { mut host_g =>
+        let tt = heme.TypedTensor.from_bytes(shape, dtype.to_heme()?, raw.to_vec())?
+        if is_state {
+            host_g.set_buffer(node, tt.to_tensor())?
+        } else {
+            host_g.typed_assign(node, move tt)?
         }
-        s.cf_host = .Some(move host_g)
-        res?
-    }
+    }?
 }
 
 /// Reads raw native-dtype bytes directly from `node`'s device buffer without FP32 conversion.
@@ -771,13 +802,7 @@ pub fn Session.read_typed(
     node: heme.Node,
     dtype: DType,
 ) -> Vec<u8> needs { Native } fails { Error, heme.Error } {
-    let step = plan_lookup(s.plan, node)?
-    if step.is_virtual { fail heme.Error.UnsupportedOp }
-    if node.index() >= s.ready && step.leaf.is_none() { fail heme.Error.NotEvaluated }
-    let expected = binding_byte_size(step, dtype)?
-    let out = Vec.filled(expected, 0u8)
-    check_status(Native.read_bytes(s.handle, step.slot, mut out.view_of_mut()))?
-    out
+    read_binding_bytes(s.handle, readable_step(s, node)?, dtype)?
 }
 
 /// Reads `node` from device as a `heme.TypedTensor` preserving its exact recorded `heme.DType`.
@@ -785,17 +810,12 @@ pub fn Session.typed_read(
     s: Session,
     node: heme.Node,
 ) -> heme.TypedTensor needs { Native } fails { Error, heme.Error } {
-    let step = plan_lookup(s.plan, node)?
-    if step.is_virtual { fail heme.Error.UnsupportedOp }
-    if node.index() >= s.ready && step.leaf.is_none() { fail heme.Error.NotEvaluated }
+    let step = readable_step(s, node)?
     if step.heme_dtype == .F32 && step.native_dtype != .F32 {
         let t = s.read(node)?
         return heme.TypedTensor.from_tensor(t, .F32)
     }
-    let expected = binding_byte_size(step, step.native_dtype)?
-    let raw = Vec.filled(expected, 0u8)
-    check_status(Native.read_bytes(s.handle, step.slot, mut raw.view_of_mut()))?
-    heme.TypedTensor.from_bytes(plan_shape(s.plan, step), step.heme_dtype, move raw)?
+    read_binding_typed(s.handle, step, plan_shape(s.plan, step))?
 }
 
 /// Alias for `Session.typed_read`: reads `node` as a `heme.TypedTensor` preserving its exact dtype.
@@ -849,15 +869,11 @@ pub fn Session.register_custom_op(
     lib_path: str,
     symbol: str,
 ) -> CustomOpId needs { Native } fails { Error } {
-    provide { std.mem.Arena } {
-        let cname = std.ffi.CStr.from_str(name) catch { std.Malformed => fail Error.InvalidPlan }
-        let clib = std.ffi.CStr.from_str(lib_path) catch { std.Malformed => fail Error.Load }
-        let csym = std.ffi.CStr.from_str(symbol) catch { std.Malformed => fail Error.Load }
-        let op_id: u64 = 0
-        check_status(Native.register_custom_op_lib(s.handle, cname, clib, csym, mut op_id))?
-        s.ready = 0
-        CustomOpId { id: op_id }
+    let id = provide { std.mem.Arena } {
+        register_custom_kernel(s.handle, name, lib_path, symbol)?
     }
+    s.ready = 0
+    CustomOpId { id }
 }
 
 /// Downloads the evaluated tensor for `node` from device memory into a host `f32` `heme.Tensor`.
@@ -865,45 +881,15 @@ pub fn Session.read(
     s: Session,
     node: heme.Node,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let step = plan_lookup(s.plan, node)?
-    if step.is_virtual { fail heme.Error.UnsupportedOp }
-    if node.index() >= s.ready && step.leaf.is_none() { fail heme.Error.NotEvaluated }
-    if is_float_cuda_dtype(step.native_dtype) {
-        let values = Vec.filled(step.numel, 0.0f32)
-        check_status(Native.read(s.handle, step.slot, mut values.view_of_mut()))?
-        return heme.Tensor.from_vec(plan_shape(s.plan, step), move values)?
-    }
-    let expected = binding_byte_size(step, step.native_dtype)?
-    let raw = Vec.filled(expected, 0u8)
-    check_status(Native.read_bytes(s.handle, step.slot, mut raw.view_of_mut()))?
-    let tt = heme.TypedTensor.from_bytes(plan_shape(s.plan, step), step.heme_dtype, move raw)?
-    tt.to_tensor()
+    let step = readable_step(s, node)?
+    read_binding(s.handle, step, plan_shape(s.plan, step))?
 }
 
 /// Returns device memory allocation and buffer-pool savings statistics for this session.
 pub fn Session.memory_stats(
     s: Session,
 ) -> DeviceMemoryStats needs { Native } fails { Error } {
-    let total_slots: u64 = 0
-    let dedicated_bytes: u64 = 0
-    let pooled_arena_bytes: u64 = 0
-    let peak_bytes: u64 = 0
-    let saved_bytes: u64 = 0
-    check_status(Native.memory_stats(
-        s.handle,
-        mut total_slots,
-        mut dedicated_bytes,
-        mut pooled_arena_bytes,
-        mut peak_bytes,
-        mut saved_bytes,
-    ))?
-    DeviceMemoryStats {
-        total_slots,
-        dedicated_bytes,
-        pooled_arena_bytes,
-        peak_bytes,
-        saved_bytes,
-    }
+    dist_query_memory_stats(s.handle)?
 }
 
 priv fn profile_session_prefix(
@@ -970,9 +956,7 @@ pub fn Session.copy_slot_from(
 ) needs { Native } fails { Error, heme.Error } {
     let db = plan_lookup(dst_session.plan, dst_node)?
     let sb = plan_lookup(src_session.plan, src_node)?
-    if !(db.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter) | .Some(.State)) {
-        fail heme.Error.ReadOnly
-    }
+    if !is_mutable_leaf(db) { fail heme.Error.ReadOnly }
     if db.is_virtual || sb.is_virtual { fail heme.Error.UnsupportedOp }
     if db.numel != sb.numel || db.native_dtype != sb.native_dtype {
         fail heme.Error.IncompatibleShapes
@@ -1162,8 +1146,8 @@ priv fn while_can_fast_path(
         let .Ok(ci) = (try plan_lookup(w.cond_session.plan, w.cond_inputs[i])) else { return false }
         let .Ok(bi) = (try plan_lookup(w.body_session.plan, w.body_inputs[i])) else { return false }
         let .Ok(bo) = (try plan_lookup(w.body_session.plan, w.body_outputs[i])) else { return false }
-        if !(ci.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter))
-            || !(bi.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter))
+        if !is_assignable(ci)
+            || !is_assignable(bi)
             || bo.is_virtual
             || ci.native_dtype != bi.native_dtype
             || bi.native_dtype != bo.native_dtype
@@ -1175,6 +1159,43 @@ priv fn while_can_fast_path(
         }
     }
     true
+}
+
+// Runs the loop with its state on the host, returning the final state and, when `record` is
+// set, the state every iteration started from.
+priv fn while_eval_on_host(
+    mut w: GpuWhileSession,
+    init: [heme.Tensor],
+    record: bool,
+) -> (Vec<heme.Tensor>, Vec<Vec<heme.Tensor>>) needs { Native } fails { Error, heme.Error } {
+    let n = init.len()
+    let history: Vec<Vec<heme.Tensor>> = []
+    let state: Vec<heme.Tensor> = [t.clone() for t in init]
+    let iters: u64 = 0
+    while iters < w.max_iters {
+        for i in 0..n { w.cond_session.assign(w.cond_inputs[i], state[i])? }
+        w.cond_session.forward_to(w.cond_output)?
+        if w.cond_session.read(w.cond_output)?.item()? == 0.0 { break }
+        if record { history.push([t.clone() for t in state]) }
+        for i in 0..n { w.body_session.assign(w.body_inputs[i], state[i])? }
+        w.body_session.forward()?
+        for i in 0..n { state[i] = w.body_session.read(w.body_outputs[i])? }
+        iters += 1
+    }
+    w.last_iters = iters
+    (move state, move history)
+}
+
+// The gradient of `node` after a backward pass of `g`, or zeros when nothing depends on it.
+priv fn read_grad_or_zeros(
+    g: heme.Graph,
+    grads: heme.Gradients,
+    node: heme.Node,
+    shape: [u64],
+) -> heme.Tensor fails { heme.Error } {
+    let .Ok(gn) = (try grads.get(node)) else { return heme.Tensor.zeros(shape)? }
+    let gv = g.read(gn)?
+    heme.Tensor.new(gv.shape(), gv.data().to_vec())?
 }
 
 /// Iteratively runs the condition and body sessions starting from `init` until false or `max_iters`.
@@ -1282,24 +1303,7 @@ pub fn GpuWhileSession.eval(
         return out
     }
 
-    let state: Vec<heme.Tensor> = [t.clone() for t in init]
-    let iters: u64 = 0
-    while iters < w.max_iters {
-        for i in 0..state.len() {
-            w.cond_session.assign(w.cond_inputs[i], state[i])?
-        }
-        w.cond_session.forward_to(w.cond_output)?
-        if w.cond_session.read(w.cond_output)?.item()? == 0.0 { break }
-        for i in 0..state.len() {
-            w.body_session.assign(w.body_inputs[i], state[i])?
-        }
-        w.body_session.forward()?
-        for i in 0..n {
-            state[i] = w.body_session.read(w.body_outputs[i])?
-        }
-        iters += 1
-    }
-    w.last_iters = iters
+    let (state, _) = while_eval_on_host(mut w, init, false)?
     state
 }
 
@@ -1376,22 +1380,9 @@ pub fn GpuWhileSession.eval_with_grad(
 ) -> (Vec<heme.Tensor>, Vec<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
     let n = init.len()
     if n != w.body_inputs.len() || grad_outputs.len() != n { fail heme.Error.IncompatibleShapes }
-    let history: Vec<Vec<heme.Tensor>> = []
-    let state: Vec<heme.Tensor> = [t.clone() for t in init]
-    let iters: u64 = 0
-    while iters < w.max_iters {
-        for i in 0..n { w.cond_session.assign(w.cond_inputs[i], state[i])? }
-        w.cond_session.forward_to(w.cond_output)?
-        if w.cond_session.read(w.cond_output)?.item()? == 0.0 { break }
-        history.push([t.clone() for t in state])
-        for i in 0..n { w.body_session.assign(w.body_inputs[i], state[i])? }
-        w.body_session.forward()?
-        for i in 0..n { state[i] = w.body_session.read(w.body_outputs[i])? }
-        iters += 1
-    }
-    w.last_iters = iters
+    let (state, history) = while_eval_on_host(mut w, init, true)?
     let cotangents: Vec<heme.Tensor> = [g.clone() for g in grad_outputs]
-    if iters == 0 { return (move state, move cotangents) }
+    if history.is_empty() { return (move state, move cotangents) }
 
     // Build single-step VJP graph for body: scalar = sum_i sum(body_out[i] * cotangent_in[i]).
     let bwd_g = w.body_template.clone()
@@ -1409,7 +1400,7 @@ pub fn GpuWhileSession.eval_with_grad(
     }
     let .Some(obj) = scalar_acc else { return (move state, move cotangents) }
     let grads = bwd_g.backward(obj)?
-    let step_idx = iters
+    let step_idx = history.len()
     while step_idx > 0 {
         step_idx -= 1
         let prev_state = history[step_idx]
@@ -1418,16 +1409,9 @@ pub fn GpuWhileSession.eval_with_grad(
             bwd_g.assign(cot_in_nodes[i], cotangents[i].clone())?
         }
         bwd_g.forward()?
-        let next_cot: Vec<heme.Tensor> = Vec.with_capacity(n)
-        for i in 0..n {
-            if (try grads.get(w.body_inputs[i])) is .Ok(gn) {
-                let gv = bwd_g.read(gn)?
-                next_cot.push(heme.Tensor.new(gv.shape(), gv.data().to_vec())?)
-            } else {
-                next_cot.push(heme.Tensor.zeros(prev_state[i].shape())?)
-            }
+        cotangents = Vec.from_fn(n) { i =>
+            read_grad_or_zeros(bwd_g, grads, w.body_inputs[i], prev_state[i].shape())?
         }
-        cotangents = move next_cot
     }
     (move state, move cotangents)
 }
@@ -1491,8 +1475,8 @@ priv fn scan_can_fast_path(
     let .Ok(xi) = (try plan_lookup(sc.body_session.plan, sc.x_in)) else { return false }
     let .Ok(co) = (try plan_lookup(sc.body_session.plan, sc.carry_out)) else { return false }
     let .Ok(yo) = (try plan_lookup(sc.body_session.plan, sc.y_out)) else { return false }
-    if !(ci.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter))
-        || !(xi.leaf is .Some(.Input) | .Some(.Data) | .Some(.Parameter))
+    if !is_assignable(ci)
+        || !is_assignable(xi)
         || co.is_virtual
         || yo.is_virtual
         || ci.native_dtype != co.native_dtype
@@ -1721,7 +1705,7 @@ pub fn GpuScanSession.eval_with_grad(
     let grads = bwd_g.backward(obj)?
 
     let cur_gc = grad_final_carry.clone()
-    let d_xs_rev: Vec<heme.Tensor> = Vec.with_capacity(steps_len)
+    let d_xs: Vec<heme.Tensor> = Vec.with_capacity(steps_len)
     let t = steps_len
     while t > 0 {
         t -= 1
@@ -1731,27 +1715,11 @@ pub fn GpuScanSession.eval_with_grad(
         bwd_g.assign(gc_in, cur_gc.clone())?
         bwd_g.assign(gy_in, gyt)?
         bwd_g.forward()?
-        let d_xt = if (try grads.get(sc.x_in)) is .Ok(gn) {
-            let gv = bwd_g.read(gn)?
-            heme.Tensor.new(gv.shape(), gv.data().to_vec())?
-        } else {
-            heme.Tensor.zeros(x_slices[t].shape())?
-        }
-        d_xs_rev.push(move d_xt)
-        cur_gc = if (try grads.get(sc.carry_in)) is .Ok(gn) {
-            let gv = bwd_g.read(gn)?
-            heme.Tensor.new(gv.shape(), gv.data().to_vec())?
-        } else {
-            heme.Tensor.zeros(carries[t].shape())?
-        }
+        d_xs.push(read_grad_or_zeros(bwd_g, grads, sc.x_in, x_slices[t].shape())?)
+        cur_gc = read_grad_or_zeros(bwd_g, grads, sc.carry_in, carries[t].shape())?
     }
-    let d_xs_ordered: Vec<heme.Tensor> = Vec.with_capacity(steps_len)
-    let k = steps_len
-    while k > 0 {
-        k -= 1
-        d_xs_ordered.push(d_xs_rev[k].clone())
-    }
-    let grad_xs = heme.Tensor.stack(d_xs_ordered, axis)?
+    d_xs.reverse()
+    let grad_xs = heme.Tensor.stack(d_xs, axis)?
     (move carry, move stacked, move cur_gc, move grad_xs)
 }
 
