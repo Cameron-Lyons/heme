@@ -45,6 +45,261 @@ pub fn BlockTable.slot_mapping(bt: BlockTable, block_size: u64) -> Vec<u64> fail
     out
 }
 
+// --- Block bookkeeping shared by `PagedKvCache` and `MultiLayerPagedKvCache` ---
+
+priv fn srv_table(
+    tables: Map<u64, BlockTable>,
+    seq_id: u64,
+) -> view BlockTable from { tables } fails { Error } {
+    let .Some(bt) = tables.get_view(seq_id) else { fail .OutOfBounds { axis: 0, index: seq_id } }
+    bt
+}
+
+priv fn srv_table_index(tables: Map<u64, BlockTable>, seq_id: u64) -> u64 fails { Error } {
+    let .Some(t) = tables.index_of_opt(seq_id) else { fail .OutOfBounds { axis: 0, index: seq_id } }
+    t
+}
+
+priv fn srv_take_table(
+    mut tables: Map<u64, BlockTable>, seq_id: u64,
+) -> BlockTable fails { Error } {
+    let .Some(bt) = tables.remove(seq_id) else { fail .OutOfBounds { axis: 0, index: seq_id } }
+    bt
+}
+
+priv fn srv_blocks_for(block_size: u64, num_tokens: u64) -> u64 {
+    if num_tokens == 0 { 0 } else { (num_tokens + block_size - 1) / block_size }
+}
+
+priv fn srv_blocks_needed(
+    tables: Map<u64, BlockTable>,
+    refcounts: Vec<u64>,
+    block_size: u64,
+    seq_id: u64,
+    num_new_tokens: u64,
+) -> u64 fails { Error } {
+    let bt = srv_table(tables, seq_id)?
+    if num_new_tokens == 0 { return 0 }
+    let cur_blocks = bt.blocks.len()
+    let target_blocks = srv_blocks_for(block_size, bt.seq_len + num_new_tokens)
+    let fresh_blocks = if target_blocks > cur_blocks { target_blocks - cur_blocks } else { 0 }
+    let needs_cow: u64 = if bt.seq_len % block_size != 0 && cur_blocks > 0 {
+        let tail_pb = bt.blocks[cur_blocks - 1]
+        if refcounts[tail_pb] > 1 { 1 } else { 0 }
+    } else {
+        0
+    }
+    fresh_blocks + needs_cow
+}
+
+priv fn srv_refcount(refcounts: Vec<u64>, block_id: u64) -> u64 fails { Error } {
+    if block_id >= refcounts.len() { fail .OutOfBounds { axis: 0, index: block_id } }
+    refcounts[block_id]
+}
+
+priv fn srv_alloc_block(mut refcounts: Vec<u64>, mut free_blocks: Vec<u64>) -> u64 fails { Error } {
+    let .Some(pb) = srv_pop_u64(mut free_blocks) else {
+        fail .OutOfBounds { axis: 0, index: refcounts.len() }
+    }
+    refcounts[pb] = 1
+    pb
+}
+
+priv fn srv_retain_block(mut refcounts: Vec<u64>, block_id: u64) fails { Error } {
+    if srv_refcount(refcounts, block_id)? == 0 { fail .OutOfBounds { axis: 0, index: block_id } }
+    refcounts[block_id] += 1
+}
+
+priv fn srv_release_block(
+    mut refcounts: Vec<u64>,
+    mut free_blocks: Vec<u64>,
+    block_id: u64,
+) fails { Error } {
+    if srv_refcount(refcounts, block_id)? == 0 { fail .OutOfBounds { axis: 0, index: block_id } }
+    refcounts[block_id] -= 1
+    if refcounts[block_id] == 0 { free_blocks.push(block_id) }
+}
+
+priv fn srv_allocate_sequence(mut tables: Map<u64, BlockTable>, seq_id: u64) fails { Error } {
+    if tables.contains(seq_id) { fail .DuplicateName }
+    tables.insert(seq_id, BlockTable.new())
+}
+
+priv fn srv_free_sequence(
+    mut tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    mut free_blocks: Vec<u64>,
+    seq_id: u64,
+) fails { Error } {
+    let bt = srv_take_table(mut tables, seq_id)?
+    for pb in bt.blocks { srv_release_block(mut refcounts, mut free_blocks, pb)? }
+}
+
+priv fn srv_fork_sequence(
+    mut tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    src_seq_id: u64,
+    dst_seq_id: u64,
+) fails { Error } {
+    if tables.contains(dst_seq_id) { fail .DuplicateName }
+    let src_bt = srv_table(tables, src_seq_id)?.to_owned()
+    for pb in src_bt.blocks { srv_retain_block(mut refcounts, pb)? }
+    tables.insert(dst_seq_id, move src_bt)
+}
+
+priv fn srv_share_prefix(
+    mut tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    block_size: u64,
+    seq_id: u64,
+    physical_blocks: [u64],
+    prefix_len: u64,
+) fails { Error } {
+    if physical_blocks.len() != srv_blocks_for(block_size, prefix_len) { fail .IncompatibleShapes }
+    for pb in physical_blocks {
+        if srv_refcount(refcounts, pb)? == 0 { fail .OutOfBounds { axis: 0, index: pb } }
+    }
+    if tables.get_view(seq_id) is .Some(existing) {
+        if existing.seq_len != 0 || !existing.blocks.is_empty() { fail .AlreadyConfigured }
+    }
+    for pb in physical_blocks { srv_retain_block(mut refcounts, pb)? }
+    tables.insert(seq_id, BlockTable { blocks: physical_blocks.to_vec(), seq_len: prefix_len })
+}
+
+priv fn srv_truncate_sequence(
+    mut tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    mut free_blocks: Vec<u64>,
+    block_size: u64,
+    seq_id: u64,
+    new_len: u64,
+) fails { Error } {
+    let bt = srv_take_table(mut tables, seq_id)?
+    if new_len > bt.seq_len {
+        tables.insert(seq_id, move bt)
+        fail .OutOfBounds { axis: 2, index: new_len }
+    }
+    let keep_blocks = srv_blocks_for(block_size, new_len)
+    while bt.blocks.len() > keep_blocks {
+        let .Some(pb) = srv_pop_u64(mut bt.blocks) else { break }
+        srv_release_block(mut refcounts, mut free_blocks, pb)?
+    }
+    bt.seq_len = new_len
+    tables.insert(seq_id, move bt)
+}
+
+// Reserves blocks for `add_len` more tokens of `seq_id` and returns the position of the first new
+// token. A shared tail block is replaced by a private one: the caller must then copy the payload
+// of the returned `(shared, private)` blocks.
+priv fn srv_reserve_append(
+    mut tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    mut free_blocks: Vec<u64>,
+    mut cow_copies: u64,
+    block_size: u64,
+    seq_id: u64,
+    add_len: u64,
+) -> (u64, Option<(u64, u64)>) fails { Error } {
+    let needed = srv_blocks_needed(tables, refcounts, block_size, seq_id, add_len)?
+    if needed > free_blocks.len() { fail .OutOfBounds { axis: 0, index: needed } }
+    let t = srv_table_index(tables, seq_id)?
+    let bts = tables.values_view_mut()
+    let start_pos = bts[t].seq_len
+    let cow: Option<(u64, u64)> = .None
+    if add_len > 0 {
+        let cur_blocks = bts[t].blocks.len()
+        if start_pos % block_size != 0 && cur_blocks > 0 {
+            let tail_pb = bts[t].blocks[cur_blocks - 1]
+            if refcounts[tail_pb] > 1 {
+                let copy_pb = srv_alloc_block(mut refcounts, mut free_blocks)?
+                refcounts[tail_pb] -= 1
+                bts[t].blocks[cur_blocks - 1] = copy_pb
+                cow_copies += 1
+                cow = .Some((tail_pb, copy_pb))
+            }
+        }
+        for _ in cur_blocks..srv_blocks_for(block_size, start_pos + add_len) {
+            bts[t].blocks.push(srv_alloc_block(mut refcounts, mut free_blocks)?)
+        }
+    }
+    (start_pos, cow)
+}
+
+priv fn srv_commit_append(
+    mut tables: Map<u64, BlockTable>,
+    block_size: u64,
+    seq_id: u64,
+    add_len: u64,
+) fails { Error } {
+    let t = srv_table_index(tables, seq_id)?
+    let bts = tables.values_view_mut()
+    let new_len = bts[t].seq_len + add_len
+    if srv_blocks_for(block_size, new_len) > bts[t].blocks.len() {
+        fail .OutOfBounds { axis: 0, index: new_len }
+    }
+    bts[t].seq_len = new_len
+}
+
+// Copies block `src_pb` over `dst_pb` inside `xs`, which holds `num_blocks` equally sized blocks.
+@overflow(wrap)
+priv fn srv_copy_block<T: std.Copy>(mut xs: [T], num_blocks: u64, src_pb: u64, dst_pb: u64) {
+    let n = xs.len() / num_blocks
+    let src = src_pb * n
+    let dst = dst_pb * n
+    assert src + n <= xs.len() && dst + n <= xs.len()
+    for i in 0..n { xs[dst + i] = xs[src + i] }
+}
+
+priv fn srv_copy_block_layers<T: std.Copy>(
+    mut pools: Vec<Vec<T>>,
+    num_blocks: u64,
+    src_pb: u64,
+    dst_pb: u64,
+) {
+    for p in mut pools { srv_copy_block(mut p.view_of_mut(), num_blocks, src_pb, dst_pb) }
+}
+
+// Copies dense `[num_kv_heads, add_len, head_dim]` keys and values into the slots of `blocks`
+// starting at token position `start_pos`.
+priv fn srv_write_dense(
+    mut k_pool: [f32],
+    mut v_pool: [f32],
+    blocks: [u64],
+    block_size: u64,
+    num_kv_heads: u64,
+    head_dim: u64,
+    start_pos: u64,
+    add_len: u64,
+    k_src: [f32],
+    v_src: [f32],
+) fails { Error } {
+    let token_stride = num_kv_heads * head_dim
+    let src_h_stride = add_len * head_dim
+    let lb = start_pos / block_size
+    let blk_off = start_pos % block_size
+    for t in 0..add_len {
+        if lb >= blocks.len() { fail .OutOfBounds { axis: 0, index: lb } }
+        let slot_base = (blocks[lb] * block_size + blk_off) * token_stride
+        for h in 0..num_kv_heads {
+            let dst_h = slot_base + h * head_dim
+            let src_h = h * src_h_stride + t * head_dim
+            let _ = std.slice.copy_from(
+                mut k_pool[dst_h..dst_h + head_dim],
+                k_src[src_h..src_h + head_dim],
+            )
+            let _ = std.slice.copy_from(
+                mut v_pool[dst_h..dst_h + head_dim],
+                v_src[src_h..src_h + head_dim],
+            )
+        }
+        blk_off += 1
+        if blk_off == block_size {
+            blk_off = 0
+            lb += 1
+        }
+    }
+}
+
 /// Fixed-size physical KV block pool supporting paged allocation, reference-counted
 /// copy-on-write prefix sharing (`fork_sequence` / `share_prefix_blocks`), direct
 /// eager paged GQA attention, and graph-compatible gather attention.
@@ -75,10 +330,6 @@ pub fn PagedKvCache.new(
         fail .InvalidHyperparameter
     }
     let pool_elems = elements([num_blocks, block_size, num_kv_heads, head_dim])?
-    let free_blocks: Vec<u64> = Vec.with_capacity(num_blocks)
-    for i in 0..num_blocks {
-        free_blocks.push(num_blocks - 1 - i)
-    }
     PagedKvCache {
         num_blocks,
         block_size,
@@ -87,14 +338,16 @@ pub fn PagedKvCache.new(
         k_pool: Vec.filled(pool_elems, 0.0f32),
         v_pool: Vec.filled(pool_elems, 0.0f32),
         refcounts: Vec.filled(num_blocks, 0u64),
-        free_blocks,
+        free_blocks: Vec.from_fn(num_blocks) { i => num_blocks - 1 - i },
         tables: Map.new(),
         cow_copies: 0,
     }
 }
 
 /// Number of currently unallocated physical KV blocks in the pool.
-pub fn PagedKvCache.num_free_blocks(cache: PagedKvCache) -> u64 { cache.free_blocks.len() }
+pub fn PagedKvCache.num_free_blocks(cache: PagedKvCache) -> u64 {
+    cache.free_blocks.len()
+}
 
 /// Number of currently allocated physical KV blocks (`refcount > 0`).
 pub fn PagedKvCache.num_used_blocks(cache: PagedKvCache) -> u64 {
@@ -103,8 +356,7 @@ pub fn PagedKvCache.num_used_blocks(cache: PagedKvCache) -> u64 {
 
 /// Reference count of physical block `block_id`.
 pub fn PagedKvCache.refcount(cache: PagedKvCache, block_id: u64) -> u64 fails { Error } {
-    if block_id >= cache.num_blocks { fail .OutOfBounds { axis: 0, index: block_id } }
-    cache.refcounts[block_id]
+    srv_refcount(cache.refcounts, block_id)?
 }
 
 /// Total number of physical block copies triggered by copy-on-write mutations.
@@ -117,31 +369,22 @@ pub fn PagedKvCache.has_sequence(cache: PagedKvCache, seq_id: u64) -> bool {
 
 /// Returns the cached token length of `seq_id`.
 pub fn PagedKvCache.sequence_len(cache: PagedKvCache, seq_id: u64) -> u64 fails { Error } {
-    let .Some(bt) = cache.tables.get_view(seq_id) else {
-        fail .OutOfBounds { axis: 0, index: seq_id }
-    }
-    bt.seq_len
+    srv_table(cache.tables, seq_id)?.seq_len
 }
 
 /// Returns a copy of `seq_id`'s `BlockTable`.
 pub fn PagedKvCache.block_table(cache: PagedKvCache, seq_id: u64) -> BlockTable fails { Error } {
-    let .Some(bt) = cache.tables.get_view(seq_id) else {
-        fail .OutOfBounds { axis: 0, index: seq_id }
-    }
-    BlockTable { blocks: bt.blocks.clone(), seq_len: bt.seq_len }
+    srv_table(cache.tables, seq_id)?.to_owned()
 }
 
 /// Returns the flat physical slot mapping (`physical_block * block_size + offset`) for `seq_id`.
 pub fn PagedKvCache.slot_mapping(cache: PagedKvCache, seq_id: u64) -> Vec<u64> fails { Error } {
-    let .Some(bt) = cache.tables.get_view(seq_id) else {
-        fail .OutOfBounds { axis: 0, index: seq_id }
-    }
-    bt.slot_mapping(cache.block_size)?
+    srv_table(cache.tables, seq_id)?.slot_mapping(cache.block_size)?
 }
 
 /// Number of KV blocks required to hold `num_tokens` tokens.
 pub fn PagedKvCache.blocks_for_tokens(cache: PagedKvCache, num_tokens: u64) -> u64 {
-    if num_tokens == 0 { 0 } else { (num_tokens + cache.block_size - 1) / cache.block_size }
+    srv_blocks_for(cache.block_size, num_tokens)
 }
 
 /// Exact number of free physical blocks needed to append `num_new_tokens` to `seq_id`,
@@ -151,21 +394,7 @@ pub fn PagedKvCache.blocks_needed_for_append(
     seq_id: u64,
     num_new_tokens: u64,
 ) -> u64 fails { Error } {
-    let .Some(bt) = cache.tables.get_view(seq_id) else {
-        fail .OutOfBounds { axis: 0, index: seq_id }
-    }
-    if num_new_tokens == 0 { return 0 }
-    let cur_blocks = bt.blocks.len()
-    let new_total = bt.seq_len + num_new_tokens
-    let target_blocks = cache.blocks_for_tokens(new_total)
-    let fresh_blocks = if target_blocks > cur_blocks { target_blocks - cur_blocks } else { 0 }
-    let needs_cow: u64 = if bt.seq_len % cache.block_size != 0 && cur_blocks > 0 {
-        let tail_pb = bt.blocks[cur_blocks - 1]
-        if cache.refcounts[tail_pb] > 1 { 1 } else { 0 }
-    } else {
-        0
-    }
-    fresh_blocks + needs_cow
+    srv_blocks_needed(cache.tables, cache.refcounts, cache.block_size, seq_id, num_new_tokens)?
 }
 
 priv fn srv_pop_u64(mut xs: Vec<u64>) -> Option<u64> {
@@ -194,48 +423,25 @@ priv fn srv_remove_u64(mut xs: Vec<u64>, target: u64) -> bool {
     false
 }
 
-priv fn srv_alloc_phys_block(mut cache: PagedKvCache) -> u64 fails { Error } {
-    let .Some(pb) = srv_pop_u64(mut cache.free_blocks) else {
-        fail .OutOfBounds { axis: 0, index: cache.num_blocks }
-    }
-    cache.refcounts[pb] = 1
-    pb
-}
-
 /// Increments the reference count of an already-allocated physical block `block_id`.
 pub fn PagedKvCache.retain_block(mut cache: PagedKvCache, block_id: u64) fails { Error } {
-    if block_id >= cache.num_blocks || cache.refcounts[block_id] == 0 {
-        fail .OutOfBounds { axis: 0, index: block_id }
-    }
-    cache.refcounts[block_id] += 1
+    srv_retain_block(mut cache.refcounts, block_id)?
 }
 
 /// Decrements the reference count of `block_id`, returning it to the free pool at zero.
 pub fn PagedKvCache.release_block(mut cache: PagedKvCache, block_id: u64) fails { Error } {
-    if block_id >= cache.num_blocks || cache.refcounts[block_id] == 0 {
-        fail .OutOfBounds { axis: 0, index: block_id }
-    }
-    cache.refcounts[block_id] -= 1
-    if cache.refcounts[block_id] == 0 {
-        cache.free_blocks.push(block_id)
-    }
+    srv_release_block(mut cache.refcounts, mut cache.free_blocks, block_id)?
 }
 
 /// Allocates an empty `BlockTable` entry for `seq_id`.
 pub fn PagedKvCache.allocate_sequence(mut cache: PagedKvCache, seq_id: u64) fails { Error } {
-    if cache.tables.contains(seq_id) { fail .DuplicateName }
-    cache.tables.insert(seq_id, BlockTable.new())
+    srv_allocate_sequence(mut cache.tables, seq_id)?
 }
 
 /// Frees `seq_id`, decrementing reference counts for all its blocks and reclaiming any
 /// physical blocks whose reference count reaches zero.
 pub fn PagedKvCache.free_sequence(mut cache: PagedKvCache, seq_id: u64) fails { Error } {
-    let .Some(bt) = cache.tables.remove(seq_id) else {
-        fail .OutOfBounds { axis: 0, index: seq_id }
-    }
-    for pb in bt.blocks {
-        cache.release_block(pb)?
-    }
+    srv_free_sequence(mut cache.tables, mut cache.refcounts, mut cache.free_blocks, seq_id)?
 }
 
 /// Zero-copy reference-counted fork of `src_seq_id` into `dst_seq_id`.
@@ -246,12 +452,7 @@ pub fn PagedKvCache.fork_sequence(
     src_seq_id: u64,
     dst_seq_id: u64,
 ) fails { Error } {
-    if cache.tables.contains(dst_seq_id) { fail .DuplicateName }
-    let src_bt = cache.block_table(src_seq_id)?
-    for pb in src_bt.blocks {
-        cache.retain_block(pb)?
-    }
-    cache.tables.insert(dst_seq_id, move src_bt)
+    srv_fork_sequence(mut cache.tables, mut cache.refcounts, src_seq_id, dst_seq_id)?
 }
 
 /// Attaches pre-populated refcounted physical blocks (`physical_blocks`) covering
@@ -262,22 +463,10 @@ pub fn PagedKvCache.share_prefix_blocks(
     physical_blocks: [u64],
     prefix_len: u64,
 ) fails { Error } {
-    let expected_blocks = cache.blocks_for_tokens(prefix_len)
-    if physical_blocks.len() != expected_blocks { fail .IncompatibleShapes }
-    for pb in physical_blocks {
-        if pb >= cache.num_blocks || cache.refcounts[pb] == 0 {
-            fail .OutOfBounds { axis: 0, index: pb }
-        }
-    }
-    if cache.tables.get_view(seq_id) is .Some(existing) {
-        if existing.seq_len != 0 || !existing.blocks.is_empty() {
-            fail .AlreadyConfigured
-        }
-    }
-    for pb in physical_blocks {
-        cache.retain_block(pb)?
-    }
-    cache.tables.insert(seq_id, BlockTable { blocks: physical_blocks.to_vec(), seq_len: prefix_len })
+    srv_share_prefix(
+        mut cache.tables, mut cache.refcounts, cache.block_size,
+        seq_id, physical_blocks, prefix_len,
+    )?
 }
 
 priv fn srv_parse_kv_dims(
@@ -300,33 +489,6 @@ priv fn srv_parse_kv_dims(
     fail .IncompatibleShapes
 }
 
-@inline(never)
-@overflow(wrap)
-priv fn srv_copy_block_simd(mut pool: [f32], src_base: u64, dst_base: u64, len: u64) {
-    assert src_base + len <= pool.len() && dst_base + len <= pool.len()
-    let i: u64 = 0
-    while i + 32 <= len {
-        let v0 = std.simd.f32x8.load_slice(pool, src_base + i)
-        let v1 = std.simd.f32x8.load_slice(pool, src_base + i + 8)
-        let v2 = std.simd.f32x8.load_slice(pool, src_base + i + 16)
-        let v3 = std.simd.f32x8.load_slice(pool, src_base + i + 24)
-        std.simd.f32x8.store_slice(v0, mut pool, dst_base + i)
-        std.simd.f32x8.store_slice(v1, mut pool, dst_base + i + 8)
-        std.simd.f32x8.store_slice(v2, mut pool, dst_base + i + 16)
-        std.simd.f32x8.store_slice(v3, mut pool, dst_base + i + 24)
-        i += 32
-    }
-    while i + 8 <= len {
-        let v = std.simd.f32x8.load_slice(pool, src_base + i)
-        std.simd.f32x8.store_slice(v, mut pool, dst_base + i)
-        i += 8
-    }
-    while i < len {
-        pool[dst_base + i] = pool[src_base + i]
-        i += 1
-    }
-}
-
 /// Appends new key/value tokens (`[1, num_kv_heads, add_len, head_dim]` or
 /// `[num_kv_heads, add_len, head_dim]`) into `seq_id`'s paged KV blocks, allocating new
 /// physical blocks on demand and performing copy-on-write if writing into a shared block.
@@ -344,73 +506,27 @@ pub fn PagedKvCache.append_tokens(
     let v_src = new_v.data()
     if !all_finite_simd(k_src) || !all_finite_simd(v_src) { fail .NonFinite }
 
-    let needed = cache.blocks_needed_for_append(seq_id, add_len)?
-    if needed > cache.free_blocks.len() {
-        fail .OutOfBounds { axis: 0, index: needed }
+    let (start_pos, cow) = srv_reserve_append(
+        mut cache.tables, mut cache.refcounts, mut cache.free_blocks, mut cache.cow_copies,
+        cache.block_size, seq_id, add_len,
+    )?
+    if cow is .Some((src_pb, dst_pb)) {
+        srv_copy_block(mut cache.k_pool.view_of_mut(), cache.num_blocks, src_pb, dst_pb)
+        srv_copy_block(mut cache.v_pool.view_of_mut(), cache.num_blocks, src_pb, dst_pb)
     }
-
-    let .Some(bt) = cache.tables.remove(seq_id) else {
-        fail .OutOfBounds { axis: 0, index: seq_id }
-    }
-    let bsz = cache.block_size
-    let head_dim = cache.head_dim
-    let num_kv_heads = cache.num_kv_heads
-    let token_stride = num_kv_heads * head_dim
-    let block_elems = bsz * token_stride
-    let src_h_stride = add_len * head_dim
-
-    let lb = bt.seq_len / bsz
-    let blk_off = bt.seq_len % bsz
-    let cur_pb: u64 = 0
-    let have_pb = false
-    for t in 0..add_len {
-        let pb: u64 = if have_pb && blk_off != 0 {
-            cur_pb
-        } else if lb == bt.blocks.len() {
-            let fresh = srv_alloc_phys_block(mut cache)?
-            bt.blocks.push(fresh)
-            fresh
-        } else {
-            let existing = bt.blocks[lb]
-            if cache.refcounts[existing] > 1 {
-                let copy_pb = srv_alloc_phys_block(mut cache)?
-                let src_base = existing * block_elems
-                let dst_base = copy_pb * block_elems
-                srv_copy_block_simd(mut cache.k_pool.view_of_mut(), src_base, dst_base, block_elems)
-                srv_copy_block_simd(mut cache.v_pool.view_of_mut(), src_base, dst_base, block_elems)
-                cache.refcounts[existing] -= 1
-                bt.blocks[lb] = copy_pb
-                cache.cow_copies += 1
-                copy_pb
-            } else {
-                existing
-            }
-        }
-        cur_pb = pb
-        have_pb = true
-        let slot_base = (pb * bsz + blk_off) * token_stride
-        let k_pool_mut = cache.k_pool.view_of_mut()
-        let v_pool_mut = cache.v_pool.view_of_mut()
-        for h in 0..num_kv_heads {
-            let dst_h = slot_base + h * head_dim
-            let src_h = h * src_h_stride + t * head_dim
-            let _ = std.slice.copy_from(
-                mut k_pool_mut[dst_h..dst_h + head_dim],
-                k_src[src_h..src_h + head_dim],
-            )
-            let _ = std.slice.copy_from(
-                mut v_pool_mut[dst_h..dst_h + head_dim],
-                v_src[src_h..src_h + head_dim],
-            )
-        }
-        blk_off += 1
-        if blk_off == bsz {
-            blk_off = 0
-            lb += 1
-        }
-    }
-    bt.seq_len += add_len
-    cache.tables.insert(seq_id, move bt)
+    srv_write_dense(
+        mut cache.k_pool.view_of_mut(),
+        mut cache.v_pool.view_of_mut(),
+        srv_table(cache.tables, seq_id)?.blocks.view_of(),
+        cache.block_size,
+        cache.num_kv_heads,
+        cache.head_dim,
+        start_pos,
+        add_len,
+        k_src,
+        v_src,
+    )?
+    srv_commit_append(mut cache.tables, cache.block_size, seq_id, add_len)?
 }
 
 /// Rolls back `seq_id` to `new_len` tokens (`new_len <= current_len`), releasing any trailing
@@ -420,20 +536,10 @@ pub fn PagedKvCache.truncate_sequence(
     seq_id: u64,
     new_len: u64,
 ) fails { Error } {
-    let .Some(bt) = cache.tables.remove(seq_id) else {
-        fail .OutOfBounds { axis: 0, index: seq_id }
-    }
-    if new_len > bt.seq_len {
-        cache.tables.insert(seq_id, move bt)
-        fail .OutOfBounds { axis: 2, index: new_len }
-    }
-    let keep_blocks = cache.blocks_for_tokens(new_len)
-    while bt.blocks.len() > keep_blocks {
-        let .Some(pb) = srv_pop_u64(mut bt.blocks) else { break }
-        cache.release_block(pb)?
-    }
-    bt.seq_len = new_len
-    cache.tables.insert(seq_id, move bt)
+    srv_truncate_sequence(
+        mut cache.tables, mut cache.refcounts, mut cache.free_blocks, cache.block_size,
+        seq_id, new_len,
+    )?
 }
 
 /// Appends a batch (`batch = seq_ids.len() >= 1`) of `[batch, num_kv_heads, add_len, head_dim]`
@@ -1246,9 +1352,7 @@ pub fn PagedKvCache.paged_attention_eager(
     offset: u64,
     causal: bool,
 ) -> Tensor fails { Error } {
-    let .Some(bt) = cache.tables.get_view(seq_id) else {
-        fail .OutOfBounds { axis: 0, index: seq_id }
-    }
+    let bt = srv_table(cache.tables, seq_id)?
     if bt.seq_len == 0 { fail .IncompatibleShapes }
     let qs = queries.shape()
     let (num_q_heads, q_len, head_dim) = if qs.len() == 4 {
@@ -1386,10 +1490,8 @@ pub struct PrefixCache {
     priv evicted_blocks: u64
 }
 
-/// Creates an empty prefix cache aligned to `block_size`-token chunks.
-pub fn PrefixCache.new(block_size: u64) -> PrefixCache fails { Error } {
-    if block_size == 0 { fail .InvalidHyperparameter }
-    let root = SrvPrefixNode {
+priv fn srv_prefix_root() -> SrvPrefixNode {
+    SrvPrefixNode {
         chunk: [],
         parent: .None,
         children: [],
@@ -1398,9 +1500,14 @@ pub fn PrefixCache.new(block_size: u64) -> PrefixCache fails { Error } {
         last_access: 0,
         alive: true,
     }
+}
+
+/// Creates an empty prefix cache aligned to `block_size`-token chunks.
+pub fn PrefixCache.new(block_size: u64) -> PrefixCache fails { Error } {
+    if block_size == 0 { fail .InvalidHyperparameter }
     PrefixCache {
         block_size,
-        nodes: [move root],
+        nodes: [srv_prefix_root()],
         leaves: [],
         clock: 0,
         hits: 0,
@@ -1431,16 +1538,14 @@ priv fn srv_swap_remove_u64(mut xs: Vec<u64>, target: u64) {
     }
 }
 
-/// Inserts all complete `block_size`-token prefix blocks from `token_ids` mapped to
-/// `physical_blocks` into the prefix trie, retaining newly cached blocks in `kv_cache`.
-/// Returns the number of newly inserted blocks.
-pub fn PrefixCache.insert(
+priv fn srv_prefix_insert(
     mut pc: PrefixCache,
-    mut kv_cache: PagedKvCache,
+    mut refcounts: Vec<u64>,
+    block_size: u64,
     token_ids: [u64],
     physical_blocks: [u64],
 ) -> u64 fails { Error } {
-    if kv_cache.block_size != pc.block_size { fail .IncompatibleShapes }
+    if block_size != pc.block_size { fail .IncompatibleShapes }
     let full_blocks = token_ids.len() / pc.block_size
     if full_blocks > physical_blocks.len() { fail .IncompatibleShapes }
     let inserted: u64 = 0
@@ -1457,7 +1562,7 @@ pub fn PrefixCache.insert(
             }
             .None => {
                 let pb = physical_blocks[b]
-                kv_cache.retain_block(pb)?
+                srv_retain_block(mut refcounts, pb)?
                 let new_id = pc.nodes.len()
                 let chunk_vec = chunk.to_vec()
                 let node = SrvPrefixNode {
@@ -1483,6 +1588,20 @@ pub fn PrefixCache.insert(
         }
     }
     inserted
+}
+
+/// Inserts all complete `block_size`-token prefix blocks from `token_ids` mapped to
+/// `physical_blocks` into the prefix trie, retaining newly cached blocks in `kv_cache`.
+/// Returns the number of newly inserted blocks.
+pub fn PrefixCache.insert(
+    mut pc: PrefixCache,
+    mut kv_cache: PagedKvCache,
+    token_ids: [u64],
+    physical_blocks: [u64],
+) -> u64 fails { Error } {
+    srv_prefix_insert(
+        mut pc, mut kv_cache.refcounts, kv_cache.block_size, token_ids, physical_blocks,
+    )?
 }
 
 /// Inserts newly completed full `block_size`-token blocks produced during autoregressive decode
@@ -1553,12 +1672,10 @@ pub fn PrefixCache.match_prefix(mut pc: PrefixCache, token_ids: [u64]) -> Prefix
     PrefixMatch { block_ids, matched_tokens: mt, num_blocks: nb }
 }
 
-/// Evicts up to `num_blocks` unreferenced leaf prefix blocks (`refcount == 1` in `kv_cache`,
-/// no live children in the trie) in least-recently-used order, releasing each block back to
-/// `kv_cache`'s free pool. Returns the number of blocks freed.
-pub fn PrefixCache.evict_lru(
+priv fn srv_prefix_evict_lru(
     mut pc: PrefixCache,
-    mut kv_cache: PagedKvCache,
+    mut refcounts: Vec<u64>,
+    mut free_blocks: Vec<u64>,
     num_blocks: u64,
 ) -> u64 fails { Error } {
     let freed: u64 = 0
@@ -1572,7 +1689,7 @@ pub fn PrefixCache.evict_lru(
             let n = pc.nodes[idx]
             if !n.alive || !n.children.is_empty() { continue }
             if n.block_id is .Some(pb) {
-                if kv_cache.refcount(pb)? == 1 {
+                if srv_refcount(refcounts, pb)? == 1 {
                     let is_better = match victim {
                         .None => true
                         .Some(prev_vid) => {
@@ -1601,12 +1718,23 @@ pub fn PrefixCache.evict_lru(
         }
         pc.nodes[vid].alive = false
         pc.nodes[vid].block_id = .None
-        kv_cache.release_block(pb)?
+        srv_release_block(mut refcounts, mut free_blocks, pb)?
         pc.cached_blocks -= 1
         pc.evicted_blocks += 1
         freed += 1
     }
     freed
+}
+
+/// Evicts up to `num_blocks` unreferenced leaf prefix blocks (`refcount == 1` in `kv_cache`,
+/// no live children in the trie) in least-recently-used order, releasing each block back to
+/// `kv_cache`'s free pool. Returns the number of blocks freed.
+pub fn PrefixCache.evict_lru(
+    mut pc: PrefixCache,
+    mut kv_cache: PagedKvCache,
+    num_blocks: u64,
+) -> u64 fails { Error } {
+    srv_prefix_evict_lru(mut pc, mut kv_cache.refcounts, mut kv_cache.free_blocks, num_blocks)?
 }
 
 /// Releases all cached prefix block references back to `kv_cache` and resets the trie.
@@ -1618,16 +1746,7 @@ pub fn PrefixCache.clear(mut pc: PrefixCache, mut kv_cache: PagedKvCache) fails 
             }
         }
     }
-    let root = SrvPrefixNode {
-        chunk: [],
-        parent: .None,
-        children: [],
-        child_map: Map.new(),
-        block_id: .None,
-        last_access: 0,
-        alive: true,
-    }
-    pc.nodes = [move root]
+    pc.nodes = [srv_prefix_root()]
     pc.leaves = []
     pc.cached_blocks = 0
 }
@@ -1701,52 +1820,131 @@ pub struct SequenceRequest {
     pub params: RequestParams = RequestParams {}
 }
 
+// K/V payload of a paged cache, or of the blocks of one swapped-out sequence. Every non-empty
+// array holds the same number of equally sized blocks, whatever its storage format.
+priv struct SrvKvStore {
+    // `PagedKvCache` keeps one dense pool.
+    k_pool: Vec<f32> = []
+    v_pool: Vec<f32> = []
+    // `MultiLayerPagedKvCache` keeps one pool per layer, either dense or quantized.
+    k_pools_f32: Vec<Vec<f32>> = []
+    v_pools_f32: Vec<Vec<f32>> = []
+    k_pools_q: Vec<Vec<u8>> = []
+    v_pools_q: Vec<Vec<u8>> = []
+    k_scales: Vec<Vec<f32>> = []
+    v_scales: Vec<Vec<f32>> = []
+    k_zeros: Vec<Vec<u8>> = []
+    v_zeros: Vec<Vec<u8>> = []
+}
+
+// Blocks and payload of either paged cache, moved out of it while one step is scheduled.
+priv struct SrvBlockPool {
+    block_size: u64
+    tables: Map<u64, BlockTable>
+    refcounts: Vec<u64>
+    free_blocks: Vec<u64>
+    kv: SrvKvStore
+}
+
 priv struct SrvSwapEntry {
-    priv num_blocks: u64
-    priv seq_len: u64
-    priv k_blocks: Vec<f32>
-    priv v_blocks: Vec<f32>
+    num_blocks: u64
+    seq_len: u64
+    kv: SrvKvStore
 }
 
-priv fn srv_swap_out_paged(mut kv_cache: PagedKvCache, seq_id: u64) -> SrvSwapEntry fails { Error } {
-    let bt = kv_cache.block_table(seq_id)?
-    let block_elems = kv_cache.block_size * kv_cache.num_kv_heads * kv_cache.head_dim
-    let nb = bt.blocks.len()
-    let k_blocks: Vec<f32> = Vec.with_capacity(nb * block_elems)
-    let v_blocks: Vec<f32> = Vec.with_capacity(nb * block_elems)
-    for pb in bt.blocks {
-        let base = pb * block_elems
-        for i in 0..block_elems {
-            k_blocks.push(kv_cache.k_pool[base + i])
-            v_blocks.push(kv_cache.v_pool[base + i])
-        }
+priv struct SrvMlSwapEntry {
+    raw: SrvSwapEntry
+}
+
+priv fn srv_save<T: std.Copy>(data: Vec<T>, num_blocks: u64, blocks: [u64]) -> Vec<T> {
+    let n = data.len() / num_blocks
+    let out: Vec<T> = Vec.with_capacity(blocks.len() * n)
+    for pb in blocks {
+        for x in data[pb * n..(pb + 1) * n] { out.push(x) }
     }
-    kv_cache.free_sequence(seq_id)?
-    SrvSwapEntry { num_blocks: nb, seq_len: bt.seq_len, k_blocks, v_blocks }
+    out
 }
 
-priv fn srv_swap_in_paged(
-    mut kv_cache: PagedKvCache,
+priv fn srv_save_layers<T: std.Copy>(
+    pools: Vec<Vec<T>>,
+    num_blocks: u64,
+    blocks: [u64],
+) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    for l in 0..pools.len() { out.push(srv_save(pools[l], num_blocks, blocks)) }
+    out
+}
+
+priv fn srv_restore<T: std.Copy>(mut data: Vec<T>, saved: Vec<T>, num_blocks: u64, blocks: [u64]) {
+    let n = data.len() / num_blocks
+    for b in 0..blocks.len() {
+        let dst = blocks[b] * n
+        let _ = std.slice.copy_from(mut data[dst..dst + n], saved[b * n..(b + 1) * n])
+    }
+}
+
+priv fn srv_restore_layers<T: std.Copy>(
+    mut pools: Vec<Vec<T>>,
+    saved: Vec<Vec<T>>,
+    num_blocks: u64,
+    blocks: [u64],
+) {
+    for l in 0..pools.len() {
+        srv_restore(mut pools[l], saved[l], num_blocks, blocks)
+    }
+}
+
+// Copies the blocks of `seq_id` out to host memory and frees the sequence.
+priv fn srv_swap_out(
+    mut pool: SrvBlockPool,
+    seq_id: u64,
+) -> SrvSwapEntry fails { Error } {
+    let bt = srv_table(pool.tables, seq_id)?.to_owned()
+    let bs = bt.blocks.view_of()
+    let n = pool.refcounts.len()
+    let saved = SrvKvStore {
+        k_pool: srv_save(pool.kv.k_pool, n, bs),
+        v_pool: srv_save(pool.kv.v_pool, n, bs),
+        k_pools_f32: srv_save_layers(pool.kv.k_pools_f32, n, bs),
+        v_pools_f32: srv_save_layers(pool.kv.v_pools_f32, n, bs),
+        k_pools_q: srv_save_layers(pool.kv.k_pools_q, n, bs),
+        v_pools_q: srv_save_layers(pool.kv.v_pools_q, n, bs),
+        k_scales: srv_save_layers(pool.kv.k_scales, n, bs),
+        v_scales: srv_save_layers(pool.kv.v_scales, n, bs),
+        k_zeros: srv_save_layers(pool.kv.k_zeros, n, bs),
+        v_zeros: srv_save_layers(pool.kv.v_zeros, n, bs),
+    }
+    srv_free_sequence(mut pool.tables, mut pool.refcounts, mut pool.free_blocks, seq_id)?
+    SrvSwapEntry { num_blocks: bs.len(), seq_len: bt.seq_len, kv: move saved }
+}
+
+// Restores a swapped-out sequence into freshly allocated blocks.
+priv fn srv_swap_in(
+    mut pool: SrvBlockPool,
     seq_id: u64,
     entry: SrvSwapEntry,
 ) fails { Error } {
-    if kv_cache.tables.contains(seq_id) { fail .DuplicateName }
-    if entry.num_blocks > kv_cache.free_blocks.len() {
+    if pool.tables.contains(seq_id) { fail .DuplicateName }
+    if entry.num_blocks > pool.free_blocks.len() {
         fail .OutOfBounds { axis: 0, index: entry.num_blocks }
     }
-    let block_elems = kv_cache.block_size * kv_cache.num_kv_heads * kv_cache.head_dim
     let blocks: Vec<u64> = Vec.with_capacity(entry.num_blocks)
-    for b in 0..entry.num_blocks {
-        let pb = srv_alloc_phys_block(mut kv_cache)?
-        blocks.push(pb)
-        let dst_base = pb * block_elems
-        let src_base = b * block_elems
-        for i in 0..block_elems {
-            kv_cache.k_pool[dst_base + i] = entry.k_blocks[src_base + i]
-            kv_cache.v_pool[dst_base + i] = entry.v_blocks[src_base + i]
-        }
+    for _ in 0..entry.num_blocks {
+        blocks.push(srv_alloc_block(mut pool.refcounts, mut pool.free_blocks)?)
     }
-    kv_cache.tables.insert(seq_id, BlockTable { blocks, seq_len: entry.seq_len })
+    let bs = blocks.view_of()
+    let n = pool.refcounts.len()
+    srv_restore(mut pool.kv.k_pool, entry.kv.k_pool, n, bs)
+    srv_restore(mut pool.kv.v_pool, entry.kv.v_pool, n, bs)
+    srv_restore_layers(mut pool.kv.k_pools_f32, entry.kv.k_pools_f32, n, bs)
+    srv_restore_layers(mut pool.kv.v_pools_f32, entry.kv.v_pools_f32, n, bs)
+    srv_restore_layers(mut pool.kv.k_pools_q, entry.kv.k_pools_q, n, bs)
+    srv_restore_layers(mut pool.kv.v_pools_q, entry.kv.v_pools_q, n, bs)
+    srv_restore_layers(mut pool.kv.k_scales, entry.kv.k_scales, n, bs)
+    srv_restore_layers(mut pool.kv.v_scales, entry.kv.v_scales, n, bs)
+    srv_restore_layers(mut pool.kv.k_zeros, entry.kv.k_zeros, n, bs)
+    srv_restore_layers(mut pool.kv.v_zeros, entry.kv.v_zeros, n, bs)
+    pool.tables.insert(seq_id, BlockTable { blocks, seq_len: entry.seq_len })
 }
 
 /// One scheduled prefill chunk or single-token decode step inside a `ScheduleBatch`.
@@ -1854,8 +2052,9 @@ pub fn ContinuousBatchScheduler.add_request(
 }
 
 priv fn srv_all_tokens(req: SequenceRequest) -> Vec<u64> {
+    // One spare slot, so a decode step can append its sampled token without growing the list.
     let total = req.prompt_tokens.len() + req.generated_tokens.len()
-    let out: Vec<u64> = Vec.with_capacity(total)
+    let out: Vec<u64> = Vec.with_capacity(total + 1)
     for t in req.prompt_tokens { out.push(t) }
     for t in req.generated_tokens { out.push(t) }
     out
@@ -1863,32 +2062,37 @@ priv fn srv_all_tokens(req: SequenceRequest) -> Vec<u64> {
 
 priv fn srv_evict_prefix_if_needed(
     mut sched: ContinuousBatchScheduler,
-    mut kv_cache: PagedKvCache,
+    mut pool: SrvBlockPool,
     target_free: u64,
 ) fails { Error } {
-    if kv_cache.num_free_blocks() >= target_free { return }
+    if pool.free_blocks.len() >= target_free { return }
     if move sched.prefix_cache.take() is .Some(pc) {
-        let deficit = target_free - kv_cache.num_free_blocks()
-        let _ = pc.evict_lru(mut kv_cache, deficit)?
+        let deficit = target_free - pool.free_blocks.len()
+        let _ = srv_prefix_evict_lru(mut pc, mut pool.refcounts, mut pool.free_blocks, deficit)?
         sched.prefix_cache = .Some(move pc)
     }
 }
 
 priv fn srv_preempt_victim(
     mut sched: ContinuousBatchScheduler,
-    mut kv_cache: PagedKvCache,
+    mut pool: SrvBlockPool,
+    multi_layer: bool,
     victim_id: u64,
     mut batch: ScheduleBatch,
 ) fails { Error } {
     let did_swap = false
-    if kv_cache.has_sequence(victim_id) {
+    if pool.tables.contains(victim_id) {
         if sched.config.preemption_mode is .Swap {
-            let entry = srv_swap_out_paged(mut kv_cache, victim_id)?
-            sched.swapped.insert(victim_id, move entry)
+            let entry = srv_swap_out(mut pool, victim_id)?
+            if multi_layer {
+                sched.ml_swapped.insert(victim_id, SrvMlSwapEntry { raw: move entry })
+            } else {
+                sched.swapped.insert(victim_id, move entry)
+            }
             sched.swap_outs += 1
             did_swap = true
         } else {
-            kv_cache.free_sequence(victim_id)?
+            srv_free_sequence(mut pool.tables, mut pool.refcounts, mut pool.free_blocks, victim_id)?
         }
     }
     if sched.requests.remove(victim_id) is .Some(req) {
@@ -1905,9 +2109,31 @@ priv fn srv_preempt_victim(
     batch.preempted_seq_ids.push(victim_id)
 }
 
+// Prompt and generated tokens of `tokens` that the prefix cache does not cover. A multi-layer
+// engine still needs logits for the last token, so a full match leaves its last block uncached.
+priv fn srv_uncached_tokens(
+    sched: ContinuousBatchScheduler,
+    pool: SrvBlockPool,
+    tokens: [u64],
+    multi_layer: bool,
+) -> u64 {
+    let n = tokens.len()
+    let matched: u64 = match sched.prefix_cache {
+        .Some(pc) => pc.peek_prefix(tokens).matched_tokens
+        .None => 0
+    }
+    if multi_layer && matched >= n && n >= pool.block_size { pool.block_size } else { n - matched }
+}
+
+// Tokens to schedule next: a prefill chunk of at most `cap`, else one decode step if any remain.
+priv fn srv_want_tokens(uncached: u64, cap: u64, rem_gen: bool) -> u64 {
+    if uncached > 0 { std.num.min(uncached, cap) } else if rem_gen { 1 } else { 0 }
+}
+
 priv fn srv_admit_from_queue(
     mut sched: ContinuousBatchScheduler,
-    mut kv_cache: PagedKvCache,
+    mut pool: SrvBlockPool,
+    multi_layer: bool,
     from_preempted: bool,
     mut used_tokens: u64,
     mut reserved_blocks: u64,
@@ -1929,31 +2155,40 @@ priv fn srv_admit_from_queue(
 
         // Fast CPU swap-in path for sequences preempted under `PreemptionMode.Swap`.
         if from_preempted {
-            if sched.swapped.get_view(sid) is .Some(sw_view) {
-                let sw_blocks = sw_view.num_blocks
-                let sw_seq_len = sw_view.seq_len
+            let swapped: Option<(u64, u64)> = if multi_layer {
+                match sched.ml_swapped.get_view(sid) {
+                    .Some(e) => .Some((e.raw.num_blocks, e.raw.seq_len))
+                    .None => .None
+                }
+            } else {
+                match sched.swapped.get_view(sid) {
+                    .Some(e) => .Some((e.num_blocks, e.seq_len))
+                    .None => .None
+                }
+            }
+            if swapped is .Some((sw_blocks, sw_seq_len)) {
                 let rem_prefill = if all_tokens.len() > sw_seq_len { all_tokens.len() - sw_seq_len } else { 0 }
                 let sw_is_prefill = rem_prefill > 0
                 let avail_tokens = token_budget - used_tokens
-                let sw_want: u64 = if sw_is_prefill {
-                    let cap_chunk = std.num.min(sched.config.max_prefill_chunk, avail_tokens)
-                    std.num.min(rem_prefill, cap_chunk)
-                } else if rem_gen {
-                    1
-                } else {
-                    0
-                }
-                let extra_blocks = kv_cache.blocks_for_tokens(sw_seq_len + sw_want)
+                let sw_want = srv_want_tokens(
+                    rem_prefill, std.num.min(sched.config.max_prefill_chunk, avail_tokens), rem_gen,
+                )
+                let extra_blocks = srv_blocks_for(pool.block_size, sw_seq_len + sw_want)
                 let delta_blocks = if extra_blocks > sw_blocks { extra_blocks - sw_blocks } else { 0 }
                 let need_total = sw_blocks + delta_blocks
-                if kv_cache.num_free_blocks() < reserved_blocks + need_total {
-                    srv_evict_prefix_if_needed(mut sched, mut kv_cache, reserved_blocks + need_total)?
+                if pool.free_blocks.len() < reserved_blocks + need_total {
+                    srv_evict_prefix_if_needed(mut sched, mut pool, reserved_blocks + need_total)?
                 }
-                if kv_cache.num_free_blocks() < reserved_blocks + need_total { break }
+                if pool.free_blocks.len() < reserved_blocks + need_total { break }
 
                 let _ = srv_pop_front_u64(mut sched.preempted_queue)
-                let .Some(sw_entry) = sched.swapped.remove(sid) else { break }
-                srv_swap_in_paged(mut kv_cache, sid, sw_entry)?
+                if multi_layer {
+                    let .Some(entry) = sched.ml_swapped.remove(sid) else { break }
+                    srv_swap_in(mut pool, sid, entry.raw)?
+                } else {
+                    let .Some(entry) = sched.swapped.remove(sid) else { break }
+                    srv_swap_in(mut pool, sid, entry)?
+                }
                 sched.swap_ins += 1
                 batch.resumed_seq_ids.push(sid)
 
@@ -1963,7 +2198,9 @@ priv fn srv_admit_from_queue(
                 req.prefilled_tokens = sw_seq_len
                 if sw_want == 0 {
                     req.status = .Finished
-                    kv_cache.free_sequence(sid)?
+                    srv_free_sequence(
+                        mut pool.tables, mut pool.refcounts, mut pool.free_blocks, sid,
+                    )?
                     sched.finished_ids.push(sid)
                     sched.requests.insert(sid, move req)
                     continue
@@ -1985,72 +2222,37 @@ priv fn srv_admit_from_queue(
         }
 
         // Peek prefix match before committing so failed admission never skews cache stats.
-        let peek_matched: u64 = match sched.prefix_cache {
-            .Some(pc) => pc.peek_prefix(all_tokens.view_of()).matched_tokens
-            .None => 0
-        }
-        let uncached = all_tokens.len() - peek_matched
-        let avail_tokens = token_budget - used_tokens
-        let is_prefill = uncached > 0
-        let want_tokens: u64 = if is_prefill {
-            let cap_chunk = if sched.config.max_prefill_chunk < avail_tokens {
-                sched.config.max_prefill_chunk
-            } else {
-                avail_tokens
-            }
-            if uncached < cap_chunk { uncached } else { cap_chunk }
-        } else if rem_gen {
-            1
-        } else {
-            0
-        }
-        let need_blocks = kv_cache.blocks_for_tokens(want_tokens)
+        let uncached = srv_uncached_tokens(sched, pool, all_tokens.view_of(), multi_layer)
+        let cap_chunk = std.num.min(sched.config.max_prefill_chunk, token_budget - used_tokens)
+        let want_tokens = srv_want_tokens(uncached, cap_chunk, rem_gen)
+        let need_blocks = srv_blocks_for(pool.block_size, want_tokens)
         let target_free = reserved_blocks + need_blocks
 
-        if kv_cache.num_free_blocks() < target_free {
-            srv_evict_prefix_if_needed(mut sched, mut kv_cache, target_free)?
+        if pool.free_blocks.len() < target_free {
+            srv_evict_prefix_if_needed(mut sched, mut pool, target_free)?
         }
         // Re-check prefix match after any LRU eviction in case part of our prefix was evicted.
-        let post_matched: u64 = match sched.prefix_cache {
-            .Some(pc) => pc.peek_prefix(all_tokens.view_of()).matched_tokens
-            .None => 0
-        }
-        let post_uncached = all_tokens.len() - post_matched
+        let post_uncached = srv_uncached_tokens(sched, pool, all_tokens.view_of(), multi_layer)
         let post_is_prefill = post_uncached > 0
-        let post_want: u64 = if post_is_prefill {
-            let cap_chunk = if sched.config.max_prefill_chunk < avail_tokens {
-                sched.config.max_prefill_chunk
-            } else {
-                avail_tokens
-            }
-            if post_uncached < cap_chunk { post_uncached } else { cap_chunk }
-        } else if rem_gen {
-            1
-        } else {
-            0
-        }
-        let post_need_blocks = kv_cache.blocks_for_tokens(post_want)
+        let post_want = srv_want_tokens(post_uncached, cap_chunk, rem_gen)
+        let post_need_blocks = srv_blocks_for(pool.block_size, post_want)
         // When resuming a preempted sequence while others are running, require enough free
         // blocks for its full uncached recompute so it does not immediately thrash again.
         if from_preempted && !sched.running_queue.is_empty() {
-            let full_recompute_blocks = kv_cache.blocks_for_tokens(post_uncached)
-            let resume_req = if full_recompute_blocks > post_need_blocks {
-                full_recompute_blocks
-            } else {
-                post_need_blocks
-            }
-            if kv_cache.num_free_blocks() < reserved_blocks + resume_req {
+            let full_recompute_blocks = srv_blocks_for(pool.block_size, post_uncached)
+            let resume_req = std.num.max(full_recompute_blocks, post_need_blocks)
+            if pool.free_blocks.len() < reserved_blocks + resume_req {
                 break
             }
         }
-        if kv_cache.num_free_blocks() < reserved_blocks + post_need_blocks {
+        if pool.free_blocks.len() < reserved_blocks + post_need_blocks {
             // Try shrinking prefill chunk to fit available free blocks (at least 1 block).
-            if post_is_prefill && kv_cache.num_free_blocks() > reserved_blocks {
-                let avail_blks = kv_cache.num_free_blocks() - reserved_blocks
-                let max_fit_tokens = avail_blks * kv_cache.block_size
+            if post_is_prefill && pool.free_blocks.len() > reserved_blocks {
+                let avail_blks = pool.free_blocks.len() - reserved_blocks
+                let max_fit_tokens = avail_blks * pool.block_size
                 if max_fit_tokens == 0 { break }
-                post_want = if post_want < max_fit_tokens { post_want } else { max_fit_tokens }
-                post_need_blocks = kv_cache.blocks_for_tokens(post_want)
+                post_want = std.num.min(post_want, max_fit_tokens)
+                post_need_blocks = srv_blocks_for(pool.block_size, post_want)
             } else {
                 break
             }
@@ -2069,13 +2271,21 @@ priv fn srv_admit_from_queue(
             let m = pc.match_prefix(all_tokens.view_of())
             matched_blocks = m.block_ids
             matched_tokens = m.matched_tokens
+            if multi_layer && matched_tokens >= all_tokens.len() && !matched_blocks.is_empty() {
+                let keep = matched_blocks.len() - 1
+                matched_blocks.truncate(keep)
+                matched_tokens = keep * pool.block_size
+            }
             sched.prefix_cache = .Some(move pc)
         }
 
         if matched_blocks.is_empty() {
-            kv_cache.allocate_sequence(sid)?
+            srv_allocate_sequence(mut pool.tables, sid)?
         } else {
-            kv_cache.share_prefix_blocks(sid, matched_blocks.view_of(), matched_tokens)?
+            srv_share_prefix(
+                mut pool.tables, mut pool.refcounts, pool.block_size,
+                sid, matched_blocks.view_of(), matched_tokens,
+            )?
             batch.prefix_cache_hits += 1
         }
 
@@ -2084,9 +2294,9 @@ priv fn srv_admit_from_queue(
         req.prefilled_tokens = matched_tokens
         if from_preempted { batch.resumed_seq_ids.push(sid) }
 
-        if post_want == 0 {
+        if post_want == 0 && !multi_layer {
             req.status = .Finished
-            kv_cache.free_sequence(sid)?
+            srv_free_sequence(mut pool.tables, mut pool.refcounts, mut pool.free_blocks, sid)?
             sched.finished_ids.push(sid)
             sched.requests.insert(sid, move req)
             continue
@@ -2113,14 +2323,12 @@ priv fn srv_admit_from_queue(
     }
 }
 
-/// Computes the next mixed prefill + decode execution batch honoring `max_batch_tokens`,
-/// `max_num_seqs`, `max_prefill_chunk`, and available physical blocks in `kv_cache`.
-///
-/// Under KV block pressure, reclaims LRU blocks from `prefix_cache` first and then preempts
-/// lowest-priority (most recently admitted) running sequences for later resumption.
-pub fn ContinuousBatchScheduler.schedule_step(
+// Schedules one step against `pool`. `multi_layer` caches keep their swapped sequences apart and
+// always recompute the last token of a fully cached prompt.
+priv fn srv_schedule_step(
     mut sched: ContinuousBatchScheduler,
-    mut kv_cache: PagedKvCache,
+    mut pool: SrvBlockPool,
+    multi_layer: bool,
 ) -> ScheduleBatch fails { Error } {
     let batch = ScheduleBatch {
         prefill_spans: [],
@@ -2151,12 +2359,7 @@ pub fn ContinuousBatchScheduler.schedule_step(
             } else {
                 0
             }
-            let cap_chunk = if sched.config.max_prefill_chunk < avail_tokens {
-                sched.config.max_prefill_chunk
-            } else {
-                avail_tokens
-            }
-            if rem < cap_chunk { rem } else { cap_chunk }
+            std.num.min(rem, std.num.min(sched.config.max_prefill_chunk, avail_tokens))
         } else {
             1
         }
@@ -2165,36 +2368,42 @@ pub fn ContinuousBatchScheduler.schedule_step(
             continue
         }
         let start_pos = req_view.prefilled_tokens
-        let need_blocks = kv_cache.blocks_needed_for_append(sid, want_tokens)?
+        let need_blocks = srv_blocks_needed(
+            pool.tables, pool.refcounts, pool.block_size, sid, want_tokens,
+        )?
 
         // Ensure free blocks via prefix cache LRU eviction, then LIFO preemption of newer seqs.
-        if kv_cache.num_free_blocks() < reserved_blocks + need_blocks {
-            srv_evict_prefix_if_needed(mut sched, mut kv_cache, reserved_blocks + need_blocks)?
+        if pool.free_blocks.len() < reserved_blocks + need_blocks {
+            srv_evict_prefix_if_needed(mut sched, mut pool, reserved_blocks + need_blocks)?
         }
-        while kv_cache.num_free_blocks() < reserved_blocks + need_blocks
+        while pool.free_blocks.len() < reserved_blocks + need_blocks
             && sched.running_queue.len() > idx + 1 {
             let .Some(victim_id) = srv_pop_u64(mut sched.running_queue) else { break }
-            srv_preempt_victim(mut sched, mut kv_cache, victim_id, mut batch)?
-            if kv_cache.num_free_blocks() < reserved_blocks + need_blocks {
+            srv_preempt_victim(mut sched, mut pool, multi_layer, victim_id, mut batch)?
+            if pool.free_blocks.len() < reserved_blocks + need_blocks {
                 srv_evict_prefix_if_needed(
-                    mut sched, mut kv_cache, reserved_blocks + need_blocks,
+                    mut sched, mut pool, reserved_blocks + need_blocks,
                 )?
             }
         }
 
         // If still short for a multi-token prefill chunk, shrink the chunk to fit available blocks.
-        if kv_cache.num_free_blocks() < reserved_blocks + need_blocks && is_prefill {
+        if pool.free_blocks.len() < reserved_blocks + need_blocks && is_prefill {
             let shrunk = want_tokens
             while shrunk > 1
-                && kv_cache.num_free_blocks()
-                    < reserved_blocks + kv_cache.blocks_needed_for_append(sid, shrunk)? {
+                && pool.free_blocks.len()
+                    < reserved_blocks + srv_blocks_needed(
+                        pool.tables, pool.refcounts, pool.block_size, sid, shrunk,
+                    )? {
                 shrunk -= 1
             }
             want_tokens = shrunk
-            need_blocks = kv_cache.blocks_needed_for_append(sid, want_tokens)?
+            need_blocks = srv_blocks_needed(
+                pool.tables, pool.refcounts, pool.block_size, sid, want_tokens,
+            )?
         }
 
-        if kv_cache.num_free_blocks() < reserved_blocks + need_blocks {
+        if pool.free_blocks.len() < reserved_blocks + need_blocks {
             // Even alone on this step, not enough blocks left right now; leave unscheduled.
             idx += 1
             continue
@@ -2220,10 +2429,12 @@ pub fn ContinuousBatchScheduler.schedule_step(
     // (skipped on steps where KV pressure forced a preemption to avoid thrashing).
     if batch.preempted_seq_ids.is_empty() {
         srv_admit_from_queue(
-            mut sched, mut kv_cache, true, mut used_tokens, mut reserved_blocks, mut batch,
+            mut sched, mut pool, multi_layer, true,
+            mut used_tokens, mut reserved_blocks, mut batch,
         )?
         srv_admit_from_queue(
-            mut sched, mut kv_cache, false, mut used_tokens, mut reserved_blocks, mut batch,
+            mut sched, mut pool, multi_layer, false,
+            mut used_tokens, mut reserved_blocks, mut batch,
         )?
     }
 
@@ -2233,27 +2444,30 @@ pub fn ContinuousBatchScheduler.schedule_step(
 
 priv fn srv_cache_completed_prefix(
     mut sched: ContinuousBatchScheduler,
-    mut kv_cache: PagedKvCache,
+    tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    block_size: u64,
     seq_id: u64,
     tokens: [u64],
     upto: u64,
 ) fails { Error } {
-    if !kv_cache.has_sequence(seq_id) { return }
-    let capped = if upto < tokens.len() { upto } else { tokens.len() }
-    if capped < kv_cache.block_size { return }
-    let bt = kv_cache.block_table(seq_id)?
+    let .Some(bt) = tables.get_view(seq_id) else { return }
+    let capped = std.num.min(upto, tokens.len())
+    if capped < block_size { return }
     if move sched.prefix_cache.take() is .Some(pc) {
-        let _ = pc.insert(mut kv_cache, tokens[0..capped], bt.blocks.view_of())?
+        let _ = srv_prefix_insert(
+            mut pc, mut refcounts, block_size, tokens[0..capped], bt.blocks.view_of(),
+        )?
         sched.prefix_cache = .Some(move pc)
     }
 }
 
-/// Records completion of a scheduled prefill chunk (`num_tokens`) for `seq_id`, caches
-/// newly completed full prefix blocks in `prefix_cache`, and transitions to `.Decoding`
-/// (or `.Finished` if `max_new_tokens == 0`) once all prefill tokens are processed.
-pub fn ContinuousBatchScheduler.commit_prefill(
+priv fn srv_commit_prefill(
     mut sched: ContinuousBatchScheduler,
-    mut kv_cache: PagedKvCache,
+    mut tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    mut free_blocks: Vec<u64>,
+    block_size: u64,
     seq_id: u64,
     num_tokens: u64,
 ) fails { Error } {
@@ -2271,12 +2485,16 @@ pub fn ContinuousBatchScheduler.commit_prefill(
     let done_prefill = prefilled_now == all_tokens.len()
     let done_all = done_prefill && req.generated_tokens.len() >= req.max_new_tokens
 
-    srv_cache_completed_prefix(mut sched, mut kv_cache, seq_id, all_tokens.view_of(), prefilled_now)?
+    srv_cache_completed_prefix(
+        mut sched, tables, mut refcounts, block_size, seq_id, all_tokens.view_of(), prefilled_now,
+    )?
 
     if done_all {
         req.status = .Finished
         let _ = srv_remove_u64(mut sched.running_queue, seq_id)
-        if kv_cache.has_sequence(seq_id) { kv_cache.free_sequence(seq_id)? }
+        if tables.contains(seq_id) { srv_free_sequence(
+            mut tables, mut refcounts, mut free_blocks, seq_id,
+        )? }
         sched.finished_ids.push(seq_id)
     } else if done_prefill {
         req.status = .Decoding
@@ -2284,11 +2502,12 @@ pub fn ContinuousBatchScheduler.commit_prefill(
     sched.requests.insert(seq_id, move req)
 }
 
-/// Records one newly decoded token (`next_token`) for `seq_id`, finishing and freeing its
-/// KV blocks when `is_eos` is true or `generated_tokens.len() >= max_new_tokens`.
-pub fn ContinuousBatchScheduler.commit_decode(
+priv fn srv_commit_decode(
     mut sched: ContinuousBatchScheduler,
-    mut kv_cache: PagedKvCache,
+    mut tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    mut free_blocks: Vec<u64>,
+    block_size: u64,
     seq_id: u64,
     next_token: u64,
     is_eos: bool,
@@ -2300,16 +2519,19 @@ pub fn ContinuousBatchScheduler.commit_decode(
     req.prefilled_tokens += 1
     let all_tokens = srv_all_tokens(req)
     // Cache newly completed full decode blocks in the prefix trie when crossing a block boundary.
-    if all_tokens.len() >= kv_cache.block_size && all_tokens.len() % kv_cache.block_size == 0 {
+    if all_tokens.len() >= block_size && all_tokens.len() % block_size == 0 {
         srv_cache_completed_prefix(
-            mut sched, mut kv_cache, seq_id, all_tokens.view_of(), all_tokens.len(),
+            mut sched, tables, mut refcounts, block_size,
+            seq_id, all_tokens.view_of(), all_tokens.len(),
         )?
     }
     let finished = is_eos || req.generated_tokens.len() >= req.max_new_tokens
     if finished {
         req.status = .Finished
         let _ = srv_remove_u64(mut sched.running_queue, seq_id)
-        if kv_cache.has_sequence(seq_id) { kv_cache.free_sequence(seq_id)? }
+        if tables.contains(seq_id) { srv_free_sequence(
+            mut tables, mut refcounts, mut free_blocks, seq_id,
+        )? }
         sched.finished_ids.push(seq_id)
     } else {
         req.status = .Decoding
@@ -2317,10 +2539,11 @@ pub fn ContinuousBatchScheduler.commit_decode(
     sched.requests.insert(seq_id, move req)
 }
 
-/// Aborts `seq_id`, removing it from all queues, freeing any KV blocks, and marking `.Finished`.
-pub fn ContinuousBatchScheduler.abort_request(
+priv fn srv_abort_request(
     mut sched: ContinuousBatchScheduler,
-    mut kv_cache: PagedKvCache,
+    mut tables: Map<u64, BlockTable>,
+    mut refcounts: Vec<u64>,
+    mut free_blocks: Vec<u64>,
     seq_id: u64,
 ) fails { Error } {
     let .Some(req) = sched.requests.remove(seq_id) else {
@@ -2329,14 +2552,85 @@ pub fn ContinuousBatchScheduler.abort_request(
     let _ = srv_remove_u64(mut sched.waiting_queue, seq_id)
     let _ = srv_remove_u64(mut sched.preempted_queue, seq_id)
     let _ = srv_remove_u64(mut sched.running_queue, seq_id)
-    if kv_cache.has_sequence(seq_id) { kv_cache.free_sequence(seq_id)? }
-    let _ = sched.swapped.remove(seq_id)
+    if tables.contains(seq_id) { srv_free_sequence(
+        mut tables, mut refcounts, mut free_blocks, seq_id,
+    )? }
     let _ = sched.ml_swapped.remove(seq_id)
     if !(req.status is .Finished) {
         req.status = .Finished
         sched.finished_ids.push(seq_id)
     }
     sched.requests.insert(seq_id, move req)
+}
+
+/// Computes the next mixed prefill + decode execution batch honoring `max_batch_tokens`,
+/// `max_num_seqs`, `max_prefill_chunk`, and available physical blocks in `kv_cache`.
+///
+/// Under KV block pressure, reclaims LRU blocks from `prefix_cache` first and then preempts
+/// lowest-priority (most recently admitted) running sequences for later resumption.
+pub fn ContinuousBatchScheduler.schedule_step(
+    mut sched: ContinuousBatchScheduler,
+    mut kv_cache: PagedKvCache,
+) -> ScheduleBatch fails { Error } {
+    let pool = SrvBlockPool {
+        block_size: kv_cache.block_size,
+        tables: move kv_cache.tables,
+        refcounts: move kv_cache.refcounts,
+        free_blocks: move kv_cache.free_blocks,
+        kv: SrvKvStore {
+            k_pool: move kv_cache.k_pool,
+            v_pool: move kv_cache.v_pool,
+        },
+    }
+    let batch = try srv_schedule_step(mut sched, mut pool, false)
+    kv_cache.tables = move pool.tables
+    kv_cache.refcounts = move pool.refcounts
+    kv_cache.free_blocks = move pool.free_blocks
+    kv_cache.k_pool = move pool.kv.k_pool
+    kv_cache.v_pool = move pool.kv.v_pool
+    batch?
+}
+
+/// Records completion of a scheduled prefill chunk (`num_tokens`) for `seq_id`, caches
+/// newly completed full prefix blocks in `prefix_cache`, and transitions to `.Decoding`
+/// (or `.Finished` if `max_new_tokens == 0`) once all prefill tokens are processed.
+pub fn ContinuousBatchScheduler.commit_prefill(
+    mut sched: ContinuousBatchScheduler,
+    mut kv_cache: PagedKvCache,
+    seq_id: u64,
+    num_tokens: u64,
+) fails { Error } {
+    srv_commit_prefill(
+        mut sched, mut kv_cache.tables, mut kv_cache.refcounts, mut kv_cache.free_blocks,
+        kv_cache.block_size, seq_id, num_tokens,
+    )?
+}
+
+/// Records one newly decoded token (`next_token`) for `seq_id`, finishing and freeing its
+/// KV blocks when `is_eos` is true or `generated_tokens.len() >= max_new_tokens`.
+pub fn ContinuousBatchScheduler.commit_decode(
+    mut sched: ContinuousBatchScheduler,
+    mut kv_cache: PagedKvCache,
+    seq_id: u64,
+    next_token: u64,
+    is_eos: bool,
+) fails { Error } {
+    srv_commit_decode(
+        mut sched, mut kv_cache.tables, mut kv_cache.refcounts, mut kv_cache.free_blocks,
+        kv_cache.block_size, seq_id, next_token, is_eos,
+    )?
+}
+
+/// Aborts `seq_id`, removing it from all queues, freeing any KV blocks, and marking `.Finished`.
+pub fn ContinuousBatchScheduler.abort_request(
+    mut sched: ContinuousBatchScheduler,
+    mut kv_cache: PagedKvCache,
+    seq_id: u64,
+) fails { Error } {
+    srv_abort_request(
+        mut sched, mut kv_cache.tables, mut kv_cache.refcounts, mut kv_cache.free_blocks, seq_id,
+    )?
+    let _ = sched.swapped.remove(seq_id)
 }
 
 /// Returns a cloned snapshot of `seq_id`'s `SequenceRequest`.
