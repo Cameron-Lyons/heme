@@ -14,6 +14,18 @@ priv struct OnnxExportState {
     priv aux_names: Map<str, str> = []
 }
 
+priv fn onnx_new_export_state(n_steps: u64) -> OnnxExportState {
+    OnnxExportState {
+        nodes: [],
+        initializers: [],
+        inputs: [],
+        used_names: Set.new(),
+        counter: 0,
+        slot_name: Vec.filled(n_steps, ""),
+        slot_dtype: Vec.filled(n_steps, ONNX_DTYPE_FLOAT),
+    }
+}
+
 priv fn onnx_fresh_name(mut st: OnnxExportState, prefix: str) -> str {
     let cand = "${prefix}_${st.counter}"
     st.counter += 1
@@ -66,7 +78,6 @@ priv fn onnx_push_op(
         name: out,
         op_type: op_type.clone(),
         attrs,
-        domain: "",
     })
 }
 
@@ -239,72 +250,46 @@ priv fn onnx_can_unidir_broadcast_2d(c_shape: [u64], m: u64, n: u64) -> bool {
     false
 }
 
+// Window parameters along one spatial axis; `out_pad` only applies to transposed convolutions.
+@derive(Copy)
+priv struct OnnxAxis {
+    kernel: u64 = 1
+    stride: u64 = 1
+    pad_begin: u64 = 0
+    pad_end: u64 = 0
+    dilation: u64 = 1
+    out_pad: u64 = 0
+}
+
+// A convolution found in the graph; `axes[..rank]` hold its spatial axes, outermost first.
+priv struct OnnxConvMatch {
+    x: Node
+    w: Node
+    rank: u64
+    axes: [OnnxAxis; 3]
+    groups: u64
+    internal: Vec<u64>
+}
+
 @derive(Copy)
 priv enum OnnxExportPattern {
     None
-    Conv1d {
+    Conv {
         x: Node
         w: Node
         bias: Option<Node>
-        stride: u64
-        padding: u64
-        dilation: u64
+        rank: u64
+        axes: [OnnxAxis; 3]
+        transposed: bool
         groups: u64
-    }
-    Conv2d {
-        x: Node
-        w: Node
-        bias: Option<Node>
-        window: Window
-        groups: u64
-    }
-    Conv3d {
-        x: Node
-        w: Node
-        bias: Option<Node>
-        window: Window3d
-        groups: u64
-    }
-    ConvTranspose1d {
-        x: Node
-        w: Node
-        bias: Option<Node>
-        stride: u64
-        padding: u64
-        output_padding: u64
-        dilation: u64
-        groups: u64
-    }
-    ConvTranspose2d {
-        x: Node
-        w: Node
-        bias: Option<Node>
-        window: Window
-        output_padding_h: u64
-        output_padding_w: u64
-        groups: u64
-    }
-    ConvTranspose3d {
-        x: Node
-        w: Node
-        bias: Option<Node>
-        window: Window3d
-        output_padding_d: u32
-        output_padding_h: u32
-        output_padding_w: u32
-        groups: u32
     }
     AvgPool2d {
         x: Node
-        window: Window
+        axes: [OnnxAxis; 3]
     }
     MaxPool2d {
         x: Node
-        window: Window
-        pad_top: u64
-        pad_bottom: u64
-        pad_left: u64
-        pad_right: u64
+        axes: [OnnxAxis; 3]
     }
     Dropout {
         x: Node
@@ -336,35 +321,19 @@ priv enum OnnxExportPattern {
         a_zp: Option<Node>
         b_zp: Option<Node>
     }
+    // `operands` holds a, a_scale, a_zp, b, b_scale, b_zp, y_scale, y_zp: the ONNX input order.
     QLinearMatMul {
-        a: Node
-        a_scale: Node
-        a_zp: Node
-        b: Node
-        b_scale: Node
-        b_zp: Node
-        y_scale: Node
-        y_zp: Node
+        operands: [Node; 8]
         out_dt: DType
     }
     QLinearConv {
-        x: Node
-        x_scale: Node
-        x_zp: Node
-        w: Node
-        w_scale: Node
-        w_zp: Node
-        y_scale: Node
-        y_zp: Node
-        bias: Option<Node>
+        operands: [Node; 8]
         out_dt: DType
-        sp_rank: u8
+        bias: Option<Node>
+        rank: u64
         channels_first: bool
-        strides: [u32; 3]
-        pads_b: [u32; 3]
-        pads_e: [u32; 3]
-        dilations: [u32; 3]
-        groups: u32
+        axes: [OnnxAxis; 3]
+        groups: u64
     }
 }
 
@@ -381,48 +350,111 @@ priv fn onnx_read_const_scalar(g: Graph, node: Node) -> Option<f32> {
     .None
 }
 
-priv fn onnx_match_conv2d_core(
+priv fn onnx_axis(kernel: u64, stride: u64, padding: u64, dilation: u64) -> OnnxAxis {
+    OnnxAxis { kernel, stride, pad_begin: padding, pad_end: padding, dilation }
+}
+
+priv fn onnx_axes_2d(win: Window) -> [OnnxAxis; 3] {
+    [
+        onnx_axis(win.height, win.stride_h(), win.padding_h(), win.effective_dilation_h()),
+        onnx_axis(
+            win.width, win.effective_stride_w(), win.effective_padding_w(), win.effective_dilation_w(),
+        ),
+        OnnxAxis {},
+    ]
+}
+
+priv fn onnx_axes_3d(win: Window3d) -> [OnnxAxis; 3] {
+    [
+        onnx_axis(
+            win.depth.to_u64(), win.stride_d.to_u64(), win.padding_d.to_u64(), win.dilation_d.to_u64(),
+        ),
+        onnx_axis(
+            win.height.to_u64(), win.stride_h.to_u64(), win.padding_h.to_u64(), win.dilation_h.to_u64(),
+        ),
+        onnx_axis(
+            win.width.to_u64(), win.stride_w.to_u64(), win.padding_w.to_u64(), win.dilation_w.to_u64(),
+        ),
+    ]
+}
+
+priv fn onnx_axes_fit_u32(axes: [OnnxAxis], groups: u64) -> bool {
+    let max32 = std.u32.MAX.to_u64()
+    for a in axes {
+        if a.kernel > max32 || a.stride > max32 || a.pad_begin > max32 || a.dilation > max32
+            || a.out_pad > max32
+        {
+            return false
+        }
+    }
+    groups <= max32
+}
+
+priv fn onnx_has_kernel(dims: [u64], axes: [OnnxAxis]) -> bool {
+    for i in 0..dims.len() {
+        if dims[i] != axes[i].kernel { return false }
+    }
+    true
+}
+
+// Reads the Unfold/Unfold3d feeding a convolution with output shape `out_s` as (input, axes).
+priv fn onnx_match_conv_patches(
+    g: Graph,
+    patches: Node,
+    out_s: [u64],
+) -> Option<(Node, [OnnxAxis; 3])> {
+    let rank = out_s.len() - 2
+    let (x, win_rank, axes): (Node, u64, [OnnxAxis; 3]) = match g.steps[patches.slot].op {
+        .Unfold(x, win) => (x, 2, onnx_axes_2d(win))
+        .Unfold3d(x, win) => (x, 3, onnx_axes_3d(win))
+        _ => return .None
+    }
+    let xs = g.steps[x.slot].shape.view_of()
+    let ps = g.steps[patches.slot].shape.view_of()
+    if win_rank != rank || xs.len() != rank + 2 || ps.len() != 2 * rank + 2 { return .None }
+    if !ps[..rank + 1].eq(out_s[..rank + 1]) || ps[2 * rank + 1] != xs[rank + 1] { return .None }
+    if !onnx_has_kernel(ps[rank + 1..2 * rank + 1], axes) { return .None }
+    .Some((x, axes))
+}
+
+// Matches the 2-D and 3-D convolution lowerings.
+priv fn onnx_match_conv_core(
     g: Graph,
     slot: u64,
     is_output: [bool],
     uses: [u64],
     skip: [bool],
-) -> Option<(Node, Node, Window, u64, Vec<u64>)> {
+) -> Option<OnnxConvMatch> {
     let .Reshape(src) = g.steps[slot].op else { return .None }
     let out_s = g.steps[slot].shape.view_of()
-    if out_s.len() != 4 { return .None }
-    let n = out_s[0]
-    let oh = out_s[1]
-    let ow = out_s[2]
-    let out_ch = out_s[3]
-    let rows = n * oh * ow
+    if out_s.len() != 4 && out_s.len() != 5 { return .None }
+    let rank = out_s.len() - 2
+    let out_ch = out_s[rank + 1]
+    let rows: u64 = 1
+    for d in out_s[..rank + 1] { rows *= d }
     if !onnx_single_internal(src.slot, is_output, uses, skip) { return .None }
 
-    // Ungrouped Conv2d: Unfold -> Reshape -> Matmul(_, Reshape(weight)) -> Reshape
+    // Ungrouped: Unfold -> Reshape -> Matmul(_, Reshape(weight)) -> Reshape
     if g.steps[src.slot].op is .Matmul(mat, w_mat) {
         if !onnx_single_internal(mat.slot, is_output, uses, skip) { return .None }
         if !onnx_single_internal(w_mat.slot, is_output, uses, skip) { return .None }
         let .Reshape(patches) = g.steps[mat.slot].op else { return .None }
-        let .Reshape(weight) = g.steps[w_mat.slot].op else { return .None }
+        let .Reshape(w) = g.steps[w_mat.slot].op else { return .None }
         if !onnx_single_internal(patches.slot, is_output, uses, skip) { return .None }
-        let .Unfold(x, win) = g.steps[patches.slot].op else { return .None }
-        let xs = g.steps[x.slot].shape.view_of()
-        let ws = g.steps[weight.slot].shape.view_of()
-        let ps = g.steps[patches.slot].shape.view_of()
-        if xs.len() != 4 || ws.len() != 4 || ps.len() != 6 { return .None }
-        if ps[0] != n || ps[1] != oh || ps[2] != ow || ps[3] != win.height || ps[4] != win.width || ps[5] != xs[3] {
-            return .None
-        }
-        if ws[0] != win.height || ws[1] != win.width || ws[2] != xs[3] || ws[3] != out_ch {
-            return .None
-        }
-        let width = win.height * win.width * xs[3]
+        let .Some((x, axes)) = onnx_match_conv_patches(g, patches, out_s) else { return .None }
+        let in_ch = g.steps[x.slot].shape[rank + 1]
+        let ws = g.steps[w.slot].shape.view_of()
+        if ws.len() != rank + 2 || !onnx_has_kernel(ws[..rank], axes) { return .None }
+        if ws[rank] != in_ch || ws[rank + 1] != out_ch { return .None }
+        let width = in_ch
+        for a in axes[..rank] { width *= a.kernel }
         if !g.steps[mat.slot].shape.view_of().eq([rows, width]) { return .None }
         if !g.steps[w_mat.slot].shape.view_of().eq([width, out_ch]) { return .None }
-        return .Some((x, weight, win, 1, [src.slot, mat.slot, w_mat.slot, patches.slot]))
+        let internal: Vec<u64> = [src.slot, mat.slot, w_mat.slot, patches.slot]
+        return .Some(OnnxConvMatch { x, w, rank, axes, groups: 1, internal: move internal })
     }
 
-    // Grouped Conv2d: Unfold -> Reshape -> Permute([2,0,1,3]) -> Reshape -> Matmul(_, Permute(Reshape(w), [1,0,2])) -> Permute([1,0,2]) -> Reshape
+    // Grouped: Unfold -> Reshape -> Permute([2,0,1,3]) -> Reshape -> Matmul(_, Permute(Reshape(w), [1,0,2])) -> Permute([1,0,2]) -> Reshape
     if g.steps[src.slot].op is .Permute(prod) {
         if !g.steps[src.slot].axes.view_of().eq([1, 0, 2]) { return .None }
         if !onnx_single_internal(prod.slot, is_output, uses, skip) { return .None }
@@ -436,95 +468,90 @@ priv fn onnx_match_conv2d_core(
         if !onnx_single_internal(split_p.slot, is_output, uses, skip) { return .None }
         let .Reshape(patches) = g.steps[split_p.slot].op else { return .None }
         if !onnx_single_internal(patches.slot, is_output, uses, skip) { return .None }
-        let .Unfold(x, win) = g.steps[patches.slot].op else { return .None }
+        let .Some((x, axes)) = onnx_match_conv_patches(g, patches, out_s) else { return .None }
 
         let .Permute(split_w) = g.steps[rhs.slot].op else { return .None }
         if !g.steps[rhs.slot].axes.view_of().eq([1, 0, 2]) { return .None }
         if !onnx_single_internal(split_w.slot, is_output, uses, skip) { return .None }
-        let .Reshape(weight) = g.steps[split_w.slot].op else { return .None }
+        let .Reshape(w) = g.steps[split_w.slot].op else { return .None }
 
-        let xs = g.steps[x.slot].shape.view_of()
-        let ws = g.steps[weight.slot].shape.view_of()
-        let ps = g.steps[patches.slot].shape.view_of()
+        let in_ch = g.steps[x.slot].shape[rank + 1]
+        let ws = g.steps[w.slot].shape.view_of()
         let ls = g.steps[lhs.slot].shape.view_of()
-        if xs.len() != 4 || ws.len() != 4 || ps.len() != 6 || ls.len() != 3 { return .None }
+        if ws.len() != rank + 2 || ls.len() != 3 { return .None }
         let groups = ls[0]
-        if groups <= 1 || xs[3] % groups != 0 || out_ch % groups != 0 { return .None }
-        let in_per_g = xs[3] / groups
+        if groups <= 1 || in_ch % groups != 0 || out_ch % groups != 0 { return .None }
+        let in_per_g = in_ch / groups
         let out_per_g = out_ch / groups
-        let k_area = win.height * win.width
+        let k_area: u64 = 1
+        for a in axes[..rank] { k_area *= a.kernel }
         let group_k = k_area * in_per_g
-        if ps[0] != n || ps[1] != oh || ps[2] != ow || ps[3] != win.height || ps[4] != win.width || ps[5] != xs[3] {
-            return .None
-        }
-        if ws[0] != win.height || ws[1] != win.width || ws[2] != in_per_g || ws[3] != out_ch {
-            return .None
-        }
+        if !onnx_has_kernel(ws[..rank], axes) { return .None }
+        if ws[rank] != in_per_g || ws[rank + 1] != out_ch { return .None }
         if !g.steps[split_p.slot].shape.view_of().eq([rows, k_area, groups, in_per_g]) { return .None }
         if !ls.eq([groups, rows, group_k]) { return .None }
         if !g.steps[split_w.slot].shape.view_of().eq([group_k, groups, out_per_g]) { return .None }
-        return .Some((
-            x,
-            weight,
-            win,
-            groups,
-            [
-                src.slot,
-                prod.slot,
-                lhs.slot,
-                grouped_p.slot,
-                split_p.slot,
-                patches.slot,
-                rhs.slot,
-                split_w.slot,
-            ],
-        ))
+        let internal: Vec<u64> = [
+            src.slot,
+            prod.slot,
+            lhs.slot,
+            grouped_p.slot,
+            split_p.slot,
+            patches.slot,
+            rhs.slot,
+            split_w.slot,
+        ]
+        return .Some(OnnxConvMatch { x, w, rank, axes, groups, internal: move internal })
     }
     .None
 }
 
+// Matches a 1-D convolution, which is lowered to a 2-D one of height 1.
 priv fn onnx_match_conv1d_core(
     g: Graph,
     slot: u64,
+    transposed: bool,
     is_output: [bool],
     uses: [u64],
     skip: [bool],
-) -> Option<(Node, Node, u64, u64, u64, u64, Vec<u64>)> {
+) -> Option<OnnxConvMatch> {
     let .Reshape(y4) = g.steps[slot].op else { return .None }
     let out_s = g.steps[slot].shape.view_of()
     if out_s.len() != 3 { return .None }
-    let n = out_s[0]
-    let out_l = out_s[1]
-    let out_ch = out_s[2]
     if !onnx_single_internal(y4.slot, is_output, uses, skip) { return .None }
-    if !g.steps[y4.slot].shape.view_of().eq([n, 1, out_l, out_ch]) { return .None }
-    let .Some((x4, w4, win, groups, internal)) = onnx_match_conv2d_core(g, y4.slot, is_output, uses, skip) else {
+    if !g.steps[y4.slot].shape.view_of().eq([out_s[0], 1, out_s[1], out_s[2]]) { return .None }
+    let inner = if transposed {
+        onnx_match_conv_transpose2d_core(g, y4.slot, is_output, uses, skip)
+    } else {
+        onnx_match_conv_core(g, y4.slot, is_output, uses, skip)
+    }
+    let .Some(OnnxConvMatch { x: x4, w: w4, axes, groups, internal, .. }) = inner else {
         return .None
     }
-    if win.height != 1 || win.stride != 1 || win.padding != 0 || win.effective_dilation_h() != 1 {
+    let h = axes[0]
+    if h.kernel != 1 || h.stride != 1 || h.pad_begin != 0 || h.dilation != 1 || h.out_pad != 0 {
         return .None
     }
     if !onnx_single_internal(x4.slot, is_output, uses, skip) { return .None }
     if !onnx_single_internal(w4.slot, is_output, uses, skip) { return .None }
-    let .Reshape(x3) = g.steps[x4.slot].op else { return .None }
-    let .Reshape(w3) = g.steps[w4.slot].op else { return .None }
-    let x3s = g.steps[x3.slot].shape.view_of()
-    let w3s = g.steps[w3.slot].shape.view_of()
-    if x3s.len() != 3 || w3s.len() != 3 { return .None }
-    if !g.steps[x4.slot].shape.view_of().eq([x3s[0], 1, x3s[1], x3s[2]]) { return .None }
-    if !g.steps[w4.slot].shape.view_of().eq([1, w3s[0], w3s[1], w3s[2]]) { return .None }
+    let .Reshape(x) = g.steps[x4.slot].op else { return .None }
+    let .Reshape(w) = g.steps[w4.slot].op else { return .None }
+    let xs = g.steps[x.slot].shape.view_of()
+    let ws = g.steps[w.slot].shape.view_of()
+    if xs.len() != 3 || ws.len() != 3 { return .None }
+    if !g.steps[x4.slot].shape.view_of().eq([xs[0], 1, xs[1], xs[2]]) { return .None }
+    if !g.steps[w4.slot].shape.view_of().eq([1, ws[0], ws[1], ws[2]]) { return .None }
     internal.push(y4.slot)
     internal.push(x4.slot)
     internal.push(w4.slot)
-    .Some((
-        x3,
-        w3,
-        win.effective_stride_w(),
-        win.effective_padding_w(),
-        win.effective_dilation_w(),
+    .Some(OnnxConvMatch {
+        x,
+        w,
+        rank: 1,
+        axes: [axes[1], OnnxAxis {}, OnnxAxis {}],
         groups,
-        move internal,
-    ))
+        internal: move internal,
+    })
 }
 
 priv fn onnx_match_conv_transpose2d_core(
@@ -533,37 +560,26 @@ priv fn onnx_match_conv_transpose2d_core(
     is_output: [bool],
     uses: [u64],
     skip: [bool],
-) -> Option<(Node, Node, Window, u64, u64, u64, Vec<u64>)> {
+) -> Option<OnnxConvMatch> {
     let .Fold(patches, win) = g.steps[slot].op else { return .None }
     let out_s = g.steps[slot].shape.view_of()
     if out_s.len() != 4 { return .None }
     if !onnx_single_internal(patches.slot, is_output, uses, skip) { return .None }
     let ps = g.steps[patches.slot].shape.view_of()
     if ps.len() != 6 { return .None }
-    let n = out_s[0]
-    let out_h = out_s[1]
-    let out_w = out_s[2]
     let out_ch = out_s[3]
-    let in_h = ps[1]
-    let in_w = ps[2]
-    let kh = win.height
-    let kw = win.width
-    if ps[0] != n || ps[3] != kh || ps[4] != kw || ps[5] != out_ch { return .None }
+    let axes = onnx_axes_2d(win)
+    if ps[0] != out_s[0] || !onnx_has_kernel(ps[3..5], axes) || ps[5] != out_ch { return .None }
+    for i in 0..2 {
+        let a = axes[i]
+        let full = out_s[i + 1] + 2 * a.pad_begin
+        let min_out = (ps[i + 1] - 1) * a.stride + (a.kernel - 1) * a.dilation + 1
+        if full < min_out || full - min_out >= a.stride { return .None }
+        axes[i].out_pad = full - min_out
+    }
 
-    let sh = win.stride_h()
-    let sw = win.effective_stride_w()
-    let ph = win.padding_h()
-    let pw = win.effective_padding_w()
-    let dh = win.effective_dilation_h()
-    let dw = win.effective_dilation_w()
-    let min_h = (in_h - 1) * sh + (kh - 1) * dh + 1
-    let min_w = (in_w - 1) * sw + (kw - 1) * dw + 1
-    if out_h + 2 * ph < min_h || out_w + 2 * pw < min_w { return .None }
-    let oph = out_h + 2 * ph - min_h
-    let opw = out_w + 2 * pw - min_w
-    if oph >= sh || opw >= sw { return .None }
-
-    let rows = n * in_h * in_w
+    let rows = ps[0] * ps[1] * ps[2]
+    let k_area = ps[3] * ps[4]
     let .Reshape(p_src) = g.steps[patches.slot].op else { return .None }
     if !onnx_single_internal(p_src.slot, is_output, uses, skip) { return .None }
 
@@ -575,24 +591,17 @@ priv fn onnx_match_conv_transpose2d_core(
         let .Permute(w_mat) = g.steps[w_t.slot].op else { return .None }
         if !g.steps[w_t.slot].axes.view_of().eq([1, 0]) { return .None }
         if !onnx_single_internal(w_mat.slot, is_output, uses, skip) { return .None }
-        let .Reshape(weight) = g.steps[w_mat.slot].op else { return .None }
+        let .Reshape(w) = g.steps[w_mat.slot].op else { return .None }
         let xs = g.steps[x.slot].shape.view_of()
-        let ws = g.steps[weight.slot].shape.view_of()
+        let ws = g.steps[w.slot].shape.view_of()
         if xs.len() != 4 || ws.len() != 4 { return .None }
         let in_ch = xs[3]
-        if xs[0] != n || xs[1] != in_h || xs[2] != in_w { return .None }
-        if ws[0] != kh || ws[1] != kw || ws[2] != out_ch || ws[3] != in_ch { return .None }
+        if !xs[..3].eq(ps[..3]) || !onnx_has_kernel(ws[..2], axes) { return .None }
+        if ws[2] != out_ch || ws[3] != in_ch { return .None }
         if !g.steps[x_mat.slot].shape.view_of().eq([rows, in_ch]) { return .None }
-        if !g.steps[w_mat.slot].shape.view_of().eq([kh * kw * out_ch, in_ch]) { return .None }
-        return .Some((
-            x,
-            weight,
-            win,
-            oph,
-            opw,
-            1,
-            [patches.slot, p_src.slot, x_mat.slot, w_t.slot, w_mat.slot],
-        ))
+        if !g.steps[w_mat.slot].shape.view_of().eq([k_area * out_ch, in_ch]) { return .None }
+        let internal: Vec<u64> = [patches.slot, p_src.slot, x_mat.slot, w_t.slot, w_mat.slot]
+        return .Some(OnnxConvMatch { x, w, rank: 2, axes, groups: 1, internal: move internal })
     }
 
     // Grouped ConvTranspose2d
@@ -611,10 +620,10 @@ priv fn onnx_match_conv_transpose2d_core(
         let .Permute(w_split) = g.steps[rhs.slot].op else { return .None }
         if !g.steps[rhs.slot].axes.view_of().eq([1, 2, 0]) { return .None }
         if !onnx_single_internal(w_split.slot, is_output, uses, skip) { return .None }
-        let .Reshape(weight) = g.steps[w_split.slot].op else { return .None }
+        let .Reshape(w) = g.steps[w_split.slot].op else { return .None }
 
         let xs = g.steps[x.slot].shape.view_of()
-        let ws = g.steps[weight.slot].shape.view_of()
+        let ws = g.steps[w.slot].shape.view_of()
         let prods = g.steps[prod.slot].shape.view_of()
         if xs.len() != 4 || ws.len() != 4 || prods.len() != 3 { return .None }
         let groups = prods[0]
@@ -622,35 +631,55 @@ priv fn onnx_match_conv_transpose2d_core(
         if groups <= 1 || in_ch % groups != 0 || out_ch % groups != 0 { return .None }
         let in_per_g = in_ch / groups
         let out_per_g = out_ch / groups
-        if xs[0] != n || xs[1] != in_h || xs[2] != in_w { return .None }
-        if ws[0] != kh || ws[1] != kw || ws[2] != out_per_g || ws[3] != in_ch { return .None }
+        if !xs[..3].eq(ps[..3]) || !onnx_has_kernel(ws[..2], axes) { return .None }
+        if ws[2] != out_per_g || ws[3] != in_ch { return .None }
         if !g.steps[x_split.slot].shape.view_of().eq([rows, groups, in_per_g]) { return .None }
-        if !g.steps[w_split.slot].shape.view_of().eq([kh * kw * out_per_g, groups, in_per_g]) {
+        if !g.steps[w_split.slot].shape.view_of().eq([k_area * out_per_g, groups, in_per_g]) {
             return .None
         }
-        if !g.steps[unsplit.slot].shape.view_of().eq([groups, rows, kh * kw, out_per_g]) {
+        if !g.steps[unsplit.slot].shape.view_of().eq([groups, rows, k_area, out_per_g]) {
             return .None
         }
-        return .Some((
-            x,
-            weight,
-            win,
-            oph,
-            opw,
-            groups,
-            [
-                patches.slot,
-                p_src.slot,
-                unsplit.slot,
-                prod.slot,
-                lhs.slot,
-                x_split.slot,
-                rhs.slot,
-                w_split.slot,
-            ],
-        ))
+        let internal: Vec<u64> = [
+            patches.slot,
+            p_src.slot,
+            unsplit.slot,
+            prod.slot,
+            lhs.slot,
+            x_split.slot,
+            rhs.slot,
+            w_split.slot,
+        ]
+        return .Some(OnnxConvMatch { x, w, rank: 2, axes, groups, internal: move internal })
     }
     .None
+}
+
+// Matches `Unfold -> Reshape -> Reduce(op, 3) -> Reshape` as (input, window, internal slots).
+priv fn onnx_match_pool2d(
+    g: Graph,
+    slot: u64,
+    op: Reduction,
+    is_output: [bool],
+    uses: [u64],
+    skip: [bool],
+) -> Option<(Node, Window, [u64; 3])> {
+    let .Reshape(pooled) = g.steps[slot].op else { return .None }
+    let out_s = g.steps[slot].shape.view_of()
+    if out_s.len() != 4 { return .None }
+    if !onnx_single_internal(pooled.slot, is_output, uses, skip) { return .None }
+    let .Reduce(windows, pool_op, .Some(3)) = g.steps[pooled.slot].op else { return .None }
+    if pool_op != op || !onnx_single_internal(windows.slot, is_output, uses, skip) { return .None }
+    let .Reshape(patches) = g.steps[windows.slot].op else { return .None }
+    if !onnx_single_internal(patches.slot, is_output, uses, skip) { return .None }
+    let .Unfold(x, win) = g.steps[patches.slot].op else { return .None }
+    let ps = g.steps[patches.slot].shape.view_of()
+    if ps.len() != 6 { return .None }
+    if !g.steps[windows.slot].shape.view_of().eq([ps[0], ps[1], ps[2], ps[3] * ps[4], ps[5]]) {
+        return .None
+    }
+    if !out_s.eq([ps[0], ps[1], ps[2], ps[5]]) { return .None }
+    .Some((x, win, [pooled.slot, windows.slot, patches.slot]))
 }
 
 priv fn onnx_match_avg_pool2d(
@@ -659,25 +688,13 @@ priv fn onnx_match_avg_pool2d(
     is_output: [bool],
     uses: [u64],
     skip: [bool],
-) -> Option<(Node, Window, Vec<u64>)> {
-    let .Reshape(means) = g.steps[slot].op else { return .None }
-    let out_s = g.steps[slot].shape.view_of()
-    if out_s.len() != 4 { return .None }
-    if !onnx_single_internal(means.slot, is_output, uses, skip) { return .None }
-    let .Reduce(windows, .Mean, .Some(3)) = g.steps[means.slot].op else { return .None }
-    if !onnx_single_internal(windows.slot, is_output, uses, skip) { return .None }
-    let .Reshape(patches) = g.steps[windows.slot].op else { return .None }
-    if !onnx_single_internal(patches.slot, is_output, uses, skip) { return .None }
-    let .Unfold(x, win) = g.steps[patches.slot].op else { return .None }
-    // ONNX opset 18 AveragePool does not support dilations != 1; let standalone Unfold handle dilated pools.
-    if win.effective_dilation_h() != 1 || win.effective_dilation_w() != 1 { return .None }
-    let ps = g.steps[patches.slot].shape.view_of()
-    if ps.len() != 6 { return .None }
-    if !g.steps[windows.slot].shape.view_of().eq([ps[0], ps[1], ps[2], ps[3] * ps[4], ps[5]]) {
+) -> Option<(OnnxExportPattern, Vec<u64>)> {
+    let .Some((x, win, chain)) = onnx_match_pool2d(g, slot, .Mean, is_output, uses, skip) else {
         return .None
     }
-    if !out_s.eq([ps[0], ps[1], ps[2], ps[5]]) { return .None }
-    .Some((x, win, [means.slot, windows.slot, patches.slot]))
+    // ONNX opset 18 AveragePool does not support dilations != 1; let standalone Unfold handle dilated pools.
+    if win.effective_dilation_h() != 1 || win.effective_dilation_w() != 1 { return .None }
+    .Some((.AvgPool2d { x, axes: onnx_axes_2d(win) }, [chain[0], chain[1], chain[2]]))
 }
 
 priv fn onnx_match_max_pool2d(
@@ -686,54 +703,28 @@ priv fn onnx_match_max_pool2d(
     is_output: [bool],
     uses: [u64],
     skip: [bool],
-) -> Option<(Node, Window, u64, u64, u64, u64, Vec<u64>)> {
-    let .Reshape(pooled) = g.steps[slot].op else { return .None }
-    let out_s = g.steps[slot].shape.view_of()
-    if out_s.len() != 4 { return .None }
-    if !onnx_single_internal(pooled.slot, is_output, uses, skip) { return .None }
-    let .Reduce(windows, .Max, .Some(3)) = g.steps[pooled.slot].op else { return .None }
-    if !onnx_single_internal(windows.slot, is_output, uses, skip) { return .None }
-    let .Reshape(patches) = g.steps[windows.slot].op else { return .None }
-    if !onnx_single_internal(patches.slot, is_output, uses, skip) { return .None }
-    let .Unfold(src, win) = g.steps[patches.slot].op else { return .None }
-    // Only match unpadded unfold (or preceded by explicit -inf spatial Pad) so zero-padded max stays exact.
-    if win.padding != 0 || win.effective_padding_w() != 0 { return .None }
-    let ps = g.steps[patches.slot].shape.view_of()
-    if ps.len() != 6 { return .None }
-    if !g.steps[windows.slot].shape.view_of().eq([ps[0], ps[1], ps[2], ps[3] * ps[4], ps[5]]) {
+) -> Option<(OnnxExportPattern, Vec<u64>)> {
+    let .Some((src, win, chain)) = onnx_match_pool2d(g, slot, .Max, is_output, uses, skip) else {
         return .None
     }
-    if !out_s.eq([ps[0], ps[1], ps[2], ps[5]]) { return .None }
+    // Only match unpadded unfold (or preceded by explicit -inf spatial Pad) so zero-padded max stays exact.
+    if win.padding != 0 || win.effective_padding_w() != 0 { return .None }
 
-    let internal: Vec<u64> = [pooled.slot, windows.slot, patches.slot]
+    let axes = onnx_axes_2d(win)
+    let internal: Vec<u64> = [chain[0], chain[1], chain[2]]
     let cur = src
-    let pt: u64 = 0
-    let pb: u64 = 0
-    let pl: u64 = 0
-    let pr: u64 = 0
-    let seen_h = false
-    let seen_w = false
+    let seen: [bool; 2] = [false, false]
     for _ in 0..2 {
         if !onnx_single_internal(cur.slot, is_output, uses, skip) { break }
         let .Pad(prev, ax, bef, aft, .Constant(fill)) = g.steps[cur.slot].op else { break }
-        if fill != std.f32.NEG_INFINITY { break }
-        if ax == 1 && !seen_h {
-            pt = bef
-            pb = aft
-            seen_h = true
-            internal.push(cur.slot)
-            cur = prev
-        } else if ax == 2 && !seen_w {
-            pl = bef
-            pr = aft
-            seen_w = true
-            internal.push(cur.slot)
-            cur = prev
-        } else {
-            break
-        }
+        if fill != std.f32.NEG_INFINITY || ax == 0 || ax > 2 || seen[ax - 1] { break }
+        seen[ax - 1] = true
+        axes[ax - 1].pad_begin = bef
+        axes[ax - 1].pad_end = aft
+        internal.push(cur.slot)
+        cur = prev
     }
-    .Some((cur, win, pt, pb, pl, pr, move internal))
+    .Some((.MaxPool2d { x: cur, axes }, move internal))
 }
 
 priv fn onnx_match_dropout(
@@ -789,167 +780,6 @@ priv fn onnx_match_dropout(
     .Some((x, flag, p, move internal))
 }
 
-priv fn onnx_match_conv3d_core(
-    g: Graph,
-    slot: u64,
-    is_output: [bool],
-    uses: [u64],
-    skip: [bool],
-) -> Option<(Node, Node, Window3d, u64, Vec<u64>)> {
-    let .Reshape(src) = g.steps[slot].op else { return .None }
-    let out_s = g.steps[slot].shape.view_of()
-    if out_s.len() != 5 { return .None }
-    let n = out_s[0]
-    let od = out_s[1]
-    let oh = out_s[2]
-    let ow = out_s[3]
-    let out_ch = out_s[4]
-    let rows = n * od * oh * ow
-    if !onnx_single_internal(src.slot, is_output, uses, skip) { return .None }
-
-    // Ungrouped Conv3d: Unfold3d -> Reshape -> Matmul(_, Reshape(weight)) -> Reshape
-    if g.steps[src.slot].op is .Matmul(mat, w_mat) {
-        if !onnx_single_internal(mat.slot, is_output, uses, skip) { return .None }
-        if !onnx_single_internal(w_mat.slot, is_output, uses, skip) { return .None }
-        let .Reshape(patches) = g.steps[mat.slot].op else { return .None }
-        let .Reshape(weight) = g.steps[w_mat.slot].op else { return .None }
-        if !onnx_single_internal(patches.slot, is_output, uses, skip) { return .None }
-        let .Unfold3d(x, win) = g.steps[patches.slot].op else { return .None }
-        let xs = g.steps[x.slot].shape.view_of()
-        let ws = g.steps[weight.slot].shape.view_of()
-        let ps = g.steps[patches.slot].shape.view_of()
-        if xs.len() != 5 || ws.len() != 5 || ps.len() != 8 { return .None }
-        let kd = win.depth.to_u64()
-        let kh = win.height.to_u64()
-        let kw = win.width.to_u64()
-        if ps[0] != n || ps[1] != od || ps[2] != oh || ps[3] != ow
-            || ps[4] != kd || ps[5] != kh || ps[6] != kw || ps[7] != xs[4]
-        {
-            return .None
-        }
-        if ws[0] != kd || ws[1] != kh || ws[2] != kw || ws[3] != xs[4] || ws[4] != out_ch {
-            return .None
-        }
-        let width = kd * kh * kw * xs[4]
-        if !g.steps[mat.slot].shape.view_of().eq([rows, width]) { return .None }
-        if !g.steps[w_mat.slot].shape.view_of().eq([width, out_ch]) { return .None }
-        return .Some((x, weight, win, 1, [src.slot, mat.slot, w_mat.slot, patches.slot]))
-    }
-
-    // Grouped Conv3d: Unfold3d -> Reshape -> Permute([2,0,1,3]) -> Reshape -> Matmul -> Permute([1,0,2]) -> Reshape
-    if g.steps[src.slot].op is .Permute(prod) {
-        if !g.steps[src.slot].axes.view_of().eq([1, 0, 2]) { return .None }
-        if !onnx_single_internal(prod.slot, is_output, uses, skip) { return .None }
-        let .Matmul(lhs, rhs) = g.steps[prod.slot].op else { return .None }
-        if !onnx_single_internal(lhs.slot, is_output, uses, skip) { return .None }
-        if !onnx_single_internal(rhs.slot, is_output, uses, skip) { return .None }
-        let .Reshape(grouped_p) = g.steps[lhs.slot].op else { return .None }
-        if !onnx_single_internal(grouped_p.slot, is_output, uses, skip) { return .None }
-        let .Permute(split_p) = g.steps[grouped_p.slot].op else { return .None }
-        if !g.steps[grouped_p.slot].axes.view_of().eq([2, 0, 1, 3]) { return .None }
-        if !onnx_single_internal(split_p.slot, is_output, uses, skip) { return .None }
-        let .Reshape(patches) = g.steps[split_p.slot].op else { return .None }
-        if !onnx_single_internal(patches.slot, is_output, uses, skip) { return .None }
-        let .Unfold3d(x, win) = g.steps[patches.slot].op else { return .None }
-
-        let .Permute(split_w) = g.steps[rhs.slot].op else { return .None }
-        if !g.steps[rhs.slot].axes.view_of().eq([1, 0, 2]) { return .None }
-        if !onnx_single_internal(split_w.slot, is_output, uses, skip) { return .None }
-        let .Reshape(weight) = g.steps[split_w.slot].op else { return .None }
-
-        let xs = g.steps[x.slot].shape.view_of()
-        let ws = g.steps[weight.slot].shape.view_of()
-        let ps = g.steps[patches.slot].shape.view_of()
-        let ls = g.steps[lhs.slot].shape.view_of()
-        if xs.len() != 5 || ws.len() != 5 || ps.len() != 8 || ls.len() != 3 { return .None }
-        let groups = ls[0]
-        if groups <= 1 || xs[4] % groups != 0 || out_ch % groups != 0 { return .None }
-        let kd = win.depth.to_u64()
-        let kh = win.height.to_u64()
-        let kw = win.width.to_u64()
-        let in_per_g = xs[4] / groups
-        let out_per_g = out_ch / groups
-        let k_vol = kd * kh * kw
-        let group_k = k_vol * in_per_g
-        if ps[0] != n || ps[1] != od || ps[2] != oh || ps[3] != ow
-            || ps[4] != kd || ps[5] != kh || ps[6] != kw || ps[7] != xs[4]
-        {
-            return .None
-        }
-        if ws[0] != kd || ws[1] != kh || ws[2] != kw || ws[3] != in_per_g || ws[4] != out_ch {
-            return .None
-        }
-        if !g.steps[split_p.slot].shape.view_of().eq([rows, k_vol, groups, in_per_g]) { return .None }
-        if !ls.eq([groups, rows, group_k]) { return .None }
-        if !g.steps[split_w.slot].shape.view_of().eq([group_k, groups, out_per_g]) { return .None }
-        return .Some((
-            x,
-            weight,
-            win,
-            groups,
-            [
-                src.slot,
-                prod.slot,
-                lhs.slot,
-                grouped_p.slot,
-                split_p.slot,
-                patches.slot,
-                rhs.slot,
-                split_w.slot,
-            ],
-        ))
-    }
-    .None
-}
-
-priv fn onnx_match_conv_transpose1d_core(
-    g: Graph,
-    slot: u64,
-    is_output: [bool],
-    uses: [u64],
-    skip: [bool],
-) -> Option<(Node, Node, u64, u64, u64, u64, u64, Vec<u64>)> {
-    let .Reshape(y4) = g.steps[slot].op else { return .None }
-    let out_s = g.steps[slot].shape.view_of()
-    if out_s.len() != 3 { return .None }
-    let n = out_s[0]
-    let out_l = out_s[1]
-    let out_ch = out_s[2]
-    if !onnx_single_internal(y4.slot, is_output, uses, skip) { return .None }
-    if !g.steps[y4.slot].shape.view_of().eq([n, 1, out_l, out_ch]) { return .None }
-    let .Some((x4, w4, win, oph, opw, groups, internal)) =
-        onnx_match_conv_transpose2d_core(g, y4.slot, is_output, uses, skip) else {
-        return .None
-    }
-    if win.height != 1 || win.stride != 1 || win.padding != 0 || oph != 0
-        || win.effective_dilation_h() != 1
-    {
-        return .None
-    }
-    if !onnx_single_internal(x4.slot, is_output, uses, skip) { return .None }
-    if !onnx_single_internal(w4.slot, is_output, uses, skip) { return .None }
-    let .Reshape(x3) = g.steps[x4.slot].op else { return .None }
-    let .Reshape(w3) = g.steps[w4.slot].op else { return .None }
-    let x3s = g.steps[x3.slot].shape.view_of()
-    let w3s = g.steps[w3.slot].shape.view_of()
-    if x3s.len() != 3 || w3s.len() != 3 { return .None }
-    if !g.steps[x4.slot].shape.view_of().eq([x3s[0], 1, x3s[1], x3s[2]]) { return .None }
-    if !g.steps[w4.slot].shape.view_of().eq([1, w3s[0], w3s[1], w3s[2]]) { return .None }
-    internal.push(y4.slot)
-    internal.push(x4.slot)
-    internal.push(w4.slot)
-    .Some((
-        x3,
-        w3,
-        win.effective_stride_w(),
-        win.effective_padding_w(),
-        opw,
-        win.effective_dilation_w(),
-        groups,
-        move internal,
-    ))
-}
-
 priv fn onnx_read_const_u64_vec(g: Graph, node: Node) -> Option<Vec<u64>> {
     let step = g.steps[node.slot]
     if !(step.op is .Leaf(.Constant)) || step.shape.len() != 1 { return .None }
@@ -977,7 +807,7 @@ priv fn onnx_match_conv_transpose3d_core(
     is_output: [bool],
     uses: [u64],
     skip: [bool],
-) -> Option<(Node, Node, Window3d, u32, u32, u32, u32, Vec<u64>)> {
+) -> Option<OnnxConvMatch> {
     let out_s = g.steps[slot].shape.view_of()
     if out_s.len() != 5 { return .None }
     let n = out_s[0]
@@ -1003,13 +833,9 @@ priv fn onnx_match_conv_transpose3d_core(
     // Unwind IndexAdd chain backwards from td = kd - 1 down to 0.
     let idx_vecs: Vec<Vec<u64>> = []
     let td_vals: Vec<u64> = []
-    let shared_x2d: Option<Node> = .None
-    let shared_w: Option<Node> = .None
-    let shared_win: Option<Window> = .None
-    let shared_oph: u64 = 0
-    let shared_opw: u64 = 0
-    let shared_groups: u64 = 0
-    let in_d: u64 = 0
+    // Input, weight, window, groups and input depth that every slice has in common.
+    let shared: Option<(Node, Node, Window, u64, u64)> = .None
+    let plane: [OnnxAxis; 3] = [OnnxAxis {}; 3]
 
     let walk = cur_slot
     while g.steps[walk].op is .IndexAdd(prev_acc, idx_node, y_td, 1) {
@@ -1023,10 +849,11 @@ priv fn onnx_match_conv_transpose3d_core(
             return .None
         }
         let cur_in_d = y_td_s[1]
-        let .Some((x2d, w2d, win2d, oph, opw, groups, ct2_int)) =
+        let .Some(OnnxConvMatch { x: x2d, w: w2d, axes, groups, internal: ct2_int, .. }) =
             onnx_match_conv_transpose2d_core(g, y2d.slot, is_output, uses, skip) else {
             return .None
         }
+        let .Fold(_, window) = g.steps[y2d.slot].op else { return .None }
         if !onnx_single_internal(w2d.slot, is_output, uses, skip) { return .None }
         let .Reshape(w_slice) = g.steps[w2d.slot].op else { return .None }
         if !onnx_single_internal(w_slice.slot, is_output, uses, skip) { return .None }
@@ -1039,26 +866,15 @@ priv fn onnx_match_conv_transpose3d_core(
         let .Some(iv) = onnx_read_const_u64_vec(g, idx_node) else { return .None }
         if iv.len() != cur_in_d { return .None }
 
-        match shared_w {
-            .None => {
-                shared_x2d = .Some(x2d)
-                shared_w = .Some(weight)
-                shared_win = .Some(win2d)
-                shared_oph = oph
-                shared_opw = opw
-                shared_groups = groups
-                in_d = cur_in_d
-            }
-            .Some(sw) => {
-                if sw != weight || cur_in_d != in_d || oph != shared_oph || opw != shared_opw
-                    || groups != shared_groups
-                {
-                    return .None
-                }
-                if shared_x2d is .Some(sx) && sx != x2d { return .None }
-                if shared_win is .Some(swin) && swin != win2d { return .None }
-            }
+        if shared is .Some((s_x2d, s_weight, s_window, s_groups, s_in_d))
+            && (s_x2d != x2d || s_weight != weight || s_window != window || s_groups != groups
+                || s_in_d != cur_in_d || plane[0].out_pad != axes[0].out_pad
+                || plane[1].out_pad != axes[1].out_pad)
+        {
+            return .None
         }
+        shared = .Some((x2d, weight, window, groups, cur_in_d))
+        plane = axes
 
         internal.push(y_td.slot)
         internal.push(y2d.slot)
@@ -1073,9 +889,7 @@ priv fn onnx_match_conv_transpose3d_core(
         walk = prev_acc.slot
     }
 
-    let .Some(weight) = shared_w else { return .None }
-    let .Some(x2d) = shared_x2d else { return .None }
-    let .Some(win2d) = shared_win else { return .None }
+    let .Some((x2d, weight, _, groups, in_d)) = shared else { return .None }
     let kd = g.steps[weight.slot].shape[0]
     if td_vals.len() != kd || kd == 0 { return .None }
     if !onnx_is_zero_const(g, g.steps[walk].node) { return .None }
@@ -1124,40 +938,17 @@ priv fn onnx_match_conv_transpose3d_core(
     let opd = full_d - min_d
     if opd >= sd { return .None }
 
-    let max32 = std.u32.MAX.to_u64()
-    if kd > max32 || win2d.height > max32 || win2d.width > max32
-        || sd > max32 || win2d.stride_h() > max32 || win2d.effective_stride_w() > max32
-        || pd > max32 || win2d.padding_h() > max32 || win2d.effective_padding_w() > max32
-        || dd > max32 || win2d.effective_dilation_h() > max32 || win2d.effective_dilation_w() > max32
-        || opd > max32 || shared_oph > max32 || shared_opw > max32 || shared_groups > max32
-    {
-        return .None
+    let depth = OnnxAxis {
+        kernel: kd,
+        stride: sd,
+        pad_begin: pd,
+        pad_end: pd,
+        dilation: dd,
+        out_pad: opd,
     }
-
-    let win3d = Window3d {
-        depth: kd.to_u32(),
-        height: win2d.height.to_u32(),
-        width: win2d.width.to_u32(),
-        stride_d: sd.to_u32(),
-        stride_h: win2d.stride_h().to_u32(),
-        stride_w: win2d.effective_stride_w().to_u32(),
-        padding_d: pd.to_u32(),
-        padding_h: win2d.padding_h().to_u32(),
-        padding_w: win2d.effective_padding_w().to_u32(),
-        dilation_d: dd.to_u32(),
-        dilation_h: win2d.effective_dilation_h().to_u32(),
-        dilation_w: win2d.effective_dilation_w().to_u32(),
-    }
-    .Some((
-        x,
-        weight,
-        win3d,
-        opd.to_u32(),
-        shared_oph.to_u32(),
-        shared_opw.to_u32(),
-        shared_groups.to_u32(),
-        move internal,
-    ))
+    let axes3: [OnnxAxis; 3] = [depth, plane[0], plane[1]]
+    if !onnx_axes_fit_u32(axes3, groups) { return .None }
+    .Some(OnnxConvMatch { x, w: weight, rank: 3, axes: axes3, groups, internal: move internal })
 }
 
 priv fn onnx_match_conv_pattern(
@@ -1168,220 +959,80 @@ priv fn onnx_match_conv_pattern(
     uses: [u64],
     skip: [bool],
 ) -> Option<(OnnxExportPattern, Vec<u64>)> {
-    if onnx_match_conv1d_core(g, slot, is_output, uses, skip)
-        is .Some((x, w, stride, padding, dilation, groups, internal))
-    {
-        return .Some((.Conv1d { x, w, bias, stride, padding, dilation, groups }, move internal))
+    let transposed = false
+    let m = onnx_match_conv1d_core(g, slot, false, is_output, uses, skip)
+    if m.is_none() { m = onnx_match_conv_core(g, slot, is_output, uses, skip) }
+    if m.is_none() {
+        transposed = true
+        m = onnx_match_conv1d_core(g, slot, true, is_output, uses, skip)
     }
-    if onnx_match_conv2d_core(g, slot, is_output, uses, skip)
-        is .Some((x, w, window, groups, internal))
-    {
-        return .Some((.Conv2d { x, w, bias, window, groups }, move internal))
-    }
-    if onnx_match_conv3d_core(g, slot, is_output, uses, skip)
-        is .Some((x, w, window, groups, internal))
-    {
-        return .Some((.Conv3d { x, w, bias, window, groups }, move internal))
-    }
-    if onnx_match_conv_transpose1d_core(g, slot, is_output, uses, skip)
-        is .Some((x, w, stride, padding, output_padding, dilation, groups, internal))
-    {
-        return .Some((
-            .ConvTranspose1d { x, w, bias, stride, padding, output_padding, dilation, groups },
-            move internal,
-        ))
-    }
-    if onnx_match_conv_transpose2d_core(g, slot, is_output, uses, skip)
-        is .Some((x, w, window, output_padding_h, output_padding_w, groups, internal))
-    {
-        return .Some((
-            .ConvTranspose2d { x, w, bias, window, output_padding_h, output_padding_w, groups },
-            move internal,
-        ))
-    }
-    if onnx_match_conv_transpose3d_core(g, slot, is_output, uses, skip)
-        is .Some((x, w, window, opd, oph, opw, groups, internal))
-    {
-        return .Some((
-            .ConvTranspose3d {
-                x,
-                w,
-                bias,
-                window,
-                output_padding_d: opd,
-                output_padding_h: oph,
-                output_padding_w: opw,
-                groups,
-            },
-            move internal,
-        ))
-    }
-    .None
+    if m.is_none() { m = onnx_match_conv_transpose2d_core(g, slot, is_output, uses, skip) }
+    if m.is_none() { m = onnx_match_conv_transpose3d_core(g, slot, is_output, uses, skip) }
+    let .Some(OnnxConvMatch { x, w, rank, axes, groups, internal }) = m else { return .None }
+    .Some((.Conv { x, w, bias, rank, axes, transposed, groups }, move internal))
 }
 
-priv fn onnx_emit_conv1d_like(
-    mut st: OnnxExportState,
-    g: Graph,
-    op_type: str,
-    prefix: str,
-    w_prefix: str,
-    x: Node,
-    w: Node,
-    bias: Option<Node>,
-    stride: u64,
-    padding: u64,
-    out_pad: Option<u64>,
-    dilation: u64,
-    groups: u64,
-    move out: str,
-) {
-    let xn = onnx_as_float(mut st, x)
-    let wn = onnx_as_float(mut st, w)
-    let x_ncl = onnx_emit_transpose(mut st, xn, [0i64, 2i64, 1i64], onnx_fresh_name(mut st, "_ncl"))
-    let w_t = onnx_emit_transpose(mut st, wn, [2i64, 1i64, 0i64], onnx_fresh_name(mut st, w_prefix))
-    let conv_in: Vec<str> = [x_ncl, w_t]
-    if bias is .Some(b) { conv_in.push(onnx_as_float(mut st, b)) }
-    let k = g.steps[w.slot].shape[0].to_i64()
-    let attrs: Vec<OnnxAttr> = [
-        onnx_attr_int_list("kernel_shape", [k]),
-        onnx_attr_int_list("strides", [stride.to_i64()]),
-        onnx_attr_int_list("pads", [padding.to_i64(), padding.to_i64()]),
-        onnx_attr_int_list("dilations", [dilation.to_i64()]),
+// Axis orders between channels-last and channels-first layouts, indexed by spatial rank - 1.
+priv const ONNX_TO_CHANNELS_FIRST: [[i64; 5]; 3] = [[0, 2, 1, 0, 0], [0, 3, 1, 2, 0], [0, 4, 1, 2, 3]]
+priv const ONNX_TO_CHANNELS_LAST: [[i64; 5]; 3] = [[0, 2, 1, 0, 0], [0, 2, 3, 1, 0], [0, 2, 3, 4, 1]]
+priv const ONNX_KERNEL_TO_OI: [[i64; 5]; 3] = [[2, 1, 0, 0, 0], [3, 2, 0, 1, 0], [4, 3, 0, 1, 2]]
+
+priv fn onnx_axis_attr(name: str, axes: [OnnxAxis], read: (OnnxAxis) -> u64) -> OnnxAttr {
+    OnnxAttr { name: name.clone(), value: .Ints([read(a).to_i64() for a in axes]) }
+}
+
+// The `kernel_shape`, `strides` and `pads` attributes every windowed operator starts with.
+priv fn onnx_window_attrs(axes: [OnnxAxis]) -> Vec<OnnxAttr> {
+    let pads: [i64; 6] = [0i64; 6]
+    for i in 0..axes.len() {
+        pads[i] = axes[i].pad_begin.to_i64()
+        pads[axes.len() + i] = axes[i].pad_end.to_i64()
+    }
+    [
+        onnx_axis_attr("kernel_shape", axes) { a => a.kernel },
+        onnx_axis_attr("strides", axes) { a => a.stride },
+        onnx_attr_int_list("pads", pads[..2 * axes.len()]),
     ]
-    if out_pad is .Some(op) { attrs.push(onnx_attr_int_list("output_padding", [op.to_i64()])) }
-    attrs.push(onnx_attr_int("group", groups.to_i64()))
-    let conv_out = onnx_push_fresh(mut st, prefix, op_type, move conv_in, move attrs)
-    let _ = onnx_emit_transpose(mut st, conv_out, [0i64, 2i64, 1i64], move out)
 }
 
-priv fn onnx_emit_conv1d(
+priv fn onnx_emit_conv(
     mut st: OnnxExportState,
-    g: Graph,
     x: Node,
     w: Node,
     bias: Option<Node>,
-    stride: u64,
-    padding: u64,
-    dilation: u64,
+    axes: [OnnxAxis],
+    transposed: bool,
     groups: u64,
     move out: str,
 ) {
-    onnx_emit_conv1d_like(
-        mut st, g, "Conv", "_conv1d", "_oik", x, w, bias, stride, padding, .None, dilation, groups, move out,
-    )
-}
-
-priv fn onnx_emit_conv2d_like(
-    mut st: OnnxExportState,
-    op_type: str,
-    prefix: str,
-    w_prefix: str,
-    x: Node,
-    w: Node,
-    bias: Option<Node>,
-    win: Window,
-    out_pads: Option<(u64, u64)>,
-    groups: u64,
-    move out: str,
-) {
+    let rank = axes.len()
+    let (x_tag, w_tag, y_tag): (str, str, str) = match (rank, transposed) {
+        (1, false) => ("_ncl", "_oik", "_conv1d")
+        (1, true) => ("_ncl", "_iok", "_convt1d")
+        (2, false) => ("_nchw", "_oihw", "_conv2d")
+        (2, true) => ("_nchw", "_iohw", "_convt2d")
+        (_, false) => ("_ncdhw", "_oidhw", "_conv3d")
+        (_, true) => ("_ncdhw", "_iodhw", "_convt3d")
+    }
     let xn = onnx_as_float(mut st, x)
     let wn = onnx_as_float(mut st, w)
-    let x_nchw = onnx_emit_transpose(
-        mut st, xn, [0i64, 3i64, 1i64, 2i64], onnx_fresh_name(mut st, "_nchw"),
+    let x_cf = onnx_emit_transpose(
+        mut st, xn, ONNX_TO_CHANNELS_FIRST[rank - 1][..rank + 2], onnx_fresh_name(mut st, x_tag),
     )
-    let w_t = onnx_emit_transpose(
-        mut st, wn, [3i64, 2i64, 0i64, 1i64], onnx_fresh_name(mut st, w_prefix),
+    let w_oi = onnx_emit_transpose(
+        mut st, wn, ONNX_KERNEL_TO_OI[rank - 1][..rank + 2], onnx_fresh_name(mut st, w_tag),
     )
-    let inputs: Vec<str> = [x_nchw, w_t]
+    let inputs: Vec<str> = [x_cf, w_oi]
     if bias is .Some(b) { inputs.push(onnx_as_float(mut st, b)) }
-    let ph = win.padding_h().to_i64()
-    let pw = win.effective_padding_w().to_i64()
-    let attrs: Vec<OnnxAttr> = [
-        onnx_attr_int_list("kernel_shape", [win.height.to_i64(), win.width.to_i64()]),
-        onnx_attr_int_list("strides", [win.stride_h().to_i64(), win.effective_stride_w().to_i64()]),
-        onnx_attr_int_list("pads", [ph, pw, ph, pw]),
-        onnx_attr_int_list(
-            "dilations",
-            [win.effective_dilation_h().to_i64(), win.effective_dilation_w().to_i64()],
-        ),
-    ]
-    if out_pads is .Some((oph, opw)) {
-        attrs.push(onnx_attr_int_list("output_padding", [oph.to_i64(), opw.to_i64()]))
-    }
+    let attrs = onnx_window_attrs(axes)
+    attrs.push(onnx_axis_attr("dilations", axes) { a => a.dilation })
+    if transposed { attrs.push(onnx_axis_attr("output_padding", axes) { a => a.out_pad }) }
     attrs.push(onnx_attr_int("group", groups.to_i64()))
-    let y_nchw = onnx_push_fresh(mut st, prefix, op_type, move inputs, move attrs)
-    let _ = onnx_emit_transpose(mut st, y_nchw, [0i64, 2i64, 3i64, 1i64], move out)
-}
-
-priv fn onnx_emit_conv_transpose1d(
-    mut st: OnnxExportState,
-    g: Graph,
-    x: Node,
-    w: Node,
-    bias: Option<Node>,
-    stride: u64,
-    padding: u64,
-    output_padding: u64,
-    dilation: u64,
-    groups: u64,
-    move out: str,
-) {
-    onnx_emit_conv1d_like(
-        mut st, g, "ConvTranspose", "_convt1d", "_iok", x, w, bias, stride, padding,
-        .Some(output_padding), dilation, groups, move out,
+    let op_type = if transposed { "ConvTranspose" } else { "Conv" }
+    let y_cf = onnx_push_fresh(mut st, y_tag, op_type, move inputs, move attrs)
+    let _ = onnx_emit_transpose(
+        mut st, y_cf, ONNX_TO_CHANNELS_LAST[rank - 1][..rank + 2], move out,
     )
-}
-
-priv fn onnx_emit_conv3d_like(
-    mut st: OnnxExportState,
-    op_type: str,
-    prefix: str,
-    w_prefix: str,
-    x: Node,
-    w: Node,
-    bias: Option<Node>,
-    win: Window3d,
-    out_pads: Option<(u32, u32, u32)>,
-    groups: u64,
-    move out: str,
-) {
-    let xn = onnx_as_float(mut st, x)
-    let wn = onnx_as_float(mut st, w)
-    let x_ncdhw = onnx_emit_transpose(
-        mut st, xn, [0i64, 4i64, 1i64, 2i64, 3i64], onnx_fresh_name(mut st, "_ncdhw"),
-    )
-    let w_t = onnx_emit_transpose(
-        mut st, wn, [4i64, 3i64, 0i64, 1i64, 2i64], onnx_fresh_name(mut st, w_prefix),
-    )
-    let inputs: Vec<str> = [x_ncdhw, w_t]
-    if bias is .Some(b) { inputs.push(onnx_as_float(mut st, b)) }
-    let pd = win.padding_d.to_i64()
-    let ph = win.padding_h.to_i64()
-    let pw = win.padding_w.to_i64()
-    let attrs: Vec<OnnxAttr> = [
-        onnx_attr_int_list(
-            "kernel_shape",
-            [win.depth.to_i64(), win.height.to_i64(), win.width.to_i64()],
-        ),
-        onnx_attr_int_list(
-            "strides",
-            [win.stride_d.to_i64(), win.stride_h.to_i64(), win.stride_w.to_i64()],
-        ),
-        onnx_attr_int_list("pads", [pd, ph, pw, pd, ph, pw]),
-        onnx_attr_int_list(
-            "dilations",
-            [win.dilation_d.to_i64(), win.dilation_h.to_i64(), win.dilation_w.to_i64()],
-        ),
-    ]
-    if out_pads is .Some((opd, oph, opw)) {
-        attrs.push(onnx_attr_int_list(
-            "output_padding",
-            [opd.to_i64(), oph.to_i64(), opw.to_i64()],
-        ))
-    }
-    attrs.push(onnx_attr_int("group", groups.to_i64()))
-    let y_ncdhw = onnx_push_fresh(mut st, prefix, op_type, move inputs, move attrs)
-    let _ = onnx_emit_transpose(mut st, y_ncdhw, [0i64, 2i64, 3i64, 4i64, 1i64], move out)
 }
 
 priv fn onnx_window_indices(out_len: u64, k: u64, stride: u64, dilation: u64) -> Vec<i64> {
@@ -1392,81 +1043,157 @@ priv fn onnx_window_indices(out_len: u64, k: u64, stride: u64, dilation: u64) ->
     idx
 }
 
-priv fn onnx_emit_unfold_axis(
-    mut st: OnnxExportState,
-    cur: str,
-    out_len: u64,
-    k: u64,
-    stride: u64,
-    dilation: u64,
-    gather_axis: i64,
-    reshape_dims: [i64],
-    g_prefix: str,
-    r_prefix: str,
-) -> str {
-    let idx = onnx_window_indices(out_len, k, stride, dilation)
-    let idx_c = onnx_emit_const_i64(mut st, [idx.len().to_i64()], idx)
-    let g_out = onnx_push_fresh(mut st, g_prefix, "Gather", [cur.clone(), idx_c], [onnx_attr_int("axis", gather_axis)])
-    onnx_emit_reshape_i64(mut st, g_out, reshape_dims, onnx_fresh_name(mut st, r_prefix))
-}
-
-// Standalone Unfold3d decomposition using opset 18 Pad + 3-axis Gather + Reshape + Transpose.
-priv fn onnx_emit_unfold3d(
+// Standalone Unfold/Unfold3d decomposition using opset 18 Pad + one Gather + Reshape per axis +
+// Transpose. `gather_tags` and `reshape_tags` name the nodes emitted for each axis.
+priv fn onnx_emit_unfold(
     mut st: OnnxExportState,
     g: Graph,
     x: Node,
-    win: Window3d,
+    axes: [OnnxAxis],
     out_shape: [u64],
+    pad_tag: str,
+    gather_tags: [str],
+    reshape_tags: [str],
     move out: str,
 ) {
     let xn = onnx_as_float(mut st, x)
     let xs = g.steps[x.slot].shape.view_of()
-    let n = xs[0].to_i64()
-    let c = xs[4].to_i64()
-    let od = out_shape[1]
-    let oh = out_shape[2]
-    let ow = out_shape[3]
-    let kd = win.depth.to_u64()
-    let kh = win.height.to_u64()
-    let kw = win.width.to_u64()
-    let pd = win.padding_d.to_u64()
-    let ph = win.padding_h.to_u64()
-    let pw = win.padding_w.to_u64()
-    let hp = (xs[2] + 2 * ph).to_i64()
-    let wp = (xs[3] + 2 * pw).to_i64()
-
-    let cur = if pd > 0 || ph > 0 || pw > 0 {
-        let pads_c = onnx_emit_const_i64(
-            mut st,
-            [10i64],
-            [
-                0i64, pd.to_i64(), ph.to_i64(), pw.to_i64(), 0i64,
-                0i64, pd.to_i64(), ph.to_i64(), pw.to_i64(), 0i64,
-            ],
-        )
+    let rank = axes.len()
+    let pads: [i64; 10] = [0i64; 10]
+    let is_padded = false
+    for i in 0..rank {
+        if axes[i].pad_begin > 0 { is_padded = true }
+        pads[1 + i] = axes[i].pad_begin.to_i64()
+        pads[rank + 3 + i] = axes[i].pad_begin.to_i64()
+    }
+    let cur = if is_padded {
+        let n_pads = 2 * rank + 4
+        let pads_c = onnx_emit_const_i64(mut st, [n_pads.to_i64()], pads[..n_pads])
         let zero_c = onnx_emit_const_f32(mut st, [], [0.0])
         onnx_push_fresh(
-            mut st, "_unf3_pad", "Pad", [xn, pads_c, zero_c], [onnx_attr_string("mode", "constant")],
+            mut st, pad_tag, "Pad", [xn, pads_c, zero_c], [onnx_attr_string("mode", "constant")],
         )
     } else {
         xn
     }
-    let rd = onnx_emit_unfold_axis(
-        mut st, cur, od, kd, win.stride_d.to_u64(), win.dilation_d.to_u64(), 1i64,
-        [n, od.to_i64(), kd.to_i64(), hp, wp, c], "_unf3_gd", "_unf3_rd",
+
+    let perm: [i64; 8] = [0i64; 8]
+    perm[2 * rank + 1] = (2 * rank + 1).to_i64()
+    for i in 0..rank {
+        let a = axes[i]
+        let idx = onnx_window_indices(out_shape[1 + i], a.kernel, a.stride, a.dilation)
+        let idx_c = onnx_emit_const_i64(mut st, [idx.len().to_i64()], idx)
+        let gathered = onnx_push_fresh(
+            mut st, gather_tags[i], "Gather", [cur, idx_c], [onnx_attr_int("axis", (1 + 2 * i).to_i64())],
+        )
+        // [n, out_0, k_0, .., out_i, k_i, padded extents of the axes still to split.., c]
+        let dims: [i64; 8] = [0i64; 8]
+        dims[0] = xs[0].to_i64()
+        for j in 0..rank {
+            if j <= i {
+                dims[1 + 2 * j] = out_shape[1 + j].to_i64()
+                dims[2 + 2 * j] = axes[j].kernel.to_i64()
+            } else {
+                dims[2 + i + j] = (xs[1 + j] + 2 * axes[j].pad_begin).to_i64()
+            }
+        }
+        dims[rank + 2 + i] = xs[rank + 1].to_i64()
+        cur = onnx_emit_reshape_i64(
+            mut st, gathered, dims[..rank + 3 + i], onnx_fresh_name(mut st, reshape_tags[i]),
+        )
+        perm[1 + i] = (1 + 2 * i).to_i64()
+        perm[1 + rank + i] = (2 + 2 * i).to_i64()
+    }
+    let _ = onnx_emit_transpose(mut st, cur, perm[..2 * rank + 2], move out)
+}
+
+// Names of the nodes emitted by `onnx_emit_fold`; per-axis tags are ordered outermost first.
+priv struct OnnxFoldTags {
+    transpose: str
+    reshape: str
+    zeros: [str; 3]
+    index: [str; 3]
+    scatter: [str; 3]
+}
+
+// Standalone Fold/Fold3d decomposition using opset 18 Transpose + Reshape + one
+// ScatterElements(add) per axis + Slice.
+priv fn onnx_emit_fold(
+    mut st: OnnxExportState,
+    g: Graph,
+    patches: Node,
+    axes: [OnnxAxis],
+    out_shape: [u64],
+    tags: OnnxFoldTags,
+    move out: str,
+) {
+    let pn = onnx_as_float(mut st, patches)
+    let ps = g.steps[patches.slot].shape.view_of()
+    let rank = axes.len()
+
+    // [n, out.., k.., c] -> [n, out_0, k_0, out_1, k_1, .., c] -> [n, out_0 * k_0, .., c]
+    let perm: [i64; 8] = [0i64; 8]
+    let dims: [i64; 5] = [0i64; 5]
+    let is_padded = false
+    for i in 0..rank {
+        perm[1 + 2 * i] = (1 + i).to_i64()
+        perm[2 + 2 * i] = (1 + rank + i).to_i64()
+        dims[1 + i] = (ps[1 + i] * axes[i].kernel).to_i64()
+        if axes[i].pad_begin > 0 { is_padded = true }
+    }
+    perm[2 * rank + 1] = (2 * rank + 1).to_i64()
+    dims[0] = out_shape[0].to_i64()
+    dims[rank + 1] = out_shape[rank + 1].to_i64()
+    let t1 = onnx_emit_transpose(
+        mut st, pn, perm[..2 * rank + 2], onnx_fresh_name(mut st, tags.transpose),
     )
-    let rh = onnx_emit_unfold_axis(
-        mut st, rd, oh, kh, win.stride_h.to_u64(), win.dilation_h.to_u64(), 3i64,
-        [n, od.to_i64(), kd.to_i64(), oh.to_i64(), kh.to_i64(), wp, c], "_unf3_gh", "_unf3_rh",
+    let cur = onnx_emit_reshape_i64(
+        mut st, t1, dims[..rank + 2], onnx_fresh_name(mut st, tags.reshape),
     )
-    let rw = onnx_emit_unfold_axis(
-        mut st, rh, ow, kw, win.stride_w.to_u64(), win.dilation_w.to_u64(), 5i64,
-        [n, od.to_i64(), kd.to_i64(), oh.to_i64(), kh.to_i64(), ow.to_i64(), kw.to_i64(), c],
-        "_unf3_gw", "_unf3_rw",
-    )
-    let _ = onnx_emit_transpose(
-        mut st, rw, [0i64, 1i64, 3i64, 5i64, 2i64, 4i64, 6i64, 7i64], move out,
-    )
+    let zero_c = onnx_emit_const_f32(mut st, [1], [0.0])
+
+    // Scatter the innermost axis first, replacing its patch extent with the padded output extent.
+    for k in 0..rank {
+        let i = rank - 1 - k
+        let a = axes[i]
+        let patch_dim = dims[1 + i]
+        let padded_dim = (out_shape[1 + i] + 2 * a.pad_begin).to_i64()
+        dims[1 + i] = padded_dim
+        let zeros = onnx_emit_expand_i64(
+            mut st, zero_c, dims[..rank + 2], onnx_fresh_name(mut st, tags.zeros[i]),
+        )
+        let idx = onnx_window_indices(ps[1 + i], a.kernel, a.stride, a.dilation)
+        let idx_dims: [i64; 5] = [1i64; 5]
+        idx_dims[1 + i] = patch_dim
+        let idx_c = onnx_emit_const_i64(mut st, idx_dims[..rank + 2], idx)
+        dims[1 + i] = patch_dim
+        let idx_e = onnx_emit_expand_i64(
+            mut st, idx_c, dims[..rank + 2], onnx_fresh_name(mut st, tags.index[i]),
+        )
+        dims[1 + i] = padded_dim
+        let inputs: Vec<str> = [zeros, idx_e, cur]
+        let attrs: Vec<OnnxAttr> = [
+            onnx_attr_int("axis", (1 + i).to_i64()), onnx_attr_string("reduction", "add"),
+        ]
+        if i == 0 && !is_padded {
+            onnx_push_op(mut st, "ScatterElements", move inputs, move attrs, move out)
+            return
+        }
+        cur = onnx_push_fresh(mut st, tags.scatter[i], "ScatterElements", move inputs, move attrs)
+    }
+
+    let starts: [i64; 3] = [0i64; 3]
+    let ends: [i64; 3] = [0i64; 3]
+    for i in 0..rank {
+        starts[i] = axes[i].pad_begin.to_i64()
+        ends[i] = (axes[i].pad_begin + out_shape[1 + i]).to_i64()
+    }
+    let n_axes = rank.to_i64()
+    let starts_c = onnx_emit_const_i64(mut st, [n_axes], starts[..rank])
+    let ends_c = onnx_emit_const_i64(mut st, [n_axes], ends[..rank])
+    let axes_c = onnx_emit_const_i64(mut st, [n_axes], [1i64, 2i64, 3i64][..rank])
+    let steps_c = onnx_emit_const_i64(mut st, [n_axes], [1i64, 1i64, 1i64][..rank])
+    onnx_push_op(mut st, "Slice", [cur, starts_c, ends_c, axes_c, steps_c], [], move out)
 }
 
 priv fn onnx_emit_pool2d(
@@ -1479,56 +1206,10 @@ priv fn onnx_emit_pool2d(
 ) {
     let xn = onnx_as_float(mut st, x)
     let x_nchw = onnx_emit_transpose(
-        mut st, xn, [0i64, 3i64, 1i64, 2i64], onnx_fresh_name(mut st, "_nchw"),
+        mut st, xn, ONNX_TO_CHANNELS_FIRST[1][..4], onnx_fresh_name(mut st, "_nchw"),
     )
     let pool_out = onnx_push_fresh(mut st, prefix, op_type, [x_nchw], move attrs)
-    let _ = onnx_emit_transpose(mut st, pool_out, [0i64, 2i64, 3i64, 1i64], move out)
-}
-
-priv fn onnx_emit_avg_pool2d(mut st: OnnxExportState, x: Node, win: Window, move out: str) {
-    let ph = win.padding_h().to_i64()
-    let pw = win.effective_padding_w().to_i64()
-    onnx_emit_pool2d(
-        mut st,
-        "AveragePool",
-        "_avgpool",
-        x,
-        [
-            onnx_attr_int_list("kernel_shape", [win.height.to_i64(), win.width.to_i64()]),
-            onnx_attr_int_list("strides", [win.stride_h().to_i64(), win.effective_stride_w().to_i64()]),
-            onnx_attr_int_list("pads", [ph, pw, ph, pw]),
-            onnx_attr_int("count_include_pad", 1i64),
-        ],
-        move out,
-    )
-}
-
-priv fn onnx_emit_max_pool2d(
-    mut st: OnnxExportState,
-    x: Node,
-    win: Window,
-    pt: u64,
-    pb: u64,
-    pl: u64,
-    pr: u64,
-    move out: str,
-) {
-    onnx_emit_pool2d(
-        mut st,
-        "MaxPool",
-        "_maxpool",
-        x,
-        [
-            onnx_attr_int_list("kernel_shape", [win.height.to_i64(), win.width.to_i64()]),
-            onnx_attr_int_list("strides", [win.stride_h().to_i64(), win.effective_stride_w().to_i64()]),
-            onnx_attr_int_list("pads", [pt.to_i64(), pl.to_i64(), pb.to_i64(), pr.to_i64()]),
-            onnx_attr_int_list(
-                "dilations",
-                [win.effective_dilation_h().to_i64(), win.effective_dilation_w().to_i64()],
-            ),
-        ],
-        move out,
-    )
+    let _ = onnx_emit_transpose(mut st, pool_out, ONNX_TO_CHANNELS_LAST[1][..4], move out)
 }
 
 priv fn onnx_emit_dropout(
@@ -1577,147 +1258,6 @@ priv fn onnx_emit_rand_uniform(
         }
     }
     onnx_push_op(mut st, "RandomUniform", [], move attrs, move out)
-}
-
-// Standalone Unfold decomposition using opset 18 Pad + 2-axis Gather + Reshape + Transpose.
-priv fn onnx_emit_unfold(
-    mut st: OnnxExportState,
-    g: Graph,
-    x: Node,
-    win: Window,
-    out_shape: [u64],
-    move out: str,
-) {
-    let xn = onnx_as_float(mut st, x)
-    let xs = g.steps[x.slot].shape.view_of()
-    let n = xs[0]
-    let w = xs[2]
-    let c = xs[3]
-    let oh = out_shape[1]
-    let ow = out_shape[2]
-    let kh = win.height
-    let kw = win.width
-    let sh = win.stride_h()
-    let sw = win.effective_stride_w()
-    let ph = win.padding_h()
-    let pw = win.effective_padding_w()
-    let dh = win.effective_dilation_h()
-    let dw = win.effective_dilation_w()
-    let wp = w + 2 * pw
-
-    let cur = if ph > 0 || pw > 0 {
-        let pads_c = onnx_emit_const_i64(
-            mut st,
-            [8i64],
-            [0i64, ph.to_i64(), pw.to_i64(), 0i64, 0i64, ph.to_i64(), pw.to_i64(), 0i64],
-        )
-        let zero_c = onnx_emit_const_f32(mut st, [], [0.0])
-        onnx_push_fresh(
-            mut st, "_unf_pad", "Pad", [xn, pads_c, zero_c], [onnx_attr_string("mode", "constant")],
-        )
-    } else {
-        xn
-    }
-
-    let r1 = onnx_emit_unfold_axis(
-        mut st, cur, oh, kh, sh, dh, 1i64,
-        [n.to_i64(), oh.to_i64(), kh.to_i64(), wp.to_i64(), c.to_i64()], "_unf_gy", "_unf_ry",
-    )
-    let r2 = onnx_emit_unfold_axis(
-        mut st, r1, ow, kw, sw, dw, 3i64,
-        [n.to_i64(), oh.to_i64(), kh.to_i64(), ow.to_i64(), kw.to_i64(), c.to_i64()],
-        "_unf_gx", "_unf_rx",
-    )
-    let _ = onnx_emit_transpose(mut st, r2, [0i64, 1i64, 3i64, 2i64, 4i64, 5i64], move out)
-}
-
-// Standalone Fold decomposition using opset 18 Transpose + Reshape + ScatterElements(add) + Slice.
-priv fn onnx_emit_fold(
-    mut st: OnnxExportState,
-    g: Graph,
-    patches: Node,
-    win: Window,
-    out_shape: [u64],
-    move out: str,
-) {
-    let pn = onnx_as_float(mut st, patches)
-    let ps = g.steps[patches.slot].shape.view_of()
-    let n = out_shape[0]
-    let h = out_shape[1]
-    let w = out_shape[2]
-    let c = out_shape[3]
-    let oh = ps[1]
-    let ow = ps[2]
-    let kh = win.height
-    let kw = win.width
-    let sh = win.stride_h()
-    let sw = win.effective_stride_w()
-    let ph = win.padding_h()
-    let pw = win.effective_padding_w()
-    let dh = win.effective_dilation_h()
-    let dw = win.effective_dilation_w()
-    let hp = h + 2 * ph
-    let wp = w + 2 * pw
-    let yh = oh * kh
-    let xw = ow * kw
-
-    let t1 = onnx_emit_transpose(
-        mut st, pn, [0i64, 1i64, 3i64, 2i64, 4i64, 5i64], onnx_fresh_name(mut st, "_fld_t"),
-    )
-    let r1 = onnx_emit_reshape_i64(
-        mut st, t1, [n.to_i64(), yh.to_i64(), xw.to_i64(), c.to_i64()], onnx_fresh_name(mut st, "_fld_r"),
-    )
-    let zero_c = onnx_emit_const_f32(mut st, [1], [0.0])
-
-    let zeros_w = onnx_emit_expand_i64(
-        mut st,
-        zero_c,
-        [n.to_i64(), yh.to_i64(), wp.to_i64(), c.to_i64()],
-        onnx_fresh_name(mut st, "_fld_zw"),
-    )
-    let x_idx = onnx_window_indices(ow, kw, sw, dw)
-    let x_idx_c = onnx_emit_const_i64(mut st, [1i64, 1i64, xw.to_i64(), 1i64], x_idx)
-    let x_idx_exp = onnx_emit_expand_i64(
-        mut st,
-        x_idx_c,
-        [n.to_i64(), yh.to_i64(), xw.to_i64(), c.to_i64()],
-        onnx_fresh_name(mut st, "_fld_xie"),
-    )
-    let s1 = onnx_push_fresh(
-        mut st,
-        "_fld_sx",
-        "ScatterElements",
-        [zeros_w, x_idx_exp, r1],
-        [onnx_attr_int("axis", 2i64), onnx_attr_string("reduction", "add")],
-    )
-
-    let zeros_h = onnx_emit_expand_i64(
-        mut st,
-        zero_c,
-        [n.to_i64(), hp.to_i64(), wp.to_i64(), c.to_i64()],
-        onnx_fresh_name(mut st, "_fld_zh"),
-    )
-    let y_idx = onnx_window_indices(oh, kh, sh, dh)
-    let y_idx_c = onnx_emit_const_i64(mut st, [1i64, yh.to_i64(), 1i64, 1i64], y_idx)
-    let y_idx_exp = onnx_emit_expand_i64(
-        mut st,
-        y_idx_c,
-        [n.to_i64(), yh.to_i64(), wp.to_i64(), c.to_i64()],
-        onnx_fresh_name(mut st, "_fld_yie"),
-    )
-    let sc_y_attrs: Vec<OnnxAttr> = [onnx_attr_int("axis", 1i64), onnx_attr_string("reduction", "add")]
-    if ph == 0 && pw == 0 {
-        onnx_push_op(mut st, "ScatterElements", [zeros_h, y_idx_exp, s1], move sc_y_attrs, move out)
-    } else {
-        let s2 = onnx_push_fresh(
-            mut st, "_fld_sy", "ScatterElements", [zeros_h, y_idx_exp, s1], move sc_y_attrs,
-        )
-        let starts_c = onnx_emit_const_i64(mut st, [2i64], [ph.to_i64(), pw.to_i64()])
-        let ends_c = onnx_emit_const_i64(mut st, [2i64], [(ph + h).to_i64(), (pw + w).to_i64()])
-        let axes_c = onnx_emit_const_i64(mut st, [2i64], [1i64, 2i64])
-        let steps_c = onnx_emit_const_i64(mut st, [2i64], [1i64, 1i64])
-        onnx_push_op(mut st, "Slice", [s2, starts_c, ends_c, axes_c, steps_c], [], move out)
-    }
 }
 
 priv fn onnx_match_gemm(
