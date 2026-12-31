@@ -95,7 +95,8 @@ only appear in one engine.
   stack frame** and **0 register spills**.
 - **`make test-cuda`**, **`make test-metal`**, **`make test-rocm`**, **`make test-vulkan`**:
   build the target native library and execute `demo.parity.main` (plus `vulkan-v4-test`
-  on Vulkan) on real GPU hardware, exiting non-zero if no compatible device is found.
+  on Vulkan, and `abi-v4-test` and `ipc-process-test` on Metal) on real GPU hardware,
+  exiting non-zero if no compatible device is found.
 
 ## What CI does not prove
 

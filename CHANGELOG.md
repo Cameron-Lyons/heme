@@ -77,6 +77,13 @@ releases may introduce breaking changes).
   carried in the handle. Handles are 64 bytes instead of 16 and are not
   interchangeable with those of earlier builds. Unlike an `IOSurface`, exported
   memory stays allocated until reboot if its process crashes or is killed.
+- Metal eager operations write the output buffer's own dtype. They used the math
+  mode as the dtype, so any output other than `f32` held wrong data. They now also
+  reject a spec that does not match its buffers, like the other backends.
+- Metal DLPack exports keep their memory alive after the buffer is freed, imports
+  release the capsule they consume, and a shape that does not match the buffer is
+  rejected. Exporting a buffer while another thread first shares it over IPC no
+  longer crashes.
 - The Python package finds the library that `make c-bindings` builds on macOS
   without setting `HEME_C_LIB`.
 

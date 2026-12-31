@@ -452,4 +452,4 @@ probed and opened through `cuda/hal.blood` (`DeviceKind.{Cuda, Rocm, Metal, Vulk
 - `make test-cuda`, `make test-metal`, `make test-rocm`, and `make test-vulkan`
   build the target native library and run the [CPU–GPU parity suite](https://github.com/Cameron-Lyons/heme/blob/main/examples/parity.blood) on real hardware
   (with `make test-vulkan` also running `vulkan-v4-test` directly against
-  `build/libheme_reference.so`).
+  `build/libheme_reference.so`, and `make test-metal` running `abi-v4-test`).

@@ -19,7 +19,12 @@ using heme_test::load_api;
 using heme_test::test_collectives_local_and_multirank;
 using heme_test::test_trailing_abi_extensions;
 
-void test_device_discovery_and_large_gemm(const HemeApi *api) {
+// Metal stores F64 but computes it in 32-bit floats, so there it only matches to F32 precision.
+void close_f64(double got, double expected, double tol, bool exact) {
+    assert(std::fabs(got - expected) < (exact ? tol : 1e-5 * std::fabs(expected)));
+}
+
+void test_device_discovery_and_large_gemm(const HemeApi *api, bool exact_f64) {
     int32_t count = 0;
     assert(api->device_count(&count) == HE_OK && count >= 1);
     HemeDeviceInfo info{};
@@ -74,7 +79,7 @@ void test_device_discovery_and_large_gemm(const HemeApi *api) {
     assert(api->forward(ctx, 3) == HE_OK);
     std::vector<double> dout(DM * DN);
     assert(api->read_bytes(ctx, 2, reinterpret_cast<uint8_t *>(dout.data()), dout.size() * sizeof(double)) == HE_OK);
-    for (size_t i = 0; i < dout.size(); ++i) assert(std::fabs(dout[i] - dref[i]) < 1e-11);
+    for (size_t i = 0; i < dout.size(); ++i) close_f64(dout[i], dref[i], 1e-11, exact_f64);
     api->close(ctx);
 }
 
@@ -495,7 +500,7 @@ void test_dtype_validation_rejections(const HemeApi *api) {
     api->close(ctx);
 }
 
-void test_exact_f64_and_integer_dtypes(const HemeApi *api) {
+void test_exact_f64_and_integer_dtypes(const HemeApi *api, bool exact_f64) {
     // 1. Exact I64 arithmetic beyond 2^53 (would lose low bits if truncated through f32/f64).
     {
         void *ctx = nullptr;
@@ -559,8 +564,8 @@ void test_exact_f64_and_integer_dtypes(const HemeApi *api) {
         assert(api->read_bytes(ctx, 2, reinterpret_cast<uint8_t *>(uout), sizeof(uout)) == HE_OK);
         assert(api->read_bytes(ctx, 5, reinterpret_cast<uint8_t *>(dout), sizeof(dout)) == HE_OK);
         assert(uout[0] == ua[0] + ub[0] && uout[1] == 300ULL);
-        assert(std::fabs((dout[0] - 1.0) - 1e-12) < 1e-15);
-        assert(std::fabs(dout[1] - 3e-12) < 1e-15);
+        close_f64(dout[0], 1.0 + 1e-12, 1e-15, exact_f64);
+        close_f64(dout[1], 3e-12, 1e-15, exact_f64);
         api->close(ctx);
     }
 
@@ -568,7 +573,9 @@ void test_exact_f64_and_integer_dtypes(const HemeApi *api) {
     {
         void *c0 = nullptr, *c1 = nullptr;
         assert(api->open(0, 4, &c0) == HE_OK);
-        assert(api->open(1, 4, &c1) == HE_OK);
+        int32_t devices = 0;
+        assert(api->device_count(&devices) == HE_OK);
+        assert(api->open(devices > 1 ? 1 : 0, 4, &c1) == HE_OK);
         auto setup = [&](void *c, double w_init) {
             HemeSpec sw{}; sw.op = HE_LEAF; sw.count = 1; sw.dtype = HE_DTYPE_F64;
             HemeSpec slr{}; slr.op = HE_LEAF; slr.count = 1; slr.dtype = HE_DTYPE_F64;
@@ -657,15 +664,19 @@ int main(int argc, char **argv) {
     assert(api->device_info(0, &info) == HE_OK);
     if (std::strstr(path, "heme_cpu")) assert(info.kind == HE_KIND_CPU);
     if (std::strstr(path, "heme_reference")) assert(info.kind == HE_KIND_REFERENCE);
-    test_device_discovery_and_large_gemm(api);
+    const bool exact_f64 = info.kind != HE_KIND_METAL;
+    test_device_discovery_and_large_gemm(api, exact_f64);
     test_native_storage_and_cast(api);
     test_qmatmul(api);
     test_conv3d_moe_paged_attn_custom(api);
     test_collectives_local_and_multirank(api, info.kind != HE_KIND_REFERENCE);
     test_dtype_validation_rejections(api);
-    test_exact_f64_and_integer_dtypes(api);
+    test_exact_f64_and_integer_dtypes(api, exact_f64);
     test_flash_attn_varlen(api);
-    test_trailing_abi_extensions(api, (info.kind == HE_KIND_CPU || info.kind == HE_KIND_REFERENCE) ? kDLCPU : -1);
+    int32_t dl_device_type = -1;
+    if (info.kind == HE_KIND_CPU || info.kind == HE_KIND_REFERENCE) dl_device_type = kDLCPU;
+    if (info.kind == HE_KIND_METAL) dl_device_type = kDLMetal;
+    test_trailing_abi_extensions(api, dl_device_type);
     close_lib(lib);
     std::puts("Passed ABI v4 backend parity, GEMM, typed storage, custom op, collectives, exact dtypes, varlen attn, and trailing extension tests.");
     return 0;

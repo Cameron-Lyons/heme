@@ -416,6 +416,47 @@ inline void test_trailing_abi_extensions(const HemeApi *api, int32_t expected_dl
         assert(api->buf_read(bc, reinterpret_cast<uint8_t *>(vc), sizeof(vc)) == HE_OK);
         for (int i = 0; i < 4; ++i) close(vc[i], va[i] * 2.0f);
 
+        // The output buffer sets the result dtype; the last argument is only the math mode.
+        void *half = nullptr;
+        assert(api->buf_alloc(0, 4, HE_DTYPE_F16, &half) == HE_OK);
+        HemeSpec cast_spec{};
+        cast_spec.op = HE_CAST; cast_spec.a = 0; cast_spec.count = 4;
+        const uint16_t half_bits[4] = {0x3C00, 0x4000, 0x4200, 0x4400}; // 1, 2, 3, 4
+        for (const uint32_t mode : {HE_MATH_PEDANTIC_F32, HE_MATH_FP16}) {
+            const uint16_t zeros16[4] = {0, 0, 0, 0};
+            assert(api->buf_write(half, reinterpret_cast<const uint8_t *>(zeros16), sizeof(zeros16)) == HE_OK);
+            assert(api->exec_eager_op(0, &cast_spec, &ba, 1, half, mode) == HE_OK);
+            uint16_t bits[4]{};
+            assert(api->buf_read(half, reinterpret_cast<uint8_t *>(bits), sizeof(bits)) == HE_OK);
+            for (int i = 0; i < 4; ++i) assert(bits[i] == half_bits[i]);
+        }
+        assert(api->exec_eager_op(0, &cast_spec, &half, 1, bb, HE_MATH_PEDANTIC_F32) == HE_OK);
+        float back[4]{};
+        assert(api->buf_read(bb, reinterpret_cast<uint8_t *>(back), sizeof(back)) == HE_OK);
+        for (int i = 0; i < 4; ++i) close(back[i], va[i]);
+        api->buf_free(half);
+
+        // Operand slots come from the spec, and specs that do not fit the buffers are rejected.
+        HemeSpec sub_spec{};
+        sub_spec.op = HE_SUB; sub_spec.a = 1; sub_spec.b = 0; sub_spec.count = 4;
+        void *swapped[2] = {ba, bc};
+        void *diff = nullptr;
+        assert(api->buf_alloc(0, 4, HE_DTYPE_F32, &diff) == HE_OK);
+        assert(api->exec_eager_op(0, &sub_spec, swapped, 2, diff, HE_MATH_PEDANTIC_F32) == HE_OK);
+        float vd[4]{};
+        assert(api->buf_read(diff, reinterpret_cast<uint8_t *>(vd), sizeof(vd)) == HE_OK);
+        for (int i = 0; i < 4; ++i) close(vd[i], va[i]);
+        HemeSpec bad_spec = sub_spec;
+        bad_spec.a = 2; // only two inputs
+        assert(api->exec_eager_op(0, &bad_spec, swapped, 2, diff, HE_MATH_PEDANTIC_F32) == HE_INVALID);
+        void *too_many[4] = {ba, bb, ba, bb};
+        assert(api->exec_eager_op(0, &add_spec, too_many, 4, diff, HE_MATH_PEDANTIC_F32) == HE_INVALID);
+        void *small = nullptr;
+        assert(api->buf_alloc(0, 2, HE_DTYPE_F32, &small) == HE_OK);
+        assert(api->exec_eager_op(0, &add_spec, ins, 2, small, HE_MATH_PEDANTIC_F32) == HE_INVALID);
+        api->buf_free(small);
+        api->buf_free(diff);
+
         void *s1 = nullptr, *s2 = nullptr;
         assert(api->open(0, 2, &s1) == HE_OK);
         assert(api->open(0, 2, &s2) == HE_OK);
@@ -473,7 +514,9 @@ inline void test_trailing_abi_extensions(const HemeApi *api, int32_t expected_dl
         for (int i = 0; i < 4; ++i) assert(vals_read[i] == vals2[i]);
 
         const int64_t shape[2] = {2, 2};
+        const int64_t wrong_shape[2] = {2, 3};
         void *capsule = nullptr;
+        assert(api->dlpack_export(buf, wrong_shape, 2, &capsule) == HE_INVALID && capsule == nullptr);
         assert(api->dlpack_export(buf, shape, 2, &capsule) == HE_OK && capsule != nullptr);
         auto *mt = static_cast<DLManagedTensor *>(capsule);
         assert(mt->dl_tensor.ndim == 2 && mt->dl_tensor.shape[0] == 2 && mt->dl_tensor.shape[1] == 2);
@@ -493,6 +536,29 @@ inline void test_trailing_abi_extensions(const HemeApi *api, int32_t expected_dl
         assert(api->buf_read(imported, reinterpret_cast<uint8_t *>(imp_vals), sizeof(imp_vals)) == HE_OK);
         for (int i = 0; i < 4; ++i) assert(imp_vals[i] == vals2[i]);
         api->buf_free(imported);
+
+        // An imported capsule is released exactly once, by the time its buffer is freed.
+        float host[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        int64_t host_shape[1] = {4};
+        int released = 0;
+        DLManagedTensor cpu_capsule{};
+        cpu_capsule.dl_tensor.data = host;
+        cpu_capsule.dl_tensor.device = DLDevice{kDLCPU, 0};
+        cpu_capsule.dl_tensor.ndim = 1;
+        cpu_capsule.dl_tensor.dtype = DLDataType{kDLFloat, 32, 1};
+        cpu_capsule.dl_tensor.shape = host_shape;
+        cpu_capsule.manager_ctx = &released;
+        cpu_capsule.deleter = [](DLManagedTensor *self) { ++*static_cast<int *>(self->manager_ctx); };
+        // Backends without host import refuse it and leave the capsule with the caller.
+        const int rc = api->dlpack_import(0, &cpu_capsule, &imported, &imp_count, &imp_dtype);
+        assert(rc == HE_OK || rc == HE_UNSUPPORTED);
+        if (rc == HE_OK) {
+            float got[4]{};
+            assert(api->buf_read(imported, reinterpret_cast<uint8_t *>(got), sizeof(got)) == HE_OK);
+            for (int i = 0; i < 4; ++i) close(got[i], host[i]);
+            api->buf_free(imported);
+        }
+        assert(released == (rc == HE_OK ? 1 : 0));
     }
 }
 

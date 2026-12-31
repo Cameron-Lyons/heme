@@ -332,7 +332,8 @@ test-kernels: build/kernel-test
 test-cuda: cuda
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_cuda.so
 
-test-metal: metal build/ipc-process-test
+test-metal: metal build/abi-v4-test build/ipc-process-test
+	./build/abi-v4-test ./build/libheme_metal.dylib
 	./build/ipc-process-test ./build/libheme_metal.dylib
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_metal.dylib
 

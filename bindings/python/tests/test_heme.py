@@ -198,7 +198,8 @@ class HemePythonBindingsTest(unittest.TestCase):
         src = heme.Tensor.from_list(self.backend, [[1.25, -2.5], [3.75, 8.0]], heme.DType.F32)
         try:
             dev_type, dev_id = src.__dlpack_device__()
-            self.assertEqual(dev_type, int(heme.DLDeviceType.CPU))
+            on_metal = self.backend.device_info(0).kind == heme.DeviceKind.METAL
+            self.assertEqual(dev_type, int(heme.DLDeviceType.METAL if on_metal else heme.DLDeviceType.CPU))
             self.assertEqual(dev_id, 0)
 
             # Tensor -> DLPack -> Tensor round-trip.

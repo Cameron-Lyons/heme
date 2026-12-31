@@ -7422,41 +7422,39 @@ struct Metal {
     }
 
     static int exec_eager_op(int32_t dev, const HemeSpec *spec,
-                             void *const *inputs, size_t num_inputs,
-                             void *output, uint32_t out_dtype) {
-        if (!spec || !output || !is_valid_dtype(out_dtype)) return HE_INVALID;
+                             void *const *in_bufs, size_t in_count,
+                             void *out_buf, uint32_t eager_math_mode) {
+        if (!spec || !out_buf || in_count > 3) return HE_INVALID;
         std::lock_guard<std::mutex> lk(eager_exec_mutex());
+        auto *ob = static_cast<MetalDeviceBuf *>(out_buf);
+        if (ob->device != dev) return HE_INVALID;
+        Slot slots[4]{};
+        for (size_t k = 0; k < in_count; ++k) {
+            auto *ib = static_cast<MetalDeviceBuf *>(in_bufs[k]);
+            if (!ib || ib->device != dev) return HE_INVALID;
+            HemeSpec ls{};
+            ls.op = HE_LEAF;
+            ls.count = ib->count;
+            ls.dtype = ib->dtype;
+            slots[k] = Slot{ls, static_cast<float *>(ib->contents), ib->dtype, ib->byte_size};
+        }
+        HemeSpec out_spec = *spec;
+        out_spec.dtype = ob->dtype;
+        if (!valid(out_spec, slots, in_count, 0, true, ob->dtype)) return HE_INVALID;
+        if (out_spec.count != ob->count) return HE_INVALID;
+        slots[in_count] = Slot{out_spec, static_cast<float *>(ob->contents), ob->dtype, ob->byte_size};
+
         Metal *rt = eager_runtime_for(dev);
         if (!rt) return HE_DEVICE;
-        auto *out_h = static_cast<MetalDeviceBuf *>(output);
-
-        Slot slots[4]{};
-        for (size_t k = 0; k < num_inputs && k < 3; ++k) {
-            auto *in_h = static_cast<MetalDeviceBuf *>(inputs[k]);
-            if (!in_h) return HE_INVALID;
-            slots[k].spec.op = HE_LEAF;
-            slots[k].spec.count = in_h->count;
-            slots[k].spec.dtype = in_h->dtype;
-            slots[k].dtype = in_h->dtype;
-            slots[k].byte_size = in_h->byte_size;
-            slots[k].data = static_cast<float *>(in_h->contents);
-        }
-        const uint64_t out_idx = static_cast<uint64_t>(num_inputs < 3 ? num_inputs : 3);
-        slots[out_idx].spec = *spec;
-        slots[out_idx].spec.a = (num_inputs >= 1) ? 0ULL : 0ULL;
-        slots[out_idx].spec.b = (num_inputs >= 2) ? 1ULL : 0ULL;
-        slots[out_idx].spec.c = (num_inputs >= 3) ? 2ULL : 0ULL;
-        slots[out_idx].spec.dtype = out_dtype;
-        slots[out_idx].dtype = out_dtype;
-        slots[out_idx].byte_size = out_h->byte_size;
-        slots[out_idx].data = static_cast<float *>(out_h->contents);
-
+        const HemeSessionOptions opt{eager_math_mode, 0, HE_DTYPE_F32};
+        HE_TRY(rt->set_options(&opt));
+        const uint64_t a_sl = has_a_operand(out_spec) ? out_spec.a : 0;
+        const uint64_t b_sl = has_b_operand(out_spec) ? out_spec.b : 0;
+        const uint64_t c_sl = has_c_operand(out_spec) ? out_spec.c : 0;
         @autoreleasepool {
-            HE_TRY(rt->ensure_scratch_for(slots, out_idx + 1));
+            HE_TRY(rt->ensure_scratch_for(slots, in_count + 1));
             CompiledMetalPlan plan;
-            HE_TRY(rt->emit_slot(plan, slots, out_idx,
-                                 slots[out_idx].spec.a, slots[out_idx].spec.b, slots[out_idx].spec.c,
-                                 false, false));
+            HE_TRY(rt->emit_slot(plan, slots, in_count, a_sl, b_sl, c_sl));
             HE_TRY(rt->run_plan(plan));
             return rt->sync();
         }
@@ -7476,84 +7474,36 @@ struct Metal {
         return HE_OK;
     }
 
-    struct MetalDlpackCtx {
-        std::vector<int64_t> shape;
-        std::vector<int64_t> strides;
-    };
-
-    static void dlpack_deleter(DLManagedTensor *self) {
-        if (!self) return;
-        delete static_cast<MetalDlpackCtx *>(self->manager_ctx);
-        delete self;
-    }
-
     static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim, void **dl_managed_out) {
         auto *h = static_cast<MetalDeviceBuf *>(buf);
-        if (!h || !h->contents || !dl_managed_out || ndim < 0) return HE_INVALID;
-        if (ndim > 0 && !shape) return HE_INVALID;
-        DLDataType dlt{};
-        if (!heme_dtype_to_dlpack(h->dtype, dlt)) return HE_INVALID;
-        auto *ctx = new (std::nothrow) MetalDlpackCtx{};
-        if (!ctx) return HE_ALLOC;
-        ctx->shape.assign(shape, shape + ndim);
-        ctx->strides.resize(static_cast<size_t>(ndim));
-        int64_t stride = 1;
-        for (int32_t d = ndim - 1; d >= 0; --d) {
-            ctx->strides[static_cast<size_t>(d)] = stride;
-            stride *= shape[d];
-        }
-        auto *mt = new (std::nothrow) DLManagedTensor{};
-        if (!mt) { delete ctx; return HE_ALLOC; }
-        mt->dl_tensor.data = h->contents;
-        mt->dl_tensor.device = DLDevice{kDLMetal, h->device};
-        mt->dl_tensor.ndim = ndim;
-        mt->dl_tensor.dtype = dlt;
-        mt->dl_tensor.shape = ndim > 0 ? ctx->shape.data() : nullptr;
-        mt->dl_tensor.strides = ndim > 0 ? ctx->strides.data() : nullptr;
-        mt->dl_tensor.byte_offset = 0;
-        mt->manager_ctx = ctx;
-        mt->deleter = dlpack_deleter;
-        *dl_managed_out = mt;
-        return HE_OK;
+        if (!h) return HE_INVALID;
+        // The first IPC export replaces `buf` and `contents` while it holds this lock.
+        std::lock_guard<std::mutex> lk(eager_exec_mutex());
+        if (!h->buf) return HE_INVALID;
+        // The capsule holds its own reference, so the memory outlives `buf_free`.
+        return dlpack_export_box(std::make_shared<id<MTLBuffer>>(h->buf), h->contents, kDLMetal,
+                                 h->device, h->dtype, h->count, shape, ndim, true, dl_managed_out);
     }
 
     static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
                              uint64_t *count_out, uint32_t *dtype_out) {
-        if (!dl_managed || !buf_out || !count_out || !dtype_out) return HE_INVALID;
         auto *mt = static_cast<DLManagedTensor *>(dl_managed);
+        if (!mt) return HE_INVALID;
         const DLTensor &t = mt->dl_tensor;
         if (t.device.device_type != kDLMetal && t.device.device_type != kDLCPU) {
-            return HE_INVALID;
+            return HE_UNSUPPORTED;
         }
-        uint32_t dt = HE_DTYPE_F32;
-        if (!dlpack_to_heme_dtype(t.dtype, dt)) return HE_INVALID;
-        if (t.ndim < 0 || (t.ndim > 0 && !t.shape)) return HE_INVALID;
-        uint64_t cnt = 1;
-        for (int32_t d = 0; d < t.ndim; ++d) {
-            if (t.shape[d] < 0) return HE_INVALID;
-            const uint64_t dim = static_cast<uint64_t>(t.shape[d]);
-            if (dim > 0 && cnt > UINT64_MAX / dim) return HE_INVALID;
-            cnt *= dim;
-        }
-        if (t.strides && t.ndim > 0) {
-            int64_t expected = 1;
-            for (int32_t d = t.ndim - 1; d >= 0; --d) {
-                if (t.shape[d] > 1 && t.strides[d] != expected) return HE_INVALID;
-                expected *= t.shape[d];
-            }
-        }
-        uint64_t bytes64 = 0;
-        if (!dtype_byte_size(dt, cnt, bytes64)) return HE_INVALID;
+        uint32_t dt = 0;
+        uint64_t count = 0, bytes = 0;
+        HE_TRY(dlpack_parse_import(mt, dt, count, bytes));
         void *nb = nullptr;
-        HE_TRY(buf_alloc(dev, cnt, dt, &nb));
-        if (bytes64 > 0) {
-            if (!t.data) { buf_free(nb); return HE_INVALID; }
-            const uint8_t *src = static_cast<const uint8_t *>(t.data) + t.byte_offset;
-            const int rc = buf_write(nb, src, static_cast<size_t>(bytes64));
-            if (rc != HE_OK) { buf_free(nb); return rc; }
-        }
+        HE_TRY(buf_alloc(dev, count, dt, &nb));
+        const int rc = buf_write(nb, static_cast<const uint8_t *>(t.data) + t.byte_offset,
+                                 static_cast<size_t>(bytes));
+        if (rc != HE_OK) { buf_free(nb); return rc; }
+        if (mt->deleter) mt->deleter(mt); // A successful import consumes the capsule.
         *buf_out = nb;
-        *count_out = cnt;
+        *count_out = count;
         *dtype_out = dt;
         return HE_OK;
     }
