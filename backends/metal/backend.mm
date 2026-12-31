@@ -7573,6 +7573,9 @@ struct Metal {
                 const size_t min_len = static_cast<size_t>(h->byte_size < 4096ULL ? 4096ULL : h->byte_size);
                 const size_t aligned_len = (min_len + 4095u) & ~size_t(4095u);
                 const size_t surf_rows = aligned_len / 4096u;
+                // ipc_import_handle looks the surface up by ID, which needs a global surface.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
                 NSDictionary *props = @{
                     (__bridge id)kIOSurfaceWidth : @(4096u),
                     (__bridge id)kIOSurfaceHeight : @(surf_rows),
@@ -7581,6 +7584,7 @@ struct Metal {
                     (__bridge id)kIOSurfaceAllocSize : @(aligned_len),
                     (__bridge id)kIOSurfaceIsGlobal : @YES,
                 };
+#pragma clang diagnostic pop
                 IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
                 if (!surf) return HE_ALLOC;
                 IOSurfaceLock(surf, 0, nullptr);
