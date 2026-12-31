@@ -209,7 +209,8 @@ _CACHED_LIB: Optional[ctypes.CDLL] = None
 def _default_lib_names() -> list[str]:
     sys_name = platform.system()
     if sys_name == "Darwin":
-        return ["libheme_c.dylib"]
+        # CMake builds a .dylib; `make c-bindings` builds a .so on every platform.
+        return ["libheme_c.dylib", "libheme_c.so"]
     if sys_name == "Windows":
         return ["heme_c.dll", "libheme_c.dll"]
     return ["libheme_c.so"]
@@ -290,26 +291,28 @@ def _configure_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+def _default_candidates() -> list[str]:
+    """Paths tried in order when no library is named; bare names use the system search path last."""
+    candidates: list[str] = []
+    env_path = os.environ.get("HEME_C_LIB")
+    if env_path:
+        candidates.append(env_path)
+    pkg_dir = pathlib.Path(__file__).resolve().parent
+    repo_root = pkg_dir.parent.parent.parent
+    names = _default_lib_names()
+    for directory in (pkg_dir, repo_root / "build", pathlib.Path.cwd() / "build"):
+        candidates.extend(str(directory / name) for name in names)
+    candidates.extend(names)
+    return candidates
+
+
 def load_heme_c_library(path: Optional[str | os.PathLike[str]] = None) -> ctypes.CDLL:
     """Loads and configures `libheme_c.{so,dylib,dll}`."""
     global _CACHED_LIB
     if path is None and _CACHED_LIB is not None:
         return _CACHED_LIB
 
-    candidates: list[str] = []
-    if path is not None:
-        candidates.append(str(path))
-    else:
-        env_path = os.environ.get("HEME_C_LIB")
-        if env_path:
-            candidates.append(env_path)
-        pkg_dir = pathlib.Path(__file__).resolve().parent
-        repo_root = pkg_dir.parent.parent.parent
-        for name in _default_lib_names():
-            candidates.append(str(pkg_dir / name))
-            candidates.append(str(repo_root / "build" / name))
-            candidates.append(str(pathlib.Path.cwd() / "build" / name))
-            candidates.append(name)
+    candidates = [str(path)] if path is not None else _default_candidates()
 
     last_err: Optional[OSError] = None
     for cand in candidates:

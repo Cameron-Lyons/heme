@@ -9,6 +9,7 @@ import pathlib
 import struct
 import sys
 import unittest
+from unittest import mock
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 _PY_PKG_ROOT = _THIS_DIR.parent
@@ -41,6 +42,25 @@ class _MockNumpyArray:
             "data": self._buf,
             "version": 3,
         }
+
+
+class LibraryLookupTest(unittest.TestCase):
+    def _candidates(self, system: str, env: dict[str, str]) -> list[str]:
+        with mock.patch("platform.system", return_value=system), mock.patch.dict(os.environ, env):
+            if "HEME_C_LIB" not in env:
+                os.environ.pop("HEME_C_LIB", None)
+            return heme._ffi._default_candidates()
+
+    def test_finds_library_built_by_make_on_each_platform(self) -> None:
+        built_by_make = str(_REPO_ROOT / "build" / "libheme_c.so")
+        for system in ("Darwin", "Linux"):
+            with self.subTest(system=system):
+                found = self._candidates(system, {})
+                self.assertIn(built_by_make, found)
+                self.assertLess(found.index(built_by_make), found.index("libheme_c.so"))
+
+    def test_env_override_is_tried_first(self) -> None:
+        self.assertEqual(self._candidates("Darwin", {"HEME_C_LIB": "/x/custom.dylib"})[0], "/x/custom.dylib")
 
 
 class HemePythonBindingsTest(unittest.TestCase):

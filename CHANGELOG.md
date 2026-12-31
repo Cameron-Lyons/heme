@@ -71,6 +71,8 @@ releases may introduce breaking changes).
 - Fixed a crash at process exit on the CPU and Vulkan backends when pinned host
   buffers were still live, and made `host_alloc_pinned` return `HE_ALLOC`
   instead of a 64-byte buffer when rounding `byte_len` would overflow.
+- The Python package finds the library that `make c-bindings` builds on macOS
+  without setting `HEME_C_LIB`.
 
 ### Changed
 
