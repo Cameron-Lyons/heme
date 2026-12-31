@@ -95,7 +95,8 @@ CORE_HEADERS := \
 	$(BACKEND_COMMON)/host_comm.hpp \
 	$(BACKEND_COMMON)/math.hpp \
 	$(BACKEND_COMMON)/patterns.hpp \
-	$(BACKEND_COMMON)/pool.hpp
+	$(BACKEND_COMMON)/pool.hpp \
+	$(BACKEND_COMMON)/shm_region.hpp
 
 CUDA_KERNEL_HEADERS := \
 	$(CUDA_BACKEND)/kernels.cuh \
@@ -169,7 +170,7 @@ help:
 	@printf '  docs             Install and build the VitePress documentation site in docs/\n'
 	@printf '  cuda             Build build/libheme_cuda.so (CUDA_ARCH=%s, USE_NCCL=%s)\n' '$(CUDA_ARCH)' '$(USE_NCCL)'
 	@printf '  cuda-toolkit     Install CUDA 13 compiler/cuBLAS wheels into %s\n' '$(CUDA_CACHE)'
-	@printf '  metal            Build build/libheme_metal.dylib (macOS Apple Metal + MPS + IOSurface)\n'
+	@printf '  metal            Build build/libheme_metal.dylib (macOS Apple Metal + MPS)\n'
 	@printf '  rocm             Build build/libheme_rocm.so (AMD ROCm HIP + rocBLAS, USE_RCCL=%s, USE_HIPBLASLT=%s)\n' '$(USE_RCCL)' '$(USE_HIPBLASLT)'
 	@printf '  vulkan           Build build/libheme_vulkan.so (Vulkan 1.1 compute)\n'
 	@printf '  cpu              Build build/libheme_cpu.so (multi-threaded SIMD CPU HAL, USE_CBLAS=%s)\n' '$(USE_CBLAS)'
@@ -243,7 +244,7 @@ build/metal_kernels.inc: $(METAL_BACKEND)/kernels.metal scripts/embed_metal.py |
 build/libheme_metal.dylib: $(METAL_BACKEND)/backend.mm build/metal_kernels.inc $(CORE_HEADERS) | build
 	clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -shared -fPIC \
 		-I build $< -framework Metal -framework MetalPerformanceShaders \
-		-framework Foundation -framework IOSurface -o $@
+		-framework Foundation -o $@
 
 build/libheme_rocm.so: $(ROCM_BACKEND)/backend.hip $(wildcard $(ROCM_BACKEND)/v41_kernels.hpp $(ROCM_BACKEND)/v41_hipblaslt.hpp) $(CORE_HEADERS) | build
 	@test -n "$(HIPCC)" || { echo 'Install ROCm (hipcc + rocBLAS) first.'; exit 1; }
@@ -305,19 +306,24 @@ build/gemm-test: $(BACKEND_TESTS)/gemm.cpp $(CUDA_BACKEND)/gemm.hpp $(BACKEND_CO
 build/abi-v4-test: $(BACKEND_TESTS)/abi_v4.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
 
+build/ipc-process-test: $(BACKEND_TESTS)/ipc_process.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl $(RT_LIB) -o $@
+
 build/vulkan-v4-test: $(BACKEND_TESTS)/vulkan_v4.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
 
 build/kernel-test: $(BACKEND_TESTS)/kernels.cpp $(CUDA_KERNEL_HEADERS) $(CORE_HEADERS) | build
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -pthread $< -o $@
 
-test-native: build/libheme_reference.so build/gemm-test build/abi-v4-test
+test-native: build/libheme_reference.so build/gemm-test build/abi-v4-test build/ipc-process-test
 	./build/gemm-test
 	./build/abi-v4-test
+	./build/ipc-process-test
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_reference.so
 
-test-cpu: cpu build/abi-v4-test
+test-cpu: cpu build/abi-v4-test build/ipc-process-test
 	./build/abi-v4-test ./build/libheme_cpu.so
+	./build/ipc-process-test ./build/libheme_cpu.so
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_cpu.so
 
 test-kernels: build/kernel-test
@@ -326,7 +332,8 @@ test-kernels: build/kernel-test
 test-cuda: cuda
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_cuda.so
 
-test-metal: metal
+test-metal: metal build/ipc-process-test
+	./build/ipc-process-test ./build/libheme_metal.dylib
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_metal.dylib
 
 test-rocm: rocm

@@ -242,7 +242,6 @@ if(HEME_BUILD_METAL AND APPLE)
         "-framework Metal"
         "-framework MetalPerformanceShaders"
         "-framework Foundation"
-        "-framework IOSurface"
     )
 endif()
 
@@ -256,6 +255,22 @@ if(HEME_BUILD_TESTS)
     )
     heme_apply_warnings(gemm_test)
     add_test(NAME gemm_test COMMAND gemm_test)
+
+    if(UNIX)
+        add_executable(ipc_process_test backends/tests/ipc_process.cpp)
+        target_link_libraries(ipc_process_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+        if(NOT APPLE)
+            target_link_libraries(ipc_process_test PRIVATE rt)
+        endif()
+        heme_apply_warnings(ipc_process_test)
+        add_test(NAME ipc_process_region COMMAND ipc_process_test)
+        if(TARGET heme_cpu)
+            add_test(NAME ipc_process_cpu COMMAND ipc_process_test $<TARGET_FILE:heme_cpu>)
+        endif()
+        if(TARGET heme_metal)
+            add_test(NAME ipc_process_metal COMMAND ipc_process_test $<TARGET_FILE:heme_metal>)
+        endif()
+    endif()
 
     if(HEME_BUILD_REFERENCE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_abi_v4.cpp")
         add_executable(fuzz_abi_v4 fuzz/fuzz_abi_v4.cpp)

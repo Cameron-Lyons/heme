@@ -12,7 +12,6 @@
 //     LayerNorm/RMSNorm/Softmax, SwiGLU/Residual+Norm fusions, and Metal 3 Tier-2
 //     `gpuAddress` multi-tensor Adam/AdamW/SGD & whole-graph MLP2 trainer
 #import <Foundation/Foundation.h>
-#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
@@ -20,6 +19,7 @@
 #include "../common/engine.hpp"
 #include "../common/host_comm.hpp"
 #include "../common/patterns.hpp"
+#include "../common/shm_region.hpp"
 #include "metal_kernels.inc"
 
 #include <algorithm>
@@ -155,9 +155,7 @@ struct MetalDeviceBuf {
     uint64_t count = 0;
     uint32_t dtype = HE_DTYPE_F32;
     uint64_t byte_size = 0;
-    IOSurfaceRef iosurface = nullptr;
-    uint32_t iosurface_id = 0;
-    bool owns_storage = true;
+    std::shared_ptr<ShmRegion> shm; // backs `buf` once the buffer is shared across processes
 };
 
 struct MetalDeviceBufRegistry {
@@ -179,6 +177,12 @@ struct MetalDeviceBufRegistry {
         for (auto it = entries.begin(); it != entries.end(); ++it) {
             if (*it == b) { entries.erase(it); return; }
         }
+    }
+
+    void rebind(MetalDeviceBuf *b, id<MTLBuffer> buf, void *contents) {
+        std::lock_guard<std::mutex> lk(mu);
+        b->buf = buf;
+        b->contents = contents;
     }
 
     bool resolve(const void *ptr, id<MTLBuffer> __strong &out_buf, NSUInteger &out_off) {
@@ -211,11 +215,12 @@ struct MetalEvent {
 };
 
 struct MetalIpcPayload {
-    uint32_t magic;
-    uint32_t surface_id;
+    char magic[8];
     uint64_t byte_size;
+    char shm_name[ShmRegion::kNameBytes];
 };
-constexpr uint32_t kMetalIpcMagic = 0x484D544Cu; // 'HMTL'
+static_assert(sizeof(MetalIpcPayload) <= HEME_IPC_HANDLE_SIZE, "Metal IPC payload must fit the ABI handle");
+constexpr char kMetalIpcMagic[8] = {'H', 'E', 'M', 'T', 'L', 'S', 'H', 'M'};
 
 struct GemmParams {
     uint32_t M;
@@ -7304,7 +7309,7 @@ struct Metal {
         return HE_OK;
     }
 
-    // --- ABI v4.1 Persistent Device Buffers, Eager Dispatch, DLPack & IOSurface IPC ---
+    // --- ABI v4.1 Persistent Device Buffers, Eager Dispatch, DLPack & Shared-Memory IPC ---
 
     static Metal *eager_runtime_for(int32_t dev) {
         static std::mutex mu;
@@ -7344,7 +7349,6 @@ struct Metal {
             h->count = count;
             h->dtype = dtype;
             h->byte_size = bytes;
-            h->owns_storage = true;
             MetalDeviceBufRegistry::instance().add(h);
             *buf_out = h;
             return HE_OK;
@@ -7356,12 +7360,8 @@ struct Metal {
         @autoreleasepool {
             auto *h = static_cast<MetalDeviceBuf *>(buf);
             MetalDeviceBufRegistry::instance().remove(h);
-            h->buf = nil;
-            if (h->iosurface) {
-                IOSurfaceUnlock(h->iosurface, 0, nullptr);
-                CFRelease(h->iosurface);
-                h->iosurface = nullptr;
-            }
+            // A cached plan can keep the MTLBuffer, and so the mapping, alive for longer.
+            if (h->shm) h->shm->revoke();
             delete h;
         }
     }
@@ -7558,114 +7558,70 @@ struct Metal {
         return HE_OK;
     }
 
+    // Wraps `region` without copying. The buffer keeps the mapping alive until Metal releases it.
+    static id<MTLBuffer> shm_buffer(id<MTLDevice> d, const std::shared_ptr<ShmRegion> &region) {
+        const std::shared_ptr<ShmRegion> keep = region;
+        return [d newBufferWithBytesNoCopy:region->data()
+                                    length:region->size()
+                                   options:MTLResourceStorageModeShared
+                               deallocator:^(void *, NSUInteger) { (void)keep; }];
+    }
+
+    // The first export moves the buffer into shared memory; later exports reuse it.
     static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
         auto *h = static_cast<MetalDeviceBuf *>(buf);
-        if (!h || !handle_out || !len_inout) return HE_INVALID;
-        if (*len_inout < sizeof(MetalIpcPayload)) {
-            *len_inout = sizeof(MetalIpcPayload);
-            return HE_INVALID;
-        }
+        if (*len_inout < HEME_IPC_HANDLE_SIZE) return HE_INVALID;
+        // Eager ops hold this lock while they use `contents`, which the first export replaces.
+        std::lock_guard<std::mutex> lk(eager_exec_mutex());
         @autoreleasepool {
-            if (!h->iosurface) {
+            // An imported buffer cannot be passed on once its exporter has freed it.
+            if (h->shm && !h->shm->reachable()) return HE_INVALID;
+            if (!h->shm) {
                 NSArray<id<MTLDevice>> *devs = enumerate_metal_devices();
                 if (h->device < 0 || static_cast<NSUInteger>(h->device) >= devs.count) return HE_DEVICE;
-                id<MTLDevice> d = devs[static_cast<NSUInteger>(h->device)];
-                const size_t min_len = static_cast<size_t>(h->byte_size < 4096ULL ? 4096ULL : h->byte_size);
-                const size_t aligned_len = (min_len + 4095u) & ~size_t(4095u);
-                const size_t surf_rows = aligned_len / 4096u;
-                // ipc_import_handle looks the surface up by ID, which needs a global surface.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                NSDictionary *props = @{
-                    (__bridge id)kIOSurfaceWidth : @(4096u),
-                    (__bridge id)kIOSurfaceHeight : @(surf_rows),
-                    (__bridge id)kIOSurfaceBytesPerElement : @(1u),
-                    (__bridge id)kIOSurfaceBytesPerRow : @(4096u),
-                    (__bridge id)kIOSurfaceAllocSize : @(aligned_len),
-                    (__bridge id)kIOSurfaceIsGlobal : @YES,
-                };
-#pragma clang diagnostic pop
-                IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-                if (!surf) return HE_ALLOC;
-                IOSurfaceLock(surf, 0, nullptr);
-                void *base = IOSurfaceGetBaseAddress(surf);
-                if (!base) {
-                    IOSurfaceUnlock(surf, 0, nullptr);
-                    CFRelease(surf);
-                    return HE_ALLOC;
-                }
-                if (h->byte_size > 0 && h->contents) {
-                    std::memcpy(base, h->contents, static_cast<size_t>(h->byte_size));
-                }
-                id<MTLBuffer> shared_mb = [d newBufferWithBytesNoCopy:base
-                                                               length:aligned_len
-                                                              options:MTLResourceStorageModeShared
-                                                          deallocator:nil];
-                if (!shared_mb) {
-                    IOSurfaceUnlock(surf, 0, nullptr);
-                    CFRelease(surf);
-                    return HE_ALLOC;
-                }
-                h->iosurface = surf;
-                h->iosurface_id = static_cast<uint32_t>(IOSurfaceGetID(surf));
-                h->buf = shared_mb;
-                h->contents = base;
+                auto region = ShmRegion::create(static_cast<size_t>(h->buf.length));
+                if (!region) return HE_ALLOC;
+                std::memcpy(region->data(), h->contents, static_cast<size_t>(h->byte_size));
+                id<MTLBuffer> shared_mb = shm_buffer(devs[static_cast<NSUInteger>(h->device)], region);
+                if (!shared_mb) return HE_ALLOC;
+                MetalDeviceBufRegistry::instance().rebind(h, shared_mb, region->data());
+                h->shm = std::move(region);
             }
-            MetalIpcPayload payload{kMetalIpcMagic, h->iosurface_id, h->byte_size};
+            MetalIpcPayload payload{};
+            std::memcpy(payload.magic, kMetalIpcMagic, sizeof(kMetalIpcMagic));
+            payload.byte_size = h->byte_size;
+            std::memcpy(payload.shm_name, h->shm->name().c_str(), h->shm->name().size());
+            std::memset(handle_out, 0, HEME_IPC_HANDLE_SIZE);
             std::memcpy(handle_out, &payload, sizeof(payload));
-            *len_inout = sizeof(payload);
+            *len_inout = HEME_IPC_HANDLE_SIZE;
             return HE_OK;
         }
     }
 
     static int ipc_import_handle(int32_t dev, const uint8_t *handle, size_t len,
                                  uint64_t count, uint32_t dtype, void **buf_out) {
-        if (!handle || len < sizeof(MetalIpcPayload) || !buf_out || !is_valid_dtype(dtype)) {
-            return HE_INVALID;
-        }
+        if (len < HEME_IPC_HANDLE_SIZE) return HE_INVALID;
         MetalIpcPayload payload{};
         std::memcpy(&payload, handle, sizeof(payload));
-        if (payload.magic != kMetalIpcMagic || payload.surface_id == 0) return HE_INVALID;
+        if (std::memcmp(payload.magic, kMetalIpcMagic, sizeof(kMetalIpcMagic)) != 0) return HE_INVALID;
         uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+        if (!dtype_byte_size(dtype, count, bytes) || bytes > payload.byte_size) return HE_INVALID;
         @autoreleasepool {
             NSArray<id<MTLDevice>> *devs = enumerate_metal_devices();
             if (dev < 0 || static_cast<NSUInteger>(dev) >= devs.count) return HE_DEVICE;
-            id<MTLDevice> d = devs[static_cast<NSUInteger>(dev)];
-            IOSurfaceRef surf = IOSurfaceLookup(static_cast<IOSurfaceID>(payload.surface_id));
-            if (!surf) return HE_INVALID;
-            IOSurfaceLock(surf, 0, nullptr);
-            void *base = IOSurfaceGetBaseAddress(surf);
-            const size_t alloc_len = IOSurfaceGetAllocSize(surf);
-            if (!base || alloc_len < bytes) {
-                IOSurfaceUnlock(surf, 0, nullptr);
-                CFRelease(surf);
-                return HE_INVALID;
-            }
-            id<MTLBuffer> mb = [d newBufferWithBytesNoCopy:base
-                                                    length:alloc_len
-                                                   options:MTLResourceStorageModeShared
-                                               deallocator:nil];
-            if (!mb) {
-                IOSurfaceUnlock(surf, 0, nullptr);
-                CFRelease(surf);
-                return HE_ALLOC;
-            }
+            auto region = ShmRegion::open(payload.shm_name, static_cast<size_t>(bytes));
+            if (!region) return HE_INVALID;
+            id<MTLBuffer> mb = shm_buffer(devs[static_cast<NSUInteger>(dev)], region);
+            if (!mb) return HE_ALLOC;
             auto *h = new (std::nothrow) MetalDeviceBuf{};
-            if (!h) {
-                IOSurfaceUnlock(surf, 0, nullptr);
-                CFRelease(surf);
-                return HE_ALLOC;
-            }
+            if (!h) return HE_ALLOC;
             h->buf = mb;
-            h->contents = base;
+            h->contents = region->data();
             h->device = dev;
             h->count = count;
             h->dtype = dtype;
             h->byte_size = bytes;
-            h->iosurface = surf;
-            h->iosurface_id = payload.surface_id;
-            h->owns_storage = false;
+            h->shm = std::move(region);
             MetalDeviceBufRegistry::instance().add(h);
             *buf_out = h;
             return HE_OK;

@@ -46,7 +46,7 @@ releases may introduce breaking changes).
     `heme_webgpu`, `heme_vulkan`, `heme_cuda`, `heme_rocm`, and `heme_metal`.
   - New `Makefile` targets (`cpu`, `test-cpu`, `opencl`, `webgpu`,
     `c-bindings`, `test-python`, `test-fuzz`) and updated Vulkan, ROCm
-    (`USE_HIPBLASLT=1`), and Metal (`-framework IOSurface`) recipes.
+    (`USE_HIPBLASLT=1`), and Metal recipes.
   - Upgraded `.github/workflows/ci.yml` (full Windows build/tests/CMake +
     `backends-bindings` CI lane for Vulkan/CPU/OpenCL/WebGPU/ROCm/C/Python/fuzz),
     `.github/workflows/release.yml` (Windows `heme.exe` + `.dll`s and
@@ -71,6 +71,12 @@ releases may introduce breaking changes).
 - Fixed a crash at process exit on the CPU and Vulkan backends when pinned host
   buffers were still live, and made `host_alloc_pinned` return `HE_ALLOC`
   instead of a 64-byte buffer when rounding `byte_len` would overflow.
+- Metal IPC handles no longer create a global `IOSurface`, which any process of
+  any user could open by guessing a small integer. Exported buffers now live in
+  POSIX shared memory that only the same user can open, under a random name
+  carried in the handle. Handles are 64 bytes instead of 16 and are not
+  interchangeable with those of earlier builds. Unlike an `IOSurface`, exported
+  memory stays allocated until reboot if its process crashes or is killed.
 - The Python package finds the library that `make c-bindings` builds on macOS
   without setting `HEME_C_LIB`.
 

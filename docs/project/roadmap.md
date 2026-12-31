@@ -33,7 +33,7 @@ today, where the honest gaps remain, and the order of work that comes next.
     (`Session.with_open`, `Session.with_options`, `Comm.with_init`), and human-readable
     `Error.message` diagnostics on both `heme.Error` and `heme.cuda.Error`.
   - Native backends for NVIDIA CUDA (156 zero-spill kernels across `sm_75`–`sm_120`),
-    Apple Metal + MPS (+ `IOSurface` IPC), AMD ROCm (HIP + rocBLAS + optional
+    Apple Metal + MPS (+ shared-memory IPC), AMD ROCm (HIP + rocBLAS + optional
     hipBLASLt + HIP Graphs + RCCL), Vulkan 1.1+ (embedded SPIR-V + cooperative
     matrix / FP16 / FP64 extensions), OpenCL 1.2+, WebGPU, a multi-threaded SIMD
     CPU HAL, and a 4-virtual-device C++17 reference backend.

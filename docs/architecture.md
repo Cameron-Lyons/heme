@@ -22,7 +22,7 @@ Outside the Blood workspace packages sit:
 
 - [`backends/`](https://github.com/Cameron-Lyons/heme/tree/main/backends) — All native C/C++/CUDA/Metal/ROCm/Vulkan ABI v4
   libraries (`HEME_ABI == 4`) and host C++ verification tests (`reference.cpp`,
-  `abi_v4.cpp`, `vulkan_v4.cpp`, `gemm.cpp`, `kernels.cpp`). Keeping native
+  `abi_v4.cpp`, `vulkan_v4.cpp`, `ipc_process.cpp`, `gemm.cpp`, `kernels.cpp`). Keeping native
   backends out of `cuda/` keeps `blood pkg add ... --path cuda` lean and
   self-contained (it only needs `cuda/api.h`, `cuda/bridge.c`, and the
   `heme.cuda` Blood sources).

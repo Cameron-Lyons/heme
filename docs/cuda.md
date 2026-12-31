@@ -137,7 +137,7 @@ Across CUDA (`sm_75`–`sm_120`), all **156 kernels** are verified by `ptxas` at
 | `backends/metal/` | Apple Metal + MPS ABI v4 backend (`backend.mm`, 63-kernel `kernels.metal`) |
 | `backends/rocm/` | AMD ROCm HIP + rocBLAS + cached RCCL ABI v4 backend (`backend.hip`) |
 | `backends/vulkan/` | Vulkan 1.1+ compute ABI v4 backend (`backend.cpp`, `vk_abi.h`, 11 `shaders/*.comp` + `common.glsl`) |
-| `backends/tests/` | Host-only ABI v4 `reference.cpp`, `abi_v4.cpp`, `vulkan_v4.cpp`, `gemm.cpp`, and synchronized C++20 `kernels.cpp` |
+| `backends/tests/` | Host-only ABI v4 `reference.cpp`, `abi_v4.cpp`, `vulkan_v4.cpp`, `ipc_process.cpp`, `gemm.cpp`, and synchronized C++20 `kernels.cpp` |
 
 ## Build and run on Linux
 
@@ -170,15 +170,18 @@ through `Session.open_hal`, `HalRegistry`, `heme doctor`, or `bindings/{c,python
 
 - **Apple Metal + MPS (macOS)**:
   ```sh
-  make metal        # builds build/libheme_metal.dylib (with Metal, MPS, Foundation, IOSurface)
+  make metal        # builds build/libheme_metal.dylib (with Metal, MPS, Foundation)
   make test-metal   # runs CPU–GPU parity on Apple GPU
   ```
   Compiles embedded MSL kernels covering all ABI v4 dtypes and ops
   (`HE_CAST`, `HE_QMATMUL`, `HE_CONV3D`, `HE_GROUPED_GEMM`, `HE_PAGED_ATTN`,
   `HE_CUSTOM`, `HE_OP_FLASH_ATTN_VARLEN`), caches compiled dispatch plans per
   `ReplayKey` (`CompiledMetalPlan`), dispatches zero-cast native FP16 MPS GEMM
-  (plus FP32, BF16, and FP8), supports `IOSurface` cross-process IPC, and
-  implements local & multi-rank unified-memory collectives.
+  (plus FP32, BF16, and FP8), shares buffers between processes through
+  owner-only POSIX shared memory, and implements local & multi-rank unified-memory
+  collectives. An exported handle works for any process of the same user that holds
+  it, until the exporting process frees the buffer or exits. macOS keeps the memory of
+  exported buffers until the next reboot if that process crashes or is killed.
 - **AMD ROCm (HIP + rocBLAS + optional hipBLASLt)**:
   ```sh
   make rocm         # builds build/libheme_rocm.so (USE_RCCL=1 for RCCL, USE_HIPBLASLT=1 for hipBLASLt)

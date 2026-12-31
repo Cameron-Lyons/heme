@@ -79,8 +79,9 @@ only appear in one engine.
 - **`make test-native`**: compiles the 4-virtual-device C++17 ABI v4 reference backend
   (`build/libheme_reference.so`), runs `gemm-test` (cuBLAS argument/layout invariants)
   and `abi-v4-test` (native dtypes, `HE_CAST`, `HE_QMATMUL`, `HE_CONV3D`,
-  `HE_GROUPED_GEMM`, `HE_PAGED_ATTN`, `HE_CUSTOM`, collectives), and runs
-  `examples/parity.blood` against the reference library.
+  `HE_GROUPED_GEMM`, `HE_PAGED_ATTN`, `HE_CUSTOM`, collectives), runs
+  `ipc-process-test` (shared-memory permissions, untrusted handles, and cleanup across
+  two real processes), and runs `examples/parity.blood` against the reference library.
 - **`make test-kernels`**: executes CUDA kernel bodies directly on the host with
   synchronized C++20 threads (`backends/tests/kernels.cpp`) across 32, 64, 128, and
   256 simulated lanes—catching indexing, barrier, reduction, and overflow bugs even
