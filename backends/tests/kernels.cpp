@@ -2,11 +2,12 @@
 // threads so block reductions, vector paths, tiled transposes, fused kernels,
 // spatial kernels and boundary checks are verified without a GPU.
 #include <atomic>
-#include <barrier>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -14,7 +15,28 @@ namespace {
 struct Index { unsigned x = 0, y = 0, z = 0; };
 struct alignas(16) float4 { float x, y, z, w; };
 thread_local Index threadIdx{}, blockIdx{}, blockDim{1, 1, 1}, gridDim{1, 1, 1};
-thread_local std::barrier<> *barrier;
+// Mutex-based rather than std::barrier, which never finished on macOS arm64 CI runners.
+class LaneBarrier {
+    std::mutex mu;
+    std::condition_variable cv;
+    const unsigned total;
+    unsigned waiting = 0;
+    uint64_t phase = 0;
+
+public:
+    explicit LaneBarrier(unsigned lanes) : total(lanes) {}
+    void arrive_and_wait() {
+        std::unique_lock<std::mutex> lk(mu);
+        if (++waiting == total) {
+            waiting = 0;
+            ++phase;
+            cv.notify_all();
+            return;
+        }
+        cv.wait(lk, [&, arrived = phase] { return phase != arrived; });
+    }
+};
+thread_local LaneBarrier *barrier;
 void atomicExch(int *p, int value) { std::atomic_ref<int>(*p).exchange(value); }
 int atomicAdd(int *p, int value) { return std::atomic_ref<int>(*p).fetch_add(value); }
 unsigned int atomicAdd(unsigned int *p, unsigned int value) {
@@ -72,7 +94,7 @@ void launch(Index grid, Index block, Fn &&fn) {
     for (unsigned bz = 0; bz < grid.z; ++bz)
         for (unsigned by = 0; by < grid.y; ++by)
             for (unsigned bx = 0; bx < grid.x; ++bx) {
-                std::barrier sync(total);
+                LaneBarrier sync(total);
                 std::vector<std::thread> lanes;
                 lanes.reserve(total);
                 for (unsigned tz = 0; tz < block.z; ++tz)
