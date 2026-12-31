@@ -74,29 +74,11 @@ pub fn CrossAttnDiTBlock.forward_with_context(
         || xs[2] != layer.block.dim || cs[1] != layer.block.cond_dim || ctxs[2] != layer.context_dim {
         fail .IncompatibleShapes
     }
-    let cond_act = g.silu(cond)?
-    let mods = layer.block.adaln_modulation.forward(mut g, cond_act)?
-    let chunks = g.chunk(mods, 1, 6)?
-    let shift_msa = g.unsqueeze(chunks[0], 1)?
-    let scale_msa = g.unsqueeze(chunks[1], 1)?
-    let gate_msa = g.unsqueeze(chunks[2], 1)?
-    let shift_mlp = g.unsqueeze(chunks[3], 1)?
-    let scale_mlp = g.unsqueeze(chunks[4], 1)?
-    let gate_mlp = g.unsqueeze(chunks[5], 1)?
-
-    let n1 = dif_layernorm_no_affine(mut g, x, layer.block.norm_epsilon)?
-    let h1 = dif_modulate(mut g, n1, shift_msa, scale_msa)?
-    let sa_out = layer.block.attn.forward(mut g, h1, h1, h1, .Full)?
-    let x1 = g.add(x, g.mul(gate_msa, sa_out)?)?
-
+    let (x1, shift, scale, gate) = dif_dit_attention(layer.block, mut g, x, cond)?
     let cn = layer.cross_norm.forward(mut g, x1)?
     let ca_out = layer.cross_attn.forward(mut g, cn, context, context, .Full)?
     let x2 = g.add(x1, ca_out)?
-
-    let n2 = dif_layernorm_no_affine(mut g, x2, layer.block.norm_epsilon)?
-    let h2 = dif_modulate(mut g, n2, shift_mlp, scale_mlp)?
-    let mlp_out = layer.block.mlp.forward(mut g, h2)?
-    g.add(x2, g.mul(gate_mlp, mlp_out)?)?
+    dif_dit_mlp(layer.block, mut g, x2, shift, scale, gate)?
 }
 
 /// Returns all learnable parameters of `CrossAttnDiTBlock`.
@@ -190,42 +172,9 @@ pub fn UNet2dCrossAttn.forward_with_context(
     timesteps: Node,
     context: Node,
 ) -> Node fails { Error } {
-    let u = model.unet
-    let xs = g.shape(x)?.to_vec()
-    let ts = g.shape(timesteps)?.to_vec()
-    if xs.len() != 4 || ts.len() != 1 || xs[0] != ts[0] || xs[3] != u.config.in_channels {
-        fail .IncompatibleShapes
-    }
-    let t_emb = u.time_embed.forward(mut g, timesteps)?
-    let h = u.in_conv.forward(mut g, x)?
-    let num_stages = u.down_blocks.len()
-    let skips: Vec<Node> = Vec.with_capacity(num_stages)
-    for s in 0..num_stages {
-        for blk in u.down_blocks[s] {
-            h = blk.forward(mut g, h, t_emb)?
-        }
-        skips.push(h)
-        if u.downsamples[s] is .Some(ds) { h = ds.forward(mut g, h)? }
-    }
-    h = u.mid_block1.forward(mut g, h, t_emb)?
-    h = model.mid_attn.forward(mut g, h, context)?
-    h = u.mid_block2.forward(mut g, h, t_emb)?
-    for rev in 0..num_stages {
-        let s = num_stages - 1 - rev
-        let skip = skips[s]
-        if u.up_convs[rev] is .Some(uc) {
-            let skip_shape = g.shape(skip)?.to_vec()
-            let up = Upsample2d.new(skip_shape[1], skip_shape[2], u.config.upsample_mode)?
-            h = up.forward(mut g, h)?
-            h = uc.forward(mut g, h)?
-        }
-        h = g.concat([h, skip], 3)?
-        for blk in u.up_blocks[rev] {
-            h = blk.forward(mut g, h, t_emb)?
-        }
-    }
-    let normed = g.silu(u.out_norm.forward(mut g, h)?)?
-    u.out_conv.forward(mut g, normed)?
+    let (h, t_emb, skips) = dif_unet_encode(model.unet, mut g, x, timesteps)?
+    let attended = model.mid_attn.forward(mut g, h, context)?
+    dif_unet_decode(model.unet, mut g, attended, t_emb, skips)?
 }
 
 // =========================================================================
@@ -420,6 +369,19 @@ pub struct VaeResBlock {
     pub out_channels: u64
 }
 
+// Adds a square convolution that pads by `kernel / 2`.
+priv fn difx_conv(
+    mut g: Graph,
+    in_channels: u64,
+    out_channels: u64,
+    kernel: u64,
+    stride: u64,
+    mut rng: std.rand.Rng,
+) -> Conv2d fails { Error } {
+    let window = Window { height: kernel, width: kernel, stride, padding: kernel / 2 }
+    Conv2d.new(mut g, in_channels, out_channels, window, mut rng)?
+}
+
 /// Constructs a `VaeResBlock`.
 pub fn VaeResBlock.new(
     mut g: Graph,
@@ -430,17 +392,11 @@ pub fn VaeResBlock.new(
     mut rng: std.rand.Rng,
 ) -> VaeResBlock fails { Error } {
     let norm1 = GroupNorm.new(mut g, num_groups, in_channels, norm_epsilon)?
-    let conv1 = Conv2d.new(
-        mut g, in_channels, out_channels, Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
+    let conv1 = difx_conv(mut g, in_channels, out_channels, 3, 1, mut rng)?
     let norm2 = GroupNorm.new(mut g, num_groups, out_channels, norm_epsilon)?
-    let conv2 = Conv2d.new(
-        mut g, out_channels, out_channels, Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
+    let conv2 = difx_conv(mut g, out_channels, out_channels, 3, 1, mut rng)?
     let skip_proj: Option<Conv2d> = if in_channels != out_channels {
-        .Some(Conv2d.new(
-            mut g, in_channels, out_channels, Window { height: 1, width: 1, stride: 1, padding: 0 }, mut rng,
-        )?)
+        .Some(difx_conv(mut g, in_channels, out_channels, 1, 1, mut rng)?)
     } else {
         .None
     }
@@ -449,12 +405,8 @@ pub fn VaeResBlock.new(
 
 /// Forward pass through `VaeResBlock` (`GroupNorm -> SiLU -> Conv2d -> GroupNorm -> SiLU -> Conv2d + skip`).
 pub fn VaeResBlock.forward(blk: VaeResBlock, mut g: Graph, x: Node) -> Node fails { Error } {
-    let n1 = blk.norm1.forward(mut g, x)?
-    let a1 = g.silu(n1)?
-    let h = blk.conv1.forward(mut g, a1)?
-    let n2 = blk.norm2.forward(mut g, h)?
-    let a2 = g.silu(n2)?
-    let out = blk.conv2.forward(mut g, a2)?
+    let h = dif_norm_act_conv(mut g, blk.norm1, blk.conv1, x)?
+    let out = dif_norm_act_conv(mut g, blk.norm2, blk.conv2, h)?
     let skip = if blk.skip_proj is .Some(sp) { sp.forward(mut g, x)? } else { x }
     g.add(out, skip)?
 }
@@ -512,9 +464,7 @@ pub fn AutoencoderKL.new(
         chs.push(ch)
     }
     let n_stages = chs.len()
-    let enc_in = Conv2d.new(
-        mut g, config.in_channels, chs[0], Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
+    let enc_in = difx_conv(mut g, config.in_channels, chs[0], 3, 1, mut rng)?
     let enc_blocks: Vec<VaeResBlock> = Vec.with_capacity(n_stages)
     let enc_downs: Vec<Option<Conv2d>> = Vec.with_capacity(n_stages)
     let cur_ch = chs[0]
@@ -522,26 +472,16 @@ pub fn AutoencoderKL.new(
         enc_blocks.push(VaeResBlock.new(mut g, cur_ch, chs[s], config.num_groups, config.norm_epsilon, mut rng)?)
         cur_ch = chs[s]
         if s + 1 < n_stages {
-            enc_downs.push(.Some(Conv2d.new(
-                mut g, cur_ch, cur_ch, Window { height: 3, width: 3, stride: 2, padding: 1 }, mut rng,
-            )?))
+            enc_downs.push(.Some(difx_conv(mut g, cur_ch, cur_ch, 3, 2, mut rng)?))
         } else {
             enc_downs.push(.None)
         }
     }
     let enc_norm_out = GroupNorm.new(mut g, config.num_groups, cur_ch, config.norm_epsilon)?
-    let enc_conv_out = Conv2d.new(
-        mut g, cur_ch, 2 * config.latent_channels, Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
-    let quant_conv = Conv2d.new(
-        mut g, 2 * config.latent_channels, 2 * config.latent_channels, Window { height: 1, width: 1, stride: 1 }, mut rng,
-    )?
-    let post_quant_conv = Conv2d.new(
-        mut g, config.latent_channels, config.latent_channels, Window { height: 1, width: 1, stride: 1 }, mut rng,
-    )?
-    let dec_in = Conv2d.new(
-        mut g, config.latent_channels, cur_ch, Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
+    let enc_conv_out = difx_conv(mut g, cur_ch, 2 * config.latent_channels, 3, 1, mut rng)?
+    let quant_conv = difx_conv(mut g, 2 * config.latent_channels, 2 * config.latent_channels, 1, 1, mut rng)?
+    let post_quant_conv = difx_conv(mut g, config.latent_channels, config.latent_channels, 1, 1, mut rng)?
+    let dec_in = difx_conv(mut g, config.latent_channels, cur_ch, 3, 1, mut rng)?
     let dec_blocks: Vec<VaeResBlock> = Vec.with_capacity(n_stages)
     let dec_ups: Vec<Option<Conv2d>> = Vec.with_capacity(n_stages)
     for rev in 0..n_stages {
@@ -550,17 +490,13 @@ pub fn AutoencoderKL.new(
         dec_blocks.push(VaeResBlock.new(mut g, cur_ch, out_ch, config.num_groups, config.norm_epsilon, mut rng)?)
         cur_ch = out_ch
         if rev + 1 < n_stages {
-            dec_ups.push(.Some(Conv2d.new(
-                mut g, cur_ch, cur_ch, Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-            )?))
+            dec_ups.push(.Some(difx_conv(mut g, cur_ch, cur_ch, 3, 1, mut rng)?))
         } else {
             dec_ups.push(.None)
         }
     }
     let dec_norm_out = GroupNorm.new(mut g, config.num_groups, cur_ch, config.norm_epsilon)?
-    let dec_conv_out = Conv2d.new(
-        mut g, cur_ch, config.out_channels, Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
+    let dec_conv_out = difx_conv(mut g, cur_ch, config.out_channels, 3, 1, mut rng)?
     AutoencoderKL {
         enc_in,
         enc_blocks,
@@ -590,9 +526,7 @@ pub fn AutoencoderKL.encode(
         h = vae.enc_blocks[s].forward(mut g, h)?
         if vae.enc_downs[s] is .Some(ds) { h = ds.forward(mut g, h)? }
     }
-    let n_enc = vae.enc_norm_out.forward(mut g, h)?
-    let a_enc = g.silu(n_enc)?
-    let h_out = vae.enc_conv_out.forward(mut g, a_enc)?
+    let h_out = dif_norm_act_conv(mut g, vae.enc_norm_out, vae.enc_conv_out, h)?
     let moments = vae.quant_conv.forward(mut g, h_out)?
     let lc = vae.config.latent_channels
     let mean = g.narrow(moments, 3, 0, lc)?
@@ -645,9 +579,7 @@ pub fn AutoencoderKL.decode(
             h = uc.forward(mut g, h_up)?
         }
     }
-    let n_dec = vae.dec_norm_out.forward(mut g, h)?
-    let a_dec = g.silu(n_dec)?
-    vae.dec_conv_out.forward(mut g, a_dec)?
+    dif_norm_act_conv(mut g, vae.dec_norm_out, vae.dec_conv_out, h)?
 }
 
 /// End-to-end VAE forward pass returning `(reconstructed, mean, logvar, kl_loss)`.
@@ -679,12 +611,30 @@ priv fn difx_lambda_from_ab(ab: f64) -> f64 {
     (alpha / sigma).ln()
 }
 
-priv fn difx_strided_timesteps(num_train: u64, num_steps: u64) -> Vec<u64> fails { Error } {
-    if num_steps == 0 || num_steps > num_train { fail .InvalidHyperparameter }
-    if num_steps == 1 { return [num_train - 1] }
-    let max_t = (num_train - 1).to_f64()
-    let denom = (num_steps - 1).to_f64()
-    Vec.from_fn(num_steps) { i => (max_t * (1.0 - i.to_f64() / denom)).round().to_u64() }
+priv fn difx_alphas_cumprod(
+    num_timesteps: u64,
+    schedule: BetaSchedule,
+) -> Vec<f32> fails { Error } {
+    let (_, acp, _, _, _, _) = dif_schedule_arrays(dif_build_betas(num_timesteps, schedule)?)
+    acp
+}
+
+// Returns the Karras sigma of every timestep, followed by the final `0.0`.
+priv fn difx_sigmas(alphas_cumprod: [f32], timesteps: [u64]) -> Vec<f32> {
+    let sigmas: Vec<f32> = Vec.with_capacity(timesteps.len() + 1)
+    for t in timesteps { sigmas.push(difx_sigma_from_ab(alphas_cumprod[t].to_f64()).to_f32()) }
+    sigmas.push(0.0)
+    sigmas
+}
+
+// Converts a noise prediction to the clean sample prediction.
+priv fn difx_data_prediction(
+    sample: Tensor,
+    eps_pred: Tensor,
+    alpha: f64,
+    sigma: f64,
+) -> Tensor fails { Error } {
+    dif_linear_comb2(sample, (1.0 / alpha).to_f32(), eps_pred, (-sigma / alpha).to_f32())?
 }
 
 /// 2nd-order multistep DPM-Solver++ (`DpmSolverPP`, Lu et al. 2022) in data-prediction / log-SNR
@@ -705,12 +655,8 @@ pub fn DpmSolverPP.new(
     order: u64 = 2,
 ) -> DpmSolverPP fails { Error } {
     if order != 1 && order != 2 { fail .InvalidHyperparameter }
-    let betas = match schedule {
-        .Linear => dif_build_linear_betas(num_train_timesteps, 1.0e-4, 0.02)?
-        .Cosine => dif_build_cosine_betas(num_train_timesteps, 0.008)?
-    }
-    let (_, acp, _, _, _, _) = dif_schedule_arrays(betas)
-    let timesteps = Vec.from_fn(num_train_timesteps) { i => num_train_timesteps - 1 - i }
+    let acp = difx_alphas_cumprod(num_train_timesteps, schedule)?
+    let timesteps = dif_descending_timesteps(num_train_timesteps)
     DpmSolverPP {
         num_train_timesteps,
         alphas_cumprod: acp,
@@ -723,7 +669,7 @@ pub fn DpmSolverPP.new(
 
 /// Configures strided inference timesteps and resets multistep history.
 pub fn DpmSolverPP.set_timesteps(mut sched: DpmSolverPP, num_inference_steps: u64) fails { Error } {
-    sched.timesteps = difx_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
+    sched.timesteps = dif_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
     sched.prev_x0 = .None
     sched.prev_lambda = 0.0
 }
@@ -743,13 +689,7 @@ pub fn DpmSolverPP.step(
     let sigma_s = std.f64.max(1.0e-12, 1.0 - ab_s).sqrt()
     let lam_s = (alpha_s / sigma_s).ln()
 
-    // Convert epsilon prediction to clean data prediction x0.
-    let x0 = dif_linear_comb2(
-        sample,
-        (1.0 / alpha_s).to_f32(),
-        eps_pred,
-        (-sigma_s / alpha_s).to_f32(),
-    )?
+    let x0 = difx_data_prediction(sample, eps_pred, alpha_s, sigma_s)?
 
     let (alpha_t, sigma_t, lam_t): (f64, f64, f64) = match prev_timestep {
         .Some(pt) => {
@@ -803,15 +743,9 @@ pub fn EulerAncestralScheduler.new(
     num_train_timesteps: u64,
     schedule: BetaSchedule,
 ) -> EulerAncestralScheduler fails { Error } {
-    let betas = match schedule {
-        .Linear => dif_build_linear_betas(num_train_timesteps, 1.0e-4, 0.02)?
-        .Cosine => dif_build_cosine_betas(num_train_timesteps, 0.008)?
-    }
-    let (_, acp, _, _, _, _) = dif_schedule_arrays(betas)
-    let timesteps = Vec.from_fn(num_train_timesteps) { i => num_train_timesteps - 1 - i }
-    let sigmas = Vec.from_fn(num_train_timesteps + 1) { i =>
-        if i == num_train_timesteps { 0.0 } else { difx_sigma_from_ab(acp[timesteps[i]].to_f64()).to_f32() }
-    }
+    let acp = difx_alphas_cumprod(num_train_timesteps, schedule)?
+    let timesteps = dif_descending_timesteps(num_train_timesteps)
+    let sigmas = difx_sigmas(acp, timesteps)
     EulerAncestralScheduler { num_train_timesteps, sigmas, timesteps, alphas_cumprod: acp }
 }
 
@@ -820,12 +754,9 @@ pub fn EulerAncestralScheduler.set_timesteps(
     mut sched: EulerAncestralScheduler,
     num_inference_steps: u64,
 ) fails { Error } {
-    let ts = difx_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
-    let sigs = Vec.from_fn(ts.len() + 1) { i =>
-        if i == ts.len() { 0.0 } else { difx_sigma_from_ab(sched.alphas_cumprod[ts[i]].to_f64()).to_f32() }
-    }
+    let ts = dif_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
+    sched.sigmas = difx_sigmas(sched.alphas_cumprod, ts)
     sched.timesteps = move ts
-    sched.sigmas = move sigs
 }
 
 /// Single Euler Ancestral SDE step at inference index `step_idx` with optional Gaussian `noise`.
@@ -875,26 +806,17 @@ pub fn HeunScheduler.new(
     num_train_timesteps: u64,
     schedule: BetaSchedule,
 ) -> HeunScheduler fails { Error } {
-    let betas = match schedule {
-        .Linear => dif_build_linear_betas(num_train_timesteps, 1.0e-4, 0.02)?
-        .Cosine => dif_build_cosine_betas(num_train_timesteps, 0.008)?
-    }
-    let (_, acp, _, _, _, _) = dif_schedule_arrays(betas)
-    let timesteps = Vec.from_fn(num_train_timesteps) { i => num_train_timesteps - 1 - i }
-    let sigmas = Vec.from_fn(num_train_timesteps + 1) { i =>
-        if i == num_train_timesteps { 0.0 } else { difx_sigma_from_ab(acp[timesteps[i]].to_f64()).to_f32() }
-    }
+    let acp = difx_alphas_cumprod(num_train_timesteps, schedule)?
+    let timesteps = dif_descending_timesteps(num_train_timesteps)
+    let sigmas = difx_sigmas(acp, timesteps)
     HeunScheduler { num_train_timesteps, sigmas, timesteps, alphas_cumprod: acp }
 }
 
 /// Configures strided inference timesteps and Karras sigmas for `HeunScheduler`.
 pub fn HeunScheduler.set_timesteps(mut sched: HeunScheduler, num_inference_steps: u64) fails { Error } {
-    let ts = difx_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
-    let sigs = Vec.from_fn(ts.len() + 1) { i =>
-        if i == ts.len() { 0.0 } else { difx_sigma_from_ab(sched.alphas_cumprod[ts[i]].to_f64()).to_f32() }
-    }
+    let ts = dif_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
+    sched.sigmas = difx_sigmas(sched.alphas_cumprod, ts)
     sched.timesteps = move ts
-    sched.sigmas = move sigs
 }
 
 /// Performs one full 2nd-order Heun predictor-corrector step at `step_idx`, querying
@@ -936,12 +858,8 @@ pub fn UniPcScheduler.new(
     num_train_timesteps: u64,
     schedule: BetaSchedule,
 ) -> UniPcScheduler fails { Error } {
-    let betas = match schedule {
-        .Linear => dif_build_linear_betas(num_train_timesteps, 1.0e-4, 0.02)?
-        .Cosine => dif_build_cosine_betas(num_train_timesteps, 0.008)?
-    }
-    let (_, acp, _, _, _, _) = dif_schedule_arrays(betas)
-    let timesteps = Vec.from_fn(num_train_timesteps) { i => num_train_timesteps - 1 - i }
+    let acp = difx_alphas_cumprod(num_train_timesteps, schedule)?
+    let timesteps = dif_descending_timesteps(num_train_timesteps)
     UniPcScheduler {
         num_train_timesteps,
         alphas_cumprod: acp,
@@ -954,7 +872,7 @@ pub fn UniPcScheduler.new(
 
 /// Configures strided inference timesteps and resets predictor-corrector state.
 pub fn UniPcScheduler.set_timesteps(mut sched: UniPcScheduler, num_inference_steps: u64) fails { Error } {
-    sched.timesteps = difx_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
+    sched.timesteps = dif_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
     sched.last_sample = .None
     sched.last_x0 = .None
     sched.last_timestep = .None
@@ -976,12 +894,7 @@ pub fn UniPcScheduler.step(
     let sigma_s = std.f64.max(1.0e-12, 1.0 - ab_s).sqrt()
     let lam_s = difx_lambda_from_ab(ab_s)
 
-    let x0 = dif_linear_comb2(
-        sample,
-        (1.0 / alpha_s).to_f32(),
-        eps_pred,
-        (-sigma_s / alpha_s).to_f32(),
-    )?
+    let x0 = difx_data_prediction(sample, eps_pred, alpha_s, sigma_s)?
 
     // UniC corrector refines `sample` using the newly observed `x0` relative to `last_x0`.
     let corrected = if sched.last_sample is .Some(prev_samp)

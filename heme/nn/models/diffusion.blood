@@ -206,21 +206,15 @@ pub fn DiTBlock.new(
     config: DiTConfig,
     mut rng: std.rand.Rng,
 ) -> DiTBlock fails { Error } {
-    let cond_dim = match config.cond_dim {
-        .Some(d) => d
-        .None => config.dim
-    }
+    let cond_dim = config.cond_dim ?? config.dim
     if config.dim == 0
         || config.num_heads == 0
         || config.dim % config.num_heads != 0
         || config.mlp_dim == 0
         || cond_dim == 0
         || config.dim > std.u64.MAX / 6
-        || !config.norm_epsilon.is_finite()
-        || config.norm_epsilon <= 0.0
-        || !config.dropout.is_finite()
-        || config.dropout < 0.0
-        || config.dropout >= 1.0 {
+        || !cw_is_positive(config.norm_epsilon)
+        || !cw_is_rate(config.dropout) {
         fail .InvalidHyperparameter
     }
     // Zero-initialized final linear for adaLN-Zero identity start.
@@ -302,6 +296,44 @@ priv fn dif_modulate(mut g: Graph, x: Node, shift: Node, scale: Node) -> Node fa
     g.add(scaled, shift)?
 }
 
+// Runs the adaLN-Zero self-attention half of `block`, returning its output with the shift, scale, and
+// gate for the MLP half.
+priv fn dif_dit_attention(
+    block: DiTBlock,
+    mut g: Graph,
+    x: Node,
+    cond: Node,
+) -> (Node, Node, Node, Node) fails { Error } {
+    let cond_act = g.silu(cond)?
+    let mods = block.adaln_modulation.forward(mut g, cond_act)?
+    let chunks = g.chunk(mods, 1, 6)?
+    let shift_msa = g.unsqueeze(chunks[0], 1)?
+    let scale_msa = g.unsqueeze(chunks[1], 1)?
+    let gate_msa = g.unsqueeze(chunks[2], 1)?
+    let shift_mlp = g.unsqueeze(chunks[3], 1)?
+    let scale_mlp = g.unsqueeze(chunks[4], 1)?
+    let gate_mlp = g.unsqueeze(chunks[5], 1)?
+
+    let normed = dif_layernorm_no_affine(mut g, x, block.norm_epsilon)?
+    let h = dif_modulate(mut g, normed, shift_msa, scale_msa)?
+    let attn_out = block.attn.forward(mut g, h, h, h, .Full)?
+    (g.add(x, g.mul(gate_msa, attn_out)?)?, shift_mlp, scale_mlp, gate_mlp)
+}
+
+priv fn dif_dit_mlp(
+    block: DiTBlock,
+    mut g: Graph,
+    x: Node,
+    shift: Node,
+    scale: Node,
+    gate: Node,
+) -> Node fails { Error } {
+    let normed = dif_layernorm_no_affine(mut g, x, block.norm_epsilon)?
+    let h = dif_modulate(mut g, normed, shift, scale)?
+    let mlp_out = block.mlp.forward(mut g, h)?
+    g.add(x, g.mul(gate, mlp_out)?)?
+}
+
 /// Forward pass over token sequence `x: [B, L, dim]` and conditioning `cond: [B, cond_dim]`.
 pub fn DiTBlock.forward(
     block: DiTBlock,
@@ -314,25 +346,8 @@ pub fn DiTBlock.forward(
     if xs.len() != 3 || cs.len() != 2 || xs[0] != cs[0] || xs[2] != block.dim || cs[1] != block.cond_dim {
         fail .IncompatibleShapes
     }
-    let cond_act = g.silu(cond)?
-    let mods = block.adaln_modulation.forward(mut g, cond_act)?
-    let chunks = g.chunk(mods, 1, 6)?
-    let shift_msa = g.unsqueeze(chunks[0], 1)?
-    let scale_msa = g.unsqueeze(chunks[1], 1)?
-    let gate_msa = g.unsqueeze(chunks[2], 1)?
-    let shift_mlp = g.unsqueeze(chunks[3], 1)?
-    let scale_mlp = g.unsqueeze(chunks[4], 1)?
-    let gate_mlp = g.unsqueeze(chunks[5], 1)?
-
-    let n1 = dif_layernorm_no_affine(mut g, x, block.norm_epsilon)?
-    let h1 = dif_modulate(mut g, n1, shift_msa, scale_msa)?
-    let attn_out = block.attn.forward(mut g, h1, h1, h1, .Full)?
-    let x1 = g.add(x, g.mul(gate_msa, attn_out)?)?
-
-    let n2 = dif_layernorm_no_affine(mut g, x1, block.norm_epsilon)?
-    let h2 = dif_modulate(mut g, n2, shift_mlp, scale_mlp)?
-    let mlp_out = block.mlp.forward(mut g, h2)?
-    g.add(x1, g.mul(gate_mlp, mlp_out)?)?
+    let (x1, shift, scale, gate) = dif_dit_attention(block, mut g, x, cond)?
+    dif_dit_mlp(block, mut g, x1, shift, scale, gate)?
 }
 
 // =========================================================================
@@ -352,26 +367,6 @@ pub struct UNetResBlock {
     pub time_dim: u64
 }
 
-priv fn dif_name_groupnorm(mut g: Graph, gn: GroupNorm) fails { Error } {
-    mdl_name_if_unnamed(mut g, gn.scale, "weight")?
-    mdl_name_if_unnamed(mut g, gn.bias, "bias")?
-}
-
-priv fn dif_scoped_conv2d(
-    mut g: Graph,
-    scope: str,
-    in_ch: u64,
-    out_ch: u64,
-    window: Window,
-    mut rng: std.rand.Rng,
-) -> Conv2d fails { Error } {
-    g.with_scope<Conv2d, Error>(scope) { mut g =>
-        let c = Conv2d.new(mut g, in_ch, out_ch, window, mut rng)?
-        mdl_name_weight_bias(mut g, c.weight, c.bias, c.has_bias)?
-        c
-    }?
-}
-
 priv fn dif_scoped_groupnorm(
     mut g: Graph,
     scope: str,
@@ -381,9 +376,21 @@ priv fn dif_scoped_groupnorm(
 ) -> GroupNorm fails { Error } {
     g.with_scope<GroupNorm, Error>(scope) { mut g =>
         let gn = GroupNorm.new(mut g, num_groups, channels, eps)?
-        dif_name_groupnorm(mut g, gn)?
+        mdl_name_if_unnamed(mut g, gn.scale, "weight")?
+        mdl_name_if_unnamed(mut g, gn.bias, "bias")?
         gn
     }?
+}
+
+priv fn dif_norm_act_conv(
+    mut g: Graph,
+    norm: GroupNorm,
+    conv: Conv2d,
+    x: Node,
+) -> Node fails { Error } {
+    let normed = norm.forward(mut g, x)?
+    let act = g.silu(normed)?
+    conv.forward(mut g, act)?
 }
 
 /// Constructs a timestep-conditioned NHWC residual block (`norm1`, `conv1`, `time_proj`, `norm2`, `conv2`, and a `1x1` `skip_proj` when `in_channels != out_channels`).
@@ -403,30 +410,16 @@ pub fn UNetResBlock.new(
         || num_groups == 0
         || in_channels % num_groups != 0
         || out_channels % num_groups != 0
-        || !norm_epsilon.is_finite()
-        || norm_epsilon <= 0.0 {
+        || !cw_is_positive(norm_epsilon) {
         fail .InvalidHyperparameter
     }
     let norm1 = dif_scoped_groupnorm(mut g, "norm1", num_groups, in_channels, norm_epsilon)?
-    let conv1 = dif_scoped_conv2d(
-        mut g, "conv1", in_channels, out_channels,
-        Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
-    let time_proj = g.with_scope<Linear, Error>("time_proj") { mut g =>
-        let l = Linear.new(mut g, time_dim, out_channels, mut rng)?
-        mdl_name_weight_bias(mut g, l.weight, l.bias, l.has_bias)?
-        l
-    }?
+    let conv1 = mdl_scoped_conv2d(mut g, "conv1", in_channels, out_channels, 3, 1, true, mut rng)?
+    let time_proj = mdl_scoped_linear(mut g, "time_proj", time_dim, out_channels, true, mut rng)?
     let norm2 = dif_scoped_groupnorm(mut g, "norm2", num_groups, out_channels, norm_epsilon)?
-    let conv2 = dif_scoped_conv2d(
-        mut g, "conv2", out_channels, out_channels,
-        Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
+    let conv2 = mdl_scoped_conv2d(mut g, "conv2", out_channels, out_channels, 3, 1, true, mut rng)?
     let skip_proj: Option<Conv2d> = if in_channels != out_channels {
-        .Some(dif_scoped_conv2d(
-            mut g, "skip_proj", in_channels, out_channels,
-            Window { height: 1, width: 1, stride: 1, padding: 0 }, mut rng,
-        )?)
+        .Some(mdl_scoped_conv2d(mut g, "skip_proj", in_channels, out_channels, 1, 1, true, mut rng)?)
     } else {
         .None
     }
@@ -457,16 +450,12 @@ pub fn UNetResBlock.forward(
         fail .IncompatibleShapes
     }
     let batch = xs[0]
-    let n1 = block.norm1.forward(mut g, x)?
-    let a1 = g.silu(n1)?
-    let h = block.conv1.forward(mut g, a1)?
+    let h = dif_norm_act_conv(mut g, block.norm1, block.conv1, x)?
     let t_act = g.silu(time_emb)?
     let t_proj = block.time_proj.forward(mut g, t_act)?
     let t_add = g.reshape(t_proj, [batch, 1, 1, block.out_channels])?
     let h_t = g.add(h, t_add)?
-    let n2 = block.norm2.forward(mut g, h_t)?
-    let a2 = g.silu(n2)?
-    let out = block.conv2.forward(mut g, a2)?
+    let out = dif_norm_act_conv(mut g, block.norm2, block.conv2, h_t)?
     let residual = if block.skip_proj is .Some(sp) { sp.forward(mut g, x)? } else { x }
     g.add(out, residual)?
 }
@@ -502,6 +491,22 @@ pub struct UNet2d {
     pub config: UNet2dConfig
 }
 
+priv fn dif_scoped_res_block(
+    mut g: Graph,
+    scope: str,
+    in_channels: u64,
+    out_channels: u64,
+    config: UNet2dConfig,
+    mut rng: std.rand.Rng,
+) -> UNetResBlock fails { Error } {
+    g.with_scope<UNetResBlock, Error>(scope) { mut g =>
+        UNetResBlock.new(
+            mut g, in_channels, out_channels, config.time_dim, config.num_groups,
+            config.norm_epsilon, mut rng,
+        )?
+    }?
+}
+
 /// Constructs an NHWC diffusion `UNet2d` on `g` with scoped parameter names (`time_embed`, `in_conv`, `down.<s...>`, `mid.block1..2`, `up.<s...>`, `out_norm`, `out_conv`).
 /// Fails with `.InvalidHyperparameter` if channel multipliers, group divisibility, or hyperparameters are invalid.
 pub fn UNet2d.new(
@@ -516,8 +521,7 @@ pub fn UNet2d.new(
         || config.num_res_blocks == 0
         || config.time_dim == 0
         || config.num_groups == 0
-        || !config.norm_epsilon.is_finite()
-        || config.norm_epsilon <= 0.0 {
+        || !cw_is_positive(config.norm_epsilon) {
         fail .InvalidHyperparameter
     }
     let stage_chs: Vec<u64> = Vec.with_capacity(config.channel_mults.len())
@@ -534,9 +538,8 @@ pub fn UNet2d.new(
         mdl_scoped_name_linear(mut g, "fc2", te.fc2)?
         te
     }?
-    let in_conv = dif_scoped_conv2d(
-        mut g, "in_conv", config.in_channels, stage_chs[0],
-        Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
+    let in_conv = mdl_scoped_conv2d(
+        mut g, "in_conv", config.in_channels, stage_chs[0], 3, 1, true, mut rng,
     )?
 
     let num_stages = stage_chs.len()
@@ -549,20 +552,11 @@ pub fn UNet2d.new(
             let stage_blks: Vec<UNetResBlock> = Vec.with_capacity(config.num_res_blocks)
             g.with_scope<(), Error>("$s") { mut g =>
                 for bi in 0..config.num_res_blocks {
-                    let blk = g.with_scope<UNetResBlock, Error>("res_$bi") { mut g =>
-                        UNetResBlock.new(
-                            mut g, cur_ch, out_ch, config.time_dim,
-                            config.num_groups, config.norm_epsilon, mut rng,
-                        )?
-                    }?
+                    stage_blks.push(dif_scoped_res_block(mut g, "res_$bi", cur_ch, out_ch, config, mut rng)?)
                     cur_ch = out_ch
-                    stage_blks.push(move blk)
                 }
                 if s + 1 < num_stages {
-                    let ds = dif_scoped_conv2d(
-                        mut g, "downsample", cur_ch, cur_ch,
-                        Window { height: 3, width: 3, stride: 2, padding: 1 }, mut rng,
-                    )?
+                    let ds = mdl_scoped_conv2d(mut g, "downsample", cur_ch, cur_ch, 3, 2, true, mut rng)?
                     downsamples.push(.Some(ds))
                 } else {
                     downsamples.push(.None)
@@ -574,18 +568,8 @@ pub fn UNet2d.new(
 
     let mid_ch = cur_ch
     let (mid_block1, mid_block2) = g.with_scope<(UNetResBlock, UNetResBlock), Error>("mid") { mut g =>
-        let m1 = g.with_scope<UNetResBlock, Error>("block1") { mut g =>
-            UNetResBlock.new(
-                mut g, mid_ch, mid_ch, config.time_dim,
-                config.num_groups, config.norm_epsilon, mut rng,
-            )?
-        }?
-        let m2 = g.with_scope<UNetResBlock, Error>("block2") { mut g =>
-            UNetResBlock.new(
-                mut g, mid_ch, mid_ch, config.time_dim,
-                config.num_groups, config.norm_epsilon, mut rng,
-            )?
-        }?
+        let m1 = dif_scoped_res_block(mut g, "block1", mid_ch, mid_ch, config, mut rng)?
+        let m2 = dif_scoped_res_block(mut g, "block2", mid_ch, mid_ch, config, mut rng)?
         (move m1, move m2)
     }?
 
@@ -598,24 +582,14 @@ pub fn UNet2d.new(
             let stage_blks: Vec<UNetResBlock> = Vec.with_capacity(config.num_res_blocks)
             g.with_scope<(), Error>("$rev") { mut g =>
                 if rev > 0 {
-                    let uc = dif_scoped_conv2d(
-                        mut g, "upsample_conv", cur_ch, cur_ch,
-                        Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-                    )?
+                    let uc = mdl_scoped_conv2d(mut g, "upsample_conv", cur_ch, cur_ch, 3, 1, true, mut rng)?
                     up_convs.push(.Some(uc))
                 } else {
                     up_convs.push(.None)
                 }
-                let in_cat = cur_ch + out_ch
                 for bi in 0..config.num_res_blocks {
-                    let blk_in = if bi == 0 { in_cat } else { out_ch }
-                    let blk = g.with_scope<UNetResBlock, Error>("res_$bi") { mut g =>
-                        UNetResBlock.new(
-                            mut g, blk_in, out_ch, config.time_dim,
-                            config.num_groups, config.norm_epsilon, mut rng,
-                        )?
-                    }?
-                    stage_blks.push(move blk)
+                    let blk_in = if bi == 0 { cur_ch + out_ch } else { out_ch }
+                    stage_blks.push(dif_scoped_res_block(mut g, "res_$bi", blk_in, out_ch, config, mut rng)?)
                 }
                 cur_ch = out_ch
             }?
@@ -624,10 +598,7 @@ pub fn UNet2d.new(
     }?
 
     let out_norm = dif_scoped_groupnorm(mut g, "out_norm", config.num_groups, cur_ch, config.norm_epsilon)?
-    let out_conv = dif_scoped_conv2d(
-        mut g, "out_conv", cur_ch, config.out_channels,
-        Window { height: 3, width: 3, stride: 1, padding: 1 }, mut rng,
-    )?
+    let out_conv = mdl_scoped_conv2d(mut g, "out_conv", cur_ch, config.out_channels, 3, 1, true, mut rng)?
 
     UNet2d {
         time_embed,
@@ -644,13 +615,13 @@ pub fn UNet2d.new(
     }
 }
 
-/// Runs NHWC `[N, H, W, in_channels]` images and 1D `[N]` timesteps -> `[N, H, W, out_channels]`.
-pub fn UNet2d.forward(
+// Runs `model` up to its first bottleneck block, returning `(features, time embedding, stage skips)`.
+priv fn dif_unet_encode(
     model: UNet2d,
     mut g: Graph,
     x: Node,
     timesteps: Node,
-) -> Node fails { Error } {
+) -> (Node, Node, Vec<Node>) fails { Error } {
     let xs = g.shape(x)?
     let ts = g.shape(timesteps)?
     if xs.len() != 4 || ts.len() != 1 || xs[0] != ts[0] || xs[3] != model.config.in_channels {
@@ -670,10 +641,19 @@ pub fn UNet2d.forward(
             h = ds.forward(mut g, h)?
         }
     }
+    (model.mid_block1.forward(mut g, h, t_emb)?, t_emb, move skips)
+}
 
-    h = model.mid_block1.forward(mut g, h, t_emb)?
-    h = model.mid_block2.forward(mut g, h, t_emb)?
-
+// Runs `model` from its second bottleneck block to the output projection.
+priv fn dif_unet_decode(
+    model: UNet2d,
+    mut g: Graph,
+    mid: Node,
+    t_emb: Node,
+    skips: [Node],
+) -> Node fails { Error } {
+    let h = model.mid_block2.forward(mut g, mid, t_emb)?
+    let num_stages = skips.len()
     for rev in 0..num_stages {
         let s = num_stages - 1 - rev
         let skip = skips[s]
@@ -688,9 +668,18 @@ pub fn UNet2d.forward(
             h = blk.forward(mut g, h, t_emb)?
         }
     }
+    dif_norm_act_conv(mut g, model.out_norm, model.out_conv, h)?
+}
 
-    let normed = g.silu(model.out_norm.forward(mut g, h)?)?
-    model.out_conv.forward(mut g, normed)?
+/// Runs NHWC `[N, H, W, in_channels]` images and 1D `[N]` timesteps -> `[N, H, W, out_channels]`.
+pub fn UNet2d.forward(
+    model: UNet2d,
+    mut g: Graph,
+    x: Node,
+    timesteps: Node,
+) -> Node fails { Error } {
+    let (h, t_emb, skips) = dif_unet_encode(model, mut g, x, timesteps)?
+    dif_unet_decode(model, mut g, h, t_emb, skips)?
 }
 
 // =========================================================================
@@ -744,6 +733,26 @@ priv fn dif_build_cosine_betas(num_timesteps: u64, s: f32) -> Vec<f32> fails { E
     betas
 }
 
+priv fn dif_build_betas(num_timesteps: u64, schedule: BetaSchedule) -> Vec<f32> fails { Error } {
+    match schedule {
+        .Linear => dif_build_linear_betas(num_timesteps, 1.0e-4, 0.02)?
+        .Cosine => dif_build_cosine_betas(num_timesteps, 0.008)?
+    }
+}
+
+priv fn dif_descending_timesteps(num_timesteps: u64) -> Vec<u64> {
+    Vec.from_fn(num_timesteps) { i => num_timesteps - 1 - i }
+}
+
+// Spreads `num_steps` descending timesteps evenly over `0..num_train`.
+priv fn dif_strided_timesteps(num_train: u64, num_steps: u64) -> Vec<u64> fails { Error } {
+    if num_steps == 0 || num_steps > num_train { fail .InvalidHyperparameter }
+    if num_steps == 1 { return [num_train - 1] }
+    let max_t = (num_train - 1).to_f64()
+    let denom = (num_steps - 1).to_f64()
+    Vec.from_fn(num_steps) { i => (max_t * (1.0 - i.to_f64() / denom)).round().to_u64() }
+}
+
 priv fn dif_schedule_arrays(
     betas: [f32],
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
@@ -785,6 +794,24 @@ priv fn dif_linear_comb2(a: Tensor, sa: f32, b: Tensor, sb: f32) -> Tensor fails
     Tensor.from_vec(a.shape(), move vals)?
 }
 
+priv fn dif_predict_x0(
+    sqrt_alphas_cumprod: [f32],
+    sqrt_one_minus_alphas_cumprod: [f32],
+    sample: Tensor,
+    eps_pred: Tensor,
+    timestep: u64,
+) -> Tensor fails { Error } {
+    let inv_s = 1.0 / sqrt_alphas_cumprod[timestep]
+    let coeff_eps = -sqrt_one_minus_alphas_cumprod[timestep] * inv_s
+    dif_linear_comb2(sample, inv_s, eps_pred, coeff_eps)?
+}
+
+priv fn dif_clip_to_unit(t: Tensor) -> Tensor fails { Error } {
+    let src = t.data()
+    let vals = Vec.from_fn(src.len()) { i => std.f32.max(-1.0, std.f32.min(1.0, src[i])) }
+    Tensor.from_vec(t.shape(), move vals)?
+}
+
 /// Denoising Diffusion Probabilistic Models (DDPM) noise scheduler with linear and cosine schedules.
 pub struct DdpmScheduler {
     pub num_train_timesteps: u64
@@ -821,8 +848,7 @@ pub fn DdpmScheduler.new_linear(
     beta_start: f32,
     beta_end: f32,
 ) -> DdpmScheduler fails { Error } {
-    let betas = dif_build_linear_betas(num_train_timesteps, beta_start, beta_end)?
-    dif_ddpm_from_betas(move betas)
+    dif_ddpm_from_betas(dif_build_linear_betas(num_train_timesteps, beta_start, beta_end)?)
 }
 
 /// Builds a `DdpmScheduler` using a cosine `alpha_bar` schedule with offset `s` (clamping betas to `[1e-6, 0.999]`).
@@ -831,8 +857,7 @@ pub fn DdpmScheduler.new_cosine(
     num_train_timesteps: u64,
     s: f32,
 ) -> DdpmScheduler fails { Error } {
-    let betas = dif_build_cosine_betas(num_train_timesteps, s)?
-    dif_ddpm_from_betas(move betas)
+    dif_ddpm_from_betas(dif_build_cosine_betas(num_train_timesteps, s)?)
 }
 
 /// Builds a `DdpmScheduler` with default parameters for `schedule` (`.Linear`: `1e-4..0.02`, `.Cosine`: `s = 0.008`).
@@ -840,10 +865,7 @@ pub fn DdpmScheduler.new(
     num_train_timesteps: u64,
     schedule: BetaSchedule,
 ) -> DdpmScheduler fails { Error } {
-    match schedule {
-        .Linear => DdpmScheduler.new_linear(num_train_timesteps, 1.0e-4, 0.02)?
-        .Cosine => DdpmScheduler.new_cosine(num_train_timesteps, 0.008)?
-    }
+    dif_ddpm_from_betas(dif_build_betas(num_train_timesteps, schedule)?)
 }
 
 /// Forward noising process `x_t = sqrt(alpha_bar_t) * x_0 + sqrt(1 - alpha_bar_t) * noise`.
@@ -902,9 +924,9 @@ pub fn DdpmScheduler.predict_x0(
     if timestep >= sched.num_train_timesteps {
         fail .OutOfBounds { axis: 0, index: timestep }
     }
-    let inv_s = 1.0 / sched.sqrt_alphas_cumprod[timestep]
-    let coeff_eps = -sched.sqrt_one_minus_alphas_cumprod[timestep] * inv_s
-    dif_linear_comb2(sample, inv_s, model_output, coeff_eps)?
+    dif_predict_x0(
+        sched.sqrt_alphas_cumprod, sched.sqrt_one_minus_alphas_cumprod, sample, model_output, timestep,
+    )?
 }
 
 /// Single DDPM reverse diffusion step `x_t -> x_{t-1}` given predicted noise `model_output`.
@@ -920,11 +942,7 @@ pub fn DdpmScheduler.step(
     }
     if !sample.shape().eq(model_output.shape()) { fail .IncompatibleShapes }
     let x0 = sched.predict_x0(sample, model_output, timestep)?
-    if sched.clip_sample {
-        let xd = x0.data()
-        let clipped = Vec.from_fn(xd.len()) { i => std.f32.max(-1.0, std.f32.min(1.0, xd[i])) }
-        x0 = Tensor.from_vec(x0.shape(), move clipped)?
-    }
+    if sched.clip_sample { x0 = dif_clip_to_unit(x0)? }
     if timestep == 0 { return x0 }
     let alpha_t = sched.alphas[timestep].to_f64()
     let ab_prev = sched.alphas_cumprod_prev[timestep].to_f64()
@@ -955,6 +973,17 @@ pub struct DdimScheduler {
     pub clip_sample: bool = false
 }
 
+priv fn dif_ddim_from_betas(betas: [f32]) -> DdimScheduler {
+    let (_, acp, _, sqrt_acp, sqrt_om_acp, _) = dif_schedule_arrays(betas)
+    DdimScheduler {
+        num_train_timesteps: betas.len(),
+        alphas_cumprod: acp,
+        sqrt_alphas_cumprod: sqrt_acp,
+        sqrt_one_minus_alphas_cumprod: sqrt_om_acp,
+        timesteps: dif_descending_timesteps(betas.len()),
+    }
+}
+
 /// Builds a `DdimScheduler` with a linear variance schedule from `beta_start` to `beta_end` and descending full-step `timesteps`.
 /// Fails with `.InvalidHyperparameter` if `num_train_timesteps == 0` or `0 < beta_start <= beta_end < 1` is violated.
 pub fn DdimScheduler.new_linear(
@@ -962,16 +991,7 @@ pub fn DdimScheduler.new_linear(
     beta_start: f32,
     beta_end: f32,
 ) -> DdimScheduler fails { Error } {
-    let betas = dif_build_linear_betas(num_train_timesteps, beta_start, beta_end)?
-    let (_, acp, _, sqrt_acp, sqrt_om_acp, _) = dif_schedule_arrays(betas)
-    let timesteps = Vec.from_fn(num_train_timesteps) { i => num_train_timesteps - 1 - i }
-    DdimScheduler {
-        num_train_timesteps,
-        alphas_cumprod: acp,
-        sqrt_alphas_cumprod: sqrt_acp,
-        sqrt_one_minus_alphas_cumprod: sqrt_om_acp,
-        timesteps,
-    }
+    dif_ddim_from_betas(dif_build_linear_betas(num_train_timesteps, beta_start, beta_end)?)
 }
 
 /// Builds a `DdimScheduler` with a cosine `alpha_bar` schedule using offset `s` and descending full-step `timesteps`.
@@ -980,16 +1000,7 @@ pub fn DdimScheduler.new_cosine(
     num_train_timesteps: u64,
     s: f32,
 ) -> DdimScheduler fails { Error } {
-    let betas = dif_build_cosine_betas(num_train_timesteps, s)?
-    let (_, acp, _, sqrt_acp, sqrt_om_acp, _) = dif_schedule_arrays(betas)
-    let timesteps = Vec.from_fn(num_train_timesteps) { i => num_train_timesteps - 1 - i }
-    DdimScheduler {
-        num_train_timesteps,
-        alphas_cumprod: acp,
-        sqrt_alphas_cumprod: sqrt_acp,
-        sqrt_one_minus_alphas_cumprod: sqrt_om_acp,
-        timesteps,
-    }
+    dif_ddim_from_betas(dif_build_cosine_betas(num_train_timesteps, s)?)
 }
 
 /// Builds a `DdimScheduler` with default parameters for `schedule` (`.Linear`: `1e-4..0.02`, `.Cosine`: `s = 0.008`).
@@ -997,10 +1008,7 @@ pub fn DdimScheduler.new(
     num_train_timesteps: u64,
     schedule: BetaSchedule,
 ) -> DdimScheduler fails { Error } {
-    match schedule {
-        .Linear => DdimScheduler.new_linear(num_train_timesteps, 1.0e-4, 0.02)?
-        .Cosine => DdimScheduler.new_cosine(num_train_timesteps, 0.008)?
-    }
+    dif_ddim_from_betas(dif_build_betas(num_train_timesteps, schedule)?)
 }
 
 /// Configures descending strided inference timesteps across `0..num_train_timesteps`.
@@ -1008,21 +1016,7 @@ pub fn DdimScheduler.set_timesteps(
     mut sched: DdimScheduler,
     num_inference_steps: u64,
 ) fails { Error } {
-    if num_inference_steps == 0 || num_inference_steps > sched.num_train_timesteps {
-        fail .InvalidHyperparameter
-    }
-    let ts: Vec<u64> = Vec.with_capacity(num_inference_steps)
-    if num_inference_steps == 1 {
-        ts.push(sched.num_train_timesteps - 1)
-    } else {
-        let max_t = (sched.num_train_timesteps - 1).to_f64()
-        let denom = (num_inference_steps - 1).to_f64()
-        for i in 0..num_inference_steps {
-            let t = (max_t * (1.0 - i.to_f64() / denom)).round().to_u64()
-            ts.push(t)
-        }
-    }
-    sched.timesteps = move ts
+    sched.timesteps = dif_strided_timesteps(sched.num_train_timesteps, num_inference_steps)?
 }
 
 /// Predicts clean sample `x0` from noisy `sample` and noise prediction `eps_pred` at `timestep`.
@@ -1035,9 +1029,9 @@ pub fn DdimScheduler.predict_x0(
     if timestep >= sched.num_train_timesteps {
         fail .OutOfBounds { axis: 0, index: timestep }
     }
-    let inv_s = 1.0 / sched.sqrt_alphas_cumprod[timestep]
-    let coeff_eps = -sched.sqrt_one_minus_alphas_cumprod[timestep] * inv_s
-    dif_linear_comb2(sample, inv_s, eps_pred, coeff_eps)?
+    dif_predict_x0(
+        sched.sqrt_alphas_cumprod, sched.sqrt_one_minus_alphas_cumprod, sample, eps_pred, timestep,
+    )?
 }
 
 /// Single DDIM step from `timestep` to `prev_timestep` (`.None` means final step to `t = -1`, `alpha_bar = 1`).
@@ -1066,11 +1060,7 @@ pub fn DdimScheduler.step(
     }
 
     let pred_x0 = sched.predict_x0(sample, model_output, timestep)?
-    if sched.clip_sample {
-        let xd = pred_x0.data()
-        let clipped = Vec.from_fn(xd.len()) { i => std.f32.max(-1.0, std.f32.min(1.0, xd[i])) }
-        pred_x0 = Tensor.from_vec(pred_x0.shape(), move clipped)?
-    }
+    if sched.clip_sample { pred_x0 = dif_clip_to_unit(pred_x0)? }
 
     let var_ratio = (om_prev / om_t) * (std.f64.max(0.0, om_t - om_prev) / std.f64.max(1.0e-12, ab_prev))
     let sigma = eta.to_f64() * std.f64.max(0.0, var_ratio).sqrt()
@@ -1175,6 +1165,25 @@ pub fn FlowMatchingScheduler.step_midpoint(
     sched.step_euler(sample, v_mid, dt)?
 }
 
+// Applies `step(x, t, dt)` over `num_steps` equal steps from `t_start` to `t_end`.
+priv fn dif_integrate_flow(
+    sched: FlowMatchingScheduler,
+    x_init: Tensor,
+    t_start: f32,
+    t_end: f32,
+    step: (Tensor, f32, f32) -> Tensor fails E,
+) -> Tensor fails { Error, E } {
+    if !t_start.is_finite() || !t_end.is_finite() { fail .InvalidHyperparameter }
+    let n = sched.num_steps
+    let dt = ((t_end.to_f64() - t_start.to_f64()) / n.to_f64()).to_f32()
+    let x = x_init.clone()
+    for i in 0..n {
+        let t = (t_start.to_f64() + i.to_f64() * dt.to_f64()).to_f32()
+        x = step(x, t, dt)?
+    }
+    x
+}
+
 /// Integrates `dx/dt = velocity_fn(x, t)` from `t_start` to `t_end` using `num_steps` Euler steps.
 pub fn FlowMatchingScheduler.sample_euler(
     sched: FlowMatchingScheduler,
@@ -1183,16 +1192,10 @@ pub fn FlowMatchingScheduler.sample_euler(
     t_end: f32,
     velocity_fn: (Tensor, f32) -> Tensor fails E,
 ) -> Tensor fails { Error, E } {
-    if !t_start.is_finite() || !t_end.is_finite() { fail .InvalidHyperparameter }
-    let n = sched.num_steps
-    let dt = ((t_end.to_f64() - t_start.to_f64()) / n.to_f64()).to_f32()
-    let x = x_init.clone()
-    for i in 0..n {
-        let t = (t_start.to_f64() + i.to_f64() * dt.to_f64()).to_f32()
+    dif_integrate_flow(sched, x_init, t_start, t_end) { x, t, dt =>
         let v = velocity_fn(x, t)?
-        x = sched.step_euler(x, v, dt)?
-    }
-    x
+        sched.step_euler(x, v, dt)?
+    }?
 }
 
 /// Integrates `dx/dt = velocity_fn(x, t)` from `t_start` to `t_end` using `num_steps` midpoint steps.
@@ -1203,13 +1206,7 @@ pub fn FlowMatchingScheduler.sample_midpoint(
     t_end: f32,
     velocity_fn: (Tensor, f32) -> Tensor fails E,
 ) -> Tensor fails { Error, E } {
-    if !t_start.is_finite() || !t_end.is_finite() { fail .InvalidHyperparameter }
-    let n = sched.num_steps
-    let dt = ((t_end.to_f64() - t_start.to_f64()) / n.to_f64()).to_f32()
-    let x = x_init.clone()
-    for i in 0..n {
-        let t = (t_start.to_f64() + i.to_f64() * dt.to_f64()).to_f32()
-        x = sched.step_midpoint(x, t, dt, velocity_fn)?
-    }
-    x
+    dif_integrate_flow(sched, x_init, t_start, t_end) { x, t, dt =>
+        sched.step_midpoint(x, t, dt, velocity_fn)?
+    }?
 }
