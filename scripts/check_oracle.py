@@ -31,12 +31,6 @@ except ImportError:
 
 # --- Independent SafeTensors v1 binary codec ---
 
-DTYPE_FMT = {
-    "F32": ("<f", 4),
-    "F16": ("<e", 2),
-    "I32": ("<i", 4),
-}
-
 
 def encode_safetensors(
     tensors: dict[str, tuple[str, list[int], bytes]],
@@ -304,16 +298,6 @@ def encode_npz(arrays: dict[str, tuple[str, tuple[int, ...], bytes]]) -> bytes:
         for name, (descr, shape, raw) in arrays.items():
             zf.writestr(f"{name}.npy", encode_npy_v1(descr, shape, raw))
     return buf.getvalue()
-
-
-def decode_npz(blob: bytes) -> dict[str, tuple[str, tuple[int, ...], bytes]]:
-    out: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
-    with zipfile.ZipFile(io.BytesIO(blob), "r") as zf:
-        for info in zf.infolist():
-            if info.filename.endswith(".npy"):
-                key = info.filename[:-4]
-                out[key] = decode_npy(zf.read(info.filename))
-    return out
 
 
 # --- Independent PyTorch .pt ZIP + pickle inspector (non-executing via pickletools) ---

@@ -137,8 +137,10 @@ python3 scripts/compile_vulkan.py backends/vulkan/shaders build/vulkan_shaders.i
 # invoked automatically by: make vulkan
 ```
 
-Compiles the 11 Vulkan 1.1 GLSL compute shaders under `backends/vulkan/shaders/`
-to SPIR-V with `glslc -O --target-env=vulkan1.1` and emits `build/vulkan_shaders.inc`.
+Compiles the 15 GLSL compute shaders under `backends/vulkan/shaders/` to SPIR-V with
+`glslc -O` and emits `build/vulkan_shaders.inc`. Most target `vulkan1.1`; `storage16`
+targets `vulkan1.2` and `gemm_coopmat` targets `vulkan1.3`, so `glslc` must support
+`GL_KHR_cooperative_matrix`.
 
 ## `embed_metal.py` {#embed-metal}
 

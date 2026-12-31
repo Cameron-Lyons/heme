@@ -89,6 +89,8 @@ BACKEND_TESTS := backends/tests
 
 CORE_HEADERS := \
 	cuda/api.h \
+	$(BACKEND_COMMON)/dlpack.h \
+	$(BACKEND_COMMON)/dlpack_util.hpp \
 	$(BACKEND_COMMON)/engine.hpp \
 	$(BACKEND_COMMON)/host_comm.hpp \
 	$(BACKEND_COMMON)/math.hpp \
@@ -145,7 +147,11 @@ VULKAN_SHADERS := \
 	$(VULKAN_BACKEND)/shaders/v4_ops.comp \
 	$(VULKAN_BACKEND)/shaders/fused.comp \
 	$(VULKAN_BACKEND)/shaders/attention.comp \
-	$(VULKAN_BACKEND)/shaders/optimizer.comp
+	$(VULKAN_BACKEND)/shaders/optimizer.comp \
+	$(VULKAN_BACKEND)/shaders/attention_bwd.comp \
+	$(VULKAN_BACKEND)/shaders/f64_ops.comp \
+	$(VULKAN_BACKEND)/shaders/storage16.comp \
+	$(VULKAN_BACKEND)/shaders/gemm_coopmat.comp
 
 # --- Targets ---
 .PHONY: help test bench cli docs cuda cuda-toolkit metal rocm vulkan cpu opencl webgpu \
@@ -248,7 +254,7 @@ build/vulkan_shaders.inc: $(VULKAN_SHADERS) scripts/compile_vulkan.py | build
 	@test -n "$(GLSLC)" || { echo 'Install shaderc (glslc) to compile Vulkan SPIR-V shaders.'; exit 1; }
 	$(PYTHON) scripts/compile_vulkan.py $(VULKAN_BACKEND)/shaders $@ "$(GLSLC)"
 
-build/libheme_vulkan.so: $(VULKAN_BACKEND)/backend.cpp $(VULKAN_BACKEND)/vk_abi.h $(wildcard $(VULKAN_BACKEND)/vk_ext_shaders.h) build/vulkan_shaders.inc $(CORE_HEADERS) | build
+build/libheme_vulkan.so: $(VULKAN_BACKEND)/backend.cpp $(VULKAN_BACKEND)/vk_abi.h build/vulkan_shaders.inc $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -shared -fPIC -I build $(VULKAN_FLAGS) $< -lvulkan -o $@
 
 build/libheme_cpu.so: $(CPU_BACKEND)/backend.cpp $(CORE_HEADERS) | build
@@ -299,9 +305,6 @@ build/gemm-test: $(BACKEND_TESTS)/gemm.cpp $(CUDA_BACKEND)/gemm.hpp $(BACKEND_CO
 build/abi-v4-test: $(BACKEND_TESTS)/abi_v4.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
 
-build/cpu-backend-test: $(BACKEND_TESTS)/cpu_backend_test.cpp $(CORE_HEADERS) | build
-	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
-
 build/vulkan-v4-test: $(BACKEND_TESTS)/vulkan_v4.cpp $(BACKEND_TESTS)/test_v4_helpers.hpp $(CORE_HEADERS) | build
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -pthread $< -ldl -o $@
 
@@ -313,9 +316,8 @@ test-native: build/libheme_reference.so build/gemm-test build/abi-v4-test
 	./build/abi-v4-test
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_reference.so
 
-test-cpu: cpu build/abi-v4-test build/cpu-backend-test
+test-cpu: cpu build/abi-v4-test
 	./build/abi-v4-test ./build/libheme_cpu.so
-	./build/cpu-backend-test ./build/libheme_cpu.so
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_cpu.so
 
 test-kernels: build/kernel-test

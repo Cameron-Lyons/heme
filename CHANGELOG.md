@@ -68,9 +68,16 @@ releases may introduce breaking changes).
 - Fixed a `u64` integer underflow in `heme/train/data/arrow.blood`
   (`fb_field_pos`) discovered by `fuzz/fuzz_parsers.blood` when a malformed
   Arrow IPC FlatBuffer declares `vlen > buf.len()`.
+- Fixed a crash at process exit on the CPU and Vulkan backends when pinned host
+  buffers were still live, and made `host_alloc_pinned` return `HE_ALLOC`
+  instead of a 64-byte buffer when rounding `byte_len` would overflow.
 
 ### Changed
 
+- Consolidated the native backends' duplicated collectives, stream/event, DLPack,
+  and pinned-memory code into `backends/common/`, and removed redundant copies of
+  checked-in shaders. Building Vulkan now compiles every shader from source, so
+  `glslc` must support `GL_KHR_cooperative_matrix`.
 - Upgraded pinned Blood toolchain and `blas` dependency from `0.0.26` to
   `0.0.28` (updating `.github/actions/setup/blood-toolchain.sha256` across
   Linux x86_64/arm64, macOS arm64, Windows x86_64, and installers, and

@@ -65,19 +65,6 @@ struct RefDeviceBuf {
     std::shared_ptr<RefBufStorage> storage;
 };
 
-struct RefDlPackCtx {
-    std::shared_ptr<RefBufStorage> storage;
-    std::vector<int64_t> shape;
-    std::vector<int64_t> strides;
-};
-
-void ref_dlpack_deleter(DLManagedTensor *self) {
-    if (!self) return;
-    auto *ctx = static_cast<RefDlPackCtx *>(self->manager_ctx);
-    delete ctx;
-    delete self;
-}
-
 struct CustomOpEntry {
     std::string name;
     HemeCustomOpFn fn = nullptr;
@@ -119,7 +106,7 @@ void dequant_block_to_f32(uint32_t dtype, const uint8_t *src, uint64_t count, fl
     }
 }
 
-struct Reference {
+struct Reference : heme::HostCommAdapter<0x48454D4552454634ULL, Reference, heme::HostDirectCommOps<Reference>> {
     static constexpr int32_t virtual_devices = 4;
     static constexpr bool supports_typed_objective = true;
 
@@ -245,161 +232,6 @@ struct Reference {
 
     static int allreduce_mean(Reference **, float **, size_t, uint64_t) {
         return HE_UNSUPPORTED;
-    }
-
-    // --- ABI v4 Communicator & Collectives ---
-
-    static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
-        return RefCommRegistry::instance().create_unique_id(id_out, len_inout);
-    }
-
-    int comm_init_rank(int32_t world_size, int32_t rank, const uint8_t *unique_id,
-                       size_t id_len, void **comm_out) {
-        std::shared_ptr<heme::HostCommGroup> grp;
-        HE_TRY(RefCommRegistry::instance().join(world_size, rank, unique_id, id_len, grp));
-        auto *c = new (std::nothrow) heme::HostComm{std::move(grp), world_size, rank};
-        if (!c) return HE_ALLOC;
-        *comm_out = c;
-        return HE_OK;
-    }
-
-    static int comm_destroy(void *comm) {
-        auto *c = static_cast<heme::HostComm *>(comm);
-        if (c) {
-            if (c->group) RefCommRegistry::instance().leave(c->group, c->rank);
-            delete c;
-        }
-        return HE_OK;
-    }
-
-    static int collective_allreduce(void *comm, Reference **, void *const *buffers,
-                                    const uint64_t *counts, const uint32_t *dtypes,
-                                    size_t world_size, size_t slot_count, uint32_t reduce_op) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<heme::HostComm *>(comm);
-            std::vector<void *> my_slots(buffers, buffers + slot_count);
-            return rc->group->rendezvous(
-                rc->rank, std::move(my_slots), nullptr,
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t s = 0; s < slot_count; ++s) {
-                        for (size_t r = 0; r < ws; ++r) {
-                            if (all_sends[r].size() != slot_count) return HE_INVALID;
-                            per_rank[r] = all_sends[r][s];
-                        }
-                        HE_TRY(heme::host_reduce_in_place(per_rank.data(), ws, counts[s],
-                                                          dtypes[s], reduce_op));
-                    }
-                    return HE_OK;
-                });
-        }
-        std::vector<void *> per_rank(world_size);
-        for (size_t s = 0; s < slot_count; ++s) {
-            for (size_t r = 0; r < world_size; ++r) {
-                per_rank[r] = buffers[r * slot_count + s];
-            }
-            HE_TRY(heme::host_reduce_in_place(per_rank.data(), world_size, counts[s],
-                                              dtypes[s], reduce_op));
-        }
-        return HE_OK;
-    }
-
-    static int collective_broadcast(void *comm, Reference **, void **buffers,
-                                    size_t world_size, uint64_t count,
-                                    uint32_t dtype, int32_t root) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<heme::HostComm *>(comm);
-            if (root < 0 || root >= rc->world_size) return HE_INVALID;
-            return rc->group->rendezvous(
-                rc->rank, {buffers[0]}, nullptr,
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t r = 0; r < ws; ++r) per_rank[r] = all_sends[r][0];
-                    return heme::host_broadcast_bufs(per_rank.data(), ws, count, dtype, root);
-                });
-        }
-        return heme::host_broadcast_bufs(buffers, world_size, count, dtype, root);
-    }
-
-    template <class CheckFn, class OpFn>
-    static int run_two_slot_coll(void *comm, void *const *send_bufs, void **recv_bufs,
-                                 size_t world_size, CheckFn &&check_comm, OpFn &&op_fn) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<heme::HostComm *>(comm);
-            if (!check_comm(rc->world_size)) return HE_INVALID;
-            return rc->group->rendezvous(
-                rc->rank, {send_bufs[0]}, recv_bufs[0],
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &all_recvs) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sb(ws);
-                    for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return op_fn(sb.data(), all_recvs.data(), ws);
-                });
-        }
-        return op_fn(send_bufs, recv_bufs, world_size);
-    }
-
-    static int collective_allgather(void *comm, Reference **, void *const *send_bufs,
-                                    void **recv_bufs, size_t world_size,
-                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
-        return run_two_slot_coll(
-            comm, send_bufs, recv_bufs, world_size,
-            [&](int32_t ws) { return recv_count == send_count * static_cast<uint64_t>(ws); },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return heme::host_allgather_bufs(sb, rb, ws, send_count, dtype);
-            });
-    }
-
-    static int collective_reduce_scatter(void *comm, Reference **, void *const *send_bufs,
-                                         void **recv_bufs, size_t world_size,
-                                         uint64_t send_count, uint64_t recv_count,
-                                         uint32_t dtype, uint32_t reduce_op) {
-        return run_two_slot_coll(
-            comm, send_bufs, recv_bufs, world_size,
-            [&](int32_t ws) { return send_count == recv_count * static_cast<uint64_t>(ws); },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return heme::host_reduce_scatter_bufs(sb, rb, ws, recv_count, dtype, reduce_op);
-            });
-    }
-
-    static int collective_alltoall(void *comm, Reference **, void *const *send_bufs,
-                                   void **recv_bufs, size_t world_size,
-                                   uint64_t total_count, uint32_t dtype) {
-        return run_two_slot_coll(
-            comm, send_bufs, recv_bufs, world_size,
-            [&](int32_t ws) { return (total_count % static_cast<uint64_t>(ws)) == 0; },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return heme::host_alltoall_bufs(sb, rb, ws, total_count, dtype);
-            });
-    }
-
-    int collective_p2p_send(void *comm, const void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<heme::HostComm *>(comm);
-        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!heme::dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload(static_cast<size_t>(bytes));
-        if (bytes > 0) std::memcpy(payload.data(), buf, static_cast<size_t>(bytes));
-        rc->group->p2p_push(rc->rank, peer_rank, std::move(payload));
-        return HE_OK;
-    }
-
-    int collective_p2p_recv(void *comm, void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<heme::HostComm *>(comm);
-        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!heme::dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload;
-        HE_TRY(rc->group->p2p_pop(peer_rank, rc->rank, static_cast<size_t>(bytes), payload));
-        if (bytes > 0) std::memcpy(buf, payload.data(), static_cast<size_t>(bytes));
-        return HE_OK;
     }
 
     bool slot_elided(uint64_t, uint8_t, uint64_t) const { return false; }
@@ -615,40 +447,9 @@ struct Reference {
                              void **dl_managed_out) {
         auto *rb = static_cast<RefDeviceBuf *>(buf);
         if (!rb || !rb->storage) return HE_INVALID;
-        DLDataType dl_dt{};
-        if (!heme::heme_dtype_to_dlpack(rb->storage->dtype, dl_dt)) return HE_INVALID;
-        uint64_t prod = 1;
-        for (int32_t d = 0; d < ndim; ++d) {
-            if (shape[d] <= 0) return HE_INVALID;
-            if (!heme::mul_checked(prod, static_cast<uint64_t>(shape[d]), prod)) return HE_INVALID;
-        }
-        if (prod != rb->storage->count) return HE_INVALID;
-        auto *ctx = new (std::nothrow) RefDlPackCtx{};
-        auto *mt = new (std::nothrow) DLManagedTensor{};
-        if (!ctx || !mt) {
-            delete ctx;
-            delete mt;
-            return HE_ALLOC;
-        }
-        ctx->storage = rb->storage;
-        ctx->shape.assign(shape, shape + ndim);
-        ctx->strides.resize(static_cast<size_t>(ndim));
-        int64_t st = 1;
-        for (int32_t d = ndim - 1; d >= 0; --d) {
-            ctx->strides[static_cast<size_t>(d)] = st;
-            st *= ctx->shape[static_cast<size_t>(d)];
-        }
-        mt->dl_tensor.data = rb->storage->bytes.data();
-        mt->dl_tensor.device = DLDevice{kDLCPU, rb->storage->device};
-        mt->dl_tensor.ndim = ndim;
-        mt->dl_tensor.dtype = dl_dt;
-        mt->dl_tensor.shape = ndim > 0 ? ctx->shape.data() : nullptr;
-        mt->dl_tensor.strides = ndim > 0 ? ctx->strides.data() : nullptr;
-        mt->dl_tensor.byte_offset = 0;
-        mt->manager_ctx = ctx;
-        mt->deleter = ref_dlpack_deleter;
-        *dl_managed_out = mt;
-        return HE_OK;
+        return heme::dlpack_export_box(rb->storage, rb->storage->bytes.data(), kDLCPU,
+                                       rb->storage->device, rb->storage->dtype, rb->storage->count,
+                                       shape, ndim, true, dl_managed_out, HE_INVALID);
     }
 
     static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
@@ -658,26 +459,8 @@ struct Reference {
         if (!mt || !mt->dl_tensor.data) return HE_INVALID;
         if (mt->dl_tensor.device.device_type != kDLCPU) return HE_UNSUPPORTED;
         uint32_t dt = 0;
-        if (!heme::dlpack_to_heme_dtype(mt->dl_tensor.dtype, dt)) return HE_INVALID;
-        uint64_t count = 1;
-        for (int32_t d = 0; d < mt->dl_tensor.ndim; ++d) {
-            if (!mt->dl_tensor.shape || mt->dl_tensor.shape[d] <= 0) return HE_INVALID;
-            if (!heme::mul_checked(count, static_cast<uint64_t>(mt->dl_tensor.shape[d]), count)) {
-                return HE_INVALID;
-            }
-        }
-        uint64_t bytes = 0;
-        if (!heme::dtype_byte_size(dt, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
-        // Verify contiguous row-major strides if provided.
-        if (mt->dl_tensor.strides && mt->dl_tensor.ndim > 0) {
-            int64_t expected = 1;
-            for (int32_t d = mt->dl_tensor.ndim - 1; d >= 0; --d) {
-                if (mt->dl_tensor.shape[d] > 1 && mt->dl_tensor.strides[d] != expected) {
-                    return HE_INVALID;
-                }
-                expected *= mt->dl_tensor.shape[d];
-            }
-        }
+        uint64_t count = 0, bytes = 0;
+        HE_TRY(heme::dlpack_parse_import(mt, dt, count, bytes, true, HE_INVALID, HE_INVALID));
         void *new_buf = nullptr;
         HE_TRY(buf_alloc(dev, count, dt, &new_buf));
         const uint8_t *src =
@@ -757,10 +540,6 @@ struct Reference {
     }
     int stage_validation_slot(const heme::Slot &obj) {
         staged_objective_val = heme::load_scalar_as_f32(obj.raw(), obj.dtype, 0);
-        return HE_OK;
-    }
-    int stage_validation(const float *objective) {
-        staged_objective_val = *objective;
         return HE_OK;
     }
     int finish_validation(float *loss) {

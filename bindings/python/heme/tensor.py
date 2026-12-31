@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import math
 import struct
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -18,12 +17,11 @@ from ._ffi import (
     check_status,
 )
 from .dlpack import (
-    DLDeviceType,
     consume_dlpack_capsule,
     dlpack_device_type_for_kind,
     wrap_dlpack_capsule,
 )
-from .session import Backend
+from .session import Backend, _HandleResource
 
 
 _STRUCT_FMT: dict[DType, str] = {
@@ -103,8 +101,11 @@ def _unflatten(flat: Sequence[Any], shape: Tuple[int, ...]) -> Any:
     ]
 
 
-class Tensor:
+class Tensor(_HandleResource):
     """Device-resident tensor backed by a persistent ABI v4.1 `HemeBuffer`."""
+
+    _closed_msg = "tensor buffer has been freed"
+    _destroy_fn = "heme_c_buffer_free"
 
     def __init__(
         self,
@@ -116,17 +117,11 @@ class Tensor:
     ) -> None:
         self._backend = backend
         self._lib = backend._lib
-        self._handle: Optional[ctypes.c_void_p] = handle
+        self._handle = handle
         self._shape = tuple(int(d) for d in shape)
         self._dtype = DType(dtype)
         self._device = int(device)
         self._numel = _prod(self._shape) if self._shape else 1
-
-    @property
-    def handle(self) -> ctypes.c_void_p:
-        if self._handle is None:
-            raise HemeError(Status.INVALID, "tensor buffer has been freed")
-        return self._handle
 
     @property
     def backend(self) -> Backend:
@@ -387,51 +382,40 @@ class Tensor:
 
     # --- Eager HAL Operations ---
 
-    def _exec_unary(self, op: Op, out_dtype: Optional[DType] = None) -> "Tensor":
-        dt = self._dtype if out_dtype is None else out_dtype
-        out = Tensor.zeros(self._backend, self._shape, dt, device=self._device)
-        spec = HemeSpec()
-        spec.op = int(op)
-        spec.a = 0
-        spec.count = self._numel
-        spec.dtype = int(dt)
-        ins = (ctypes.c_void_p * 1)(self.handle)
+    def _exec_eager(
+        self,
+        spec: HemeSpec,
+        inputs: Sequence[ctypes.c_void_p],
+        out_shape: Tuple[int, ...],
+        out_dtype: DType,
+        label: str,
+    ) -> "Tensor":
+        out = Tensor.zeros(self._backend, out_shape, out_dtype, device=self._device)
+        ins = (ctypes.c_void_p * len(inputs))(*inputs)
         rc = self._lib.heme_c_exec_eager_op(
             self._backend.handle,
             self._device,
             ctypes.byref(spec),
             ins,
-            1,
+            len(inputs),
             out.handle,
             int(MathMode.PEDANTIC_F32),
         )
-        check_status(self._lib, rc, f"exec_eager_op({op.name})")
+        check_status(self._lib, rc, f"exec_eager_op({label})")
         return out
+
+    def _exec_unary(self, op: Op, out_dtype: Optional[DType] = None) -> "Tensor":
+        dt = self._dtype if out_dtype is None else out_dtype
+        spec = HemeSpec(op=int(op), a=0, count=self._numel, dtype=int(dt))
+        return self._exec_eager(spec, (self.handle,), self._shape, dt, op.name)
 
     def _exec_binary(self, op: Op, other: "Tensor") -> "Tensor":
         if self._shape != other._shape:
             raise ValueError(f"shape mismatch for {op.name}: {self._shape} vs {other._shape}")
         if self._device != other._device:
             raise ValueError(f"device mismatch: {self._device} vs {other._device}")
-        out = Tensor.zeros(self._backend, self._shape, self._dtype, device=self._device)
-        spec = HemeSpec()
-        spec.op = int(op)
-        spec.a = 0
-        spec.b = 1
-        spec.count = self._numel
-        spec.dtype = int(self._dtype)
-        ins = (ctypes.c_void_p * 2)(self.handle, other.handle)
-        rc = self._lib.heme_c_exec_eager_op(
-            self._backend.handle,
-            self._device,
-            ctypes.byref(spec),
-            ins,
-            2,
-            out.handle,
-            int(MathMode.PEDANTIC_F32),
-        )
-        check_status(self._lib, rc, f"exec_eager_op({op.name})")
-        return out
+        spec = HemeSpec(op=int(op), a=0, b=1, count=self._numel, dtype=int(self._dtype))
+        return self._exec_eager(spec, (self.handle, other.handle), self._shape, self._dtype, op.name)
 
     def add(self, other: "Tensor") -> "Tensor":
         return self._exec_binary(Op.ADD, other)
@@ -479,28 +463,8 @@ class Tensor:
         k2, n = other._shape
         if k1 != k2:
             raise ValueError(f"matmul inner dimension mismatch: {k1} != {k2}")
-        out = Tensor.zeros(self._backend, (m, n), self._dtype, device=self._device)
-        spec = HemeSpec()
-        spec.op = int(Op.MATMUL)
-        spec.a = 0
-        spec.b = 1
-        spec.rows = m
-        spec.cols = n
-        spec.inner = k1
-        spec.count = m * n
-        spec.dtype = int(self._dtype)
-        ins = (ctypes.c_void_p * 2)(self.handle, other.handle)
-        rc = self._lib.heme_c_exec_eager_op(
-            self._backend.handle,
-            self._device,
-            ctypes.byref(spec),
-            ins,
-            2,
-            out.handle,
-            int(MathMode.PEDANTIC_F32),
-        )
-        check_status(self._lib, rc, "exec_eager_op(MATMUL)")
-        return out
+        spec = HemeSpec(op=int(Op.MATMUL), a=0, b=1, rows=m, cols=n, inner=k1, count=m * n, dtype=int(self._dtype))
+        return self._exec_eager(spec, (self.handle, other.handle), (m, n), self._dtype, "MATMUL")
 
     def __add__(self, other: "Tensor") -> "Tensor":
         return self.add(other)
@@ -520,20 +484,6 @@ class Tensor:
     def __matmul__(self, other: "Tensor") -> "Tensor":
         return self.matmul(other)
 
-    def close(self) -> None:
-        if self._handle is not None:
-            self._lib.heme_c_buffer_free(self._handle)
-            self._handle = None
-
-    def __enter__(self) -> "Tensor":
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        self.close()
-
     def __repr__(self) -> str:
         return f"Tensor(shape={self._shape}, dtype={self._dtype.name}, device={self._device})"
 
@@ -544,7 +494,3 @@ def from_numpy(backend: Backend, array: Any, *, device: int = 0) -> Tensor:
 
 def from_dlpack(backend: Backend, ext_tensor: Any, *, device: int = 0) -> Tensor:
     return Tensor.from_dlpack(backend, ext_tensor, device=device)
-
-
-def _check_close(a: float, b: float, tol: float = 1e-5) -> bool:
-    return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= tol

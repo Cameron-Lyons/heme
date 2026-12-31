@@ -856,11 +856,6 @@ public:
         return supports_gemm_typed(m, n, k, batches, trans_a, trans_b, epi, bias,
                                    HE_DTYPE_F32, HE_DTYPE_F32, HE_DTYPE_F32, add_c, HE_DTYPE_F32);
     }
-
-    bool supports_epilogue(int m, int n, int k, bool trans_a, bool trans_b,
-                           LtEpilogue epi, const float *bias, bool add_c = false) {
-        return supports_gemm(m, n, k, 1, trans_a, trans_b, epi, bias, add_c);
-    }
 };
 
 } // namespace heme

@@ -610,30 +610,10 @@ vec2 ds_add_f(vec2 a, float b) {
     return vec2(hi, lo);
 }
 
-vec2 ds_add(vec2 a, vec2 b) {
-    precise float s = a.x + b.x;
-    if (!heme_isfinite(s)) return vec2(s, 0.0);
-    precise float v = s - a.x;
-    precise float e = (a.x - (s - v)) + (b.x - v);
-    precise float t = (a.y + b.y) + e;
-    precise float hi = s + t;
-    precise float lo = t - (hi - s);
-    return vec2(hi, lo);
-}
-
 vec2 ds_mul_f(vec2 a, float b) {
     precise float p = a.x * b;
     if (!heme_isfinite(p)) return vec2(p, 0.0);
     precise float e = fma(a.x, b, -p) + a.y * b;
-    precise float hi = p + e;
-    precise float lo = e - (hi - p);
-    return vec2(hi, lo);
-}
-
-vec2 ds_mul(vec2 a, vec2 b) {
-    precise float p = a.x * b.x;
-    if (!heme_isfinite(p)) return vec2(p, 0.0);
-    precise float e = fma(a.x, b.x, -p) + (a.x * b.y + a.y * b.x);
     precise float hi = p + e;
     precise float lo = e - (hi - p);
     return vec2(hi, lo);
@@ -945,3 +925,75 @@ float quantize_gemm_operand(float x, uint mode) {
     if (mode == MATH_FP8_E5M2) return f8_e5m2_to_f32(f32_to_f8_e5m2_rne(x));
     return x;
 }
+
+#define HEME_DEFINE_LOAD_F16_F32(FN, BUF)                                              \
+    float FN(uint base_byte, uint dt, uint idx) {                                      \
+        if (dt == DTYPE_F32) return uintBitsToFloat(BUF[(base_byte >> 2u) + idx]);     \
+        uint bo = base_byte + (idx << 1u);                                             \
+        uint h = (BUF[bo >> 2u] >> ((bo & 2u) * 8u)) & 0xffffu;                        \
+        return (dt == DTYPE_F16) ? f16_to_f32(h) : bf16_to_f32(h);                     \
+    }
+
+#define HEME_DEFINE_STORE_F16_F32(FN, BUF)                                             \
+    void FN(uint base_byte, uint dt, uint idx, float v) {                              \
+        if (dt == DTYPE_F32) { BUF[(base_byte >> 2u) + idx] = floatBitsToUint(v); return; } \
+        uint bo = base_byte + (idx << 1u);                                             \
+        uint widx = bo >> 2u;                                                          \
+        uint shift = (bo & 2u) * 8u;                                                   \
+        uint mask = ~(0xffffu << shift);                                               \
+        uint ins = (encode_u16_from_f32(dt, v) & 0xffffu) << shift;                    \
+        uint expected = BUF[widx];                                                     \
+        for (;;) {                                                                     \
+            uint prev = atomicCompSwap(BUF[widx], expected, (expected & mask) | ins);  \
+            if (prev == expected) break;                                               \
+            expected = prev;                                                           \
+        }                                                                              \
+    }
+
+#ifdef HEME_DEFINE_WG_REDUCE
+shared float s_sg_f[32];
+shared uint s_sg_v[32];
+shared float s_bcast;
+
+float wg_sum_f32(float val) {
+    float sg = subgroupAdd(val);
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) s_sg_f[sg_id] = sg;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        vec2 tot = vec2(0.0, 0.0);
+        for (uint s = 0u; s < num_sg; ++s) tot = ds_add_f(tot, s_sg_f[s]);
+        s_bcast = ds_to_float(tot);
+    }
+    barrier();
+    return s_bcast;
+}
+
+float wg_max_nan(float val, bool has_val) {
+    bool sg_valid = subgroupAny(has_val);
+    bool sg_nan = subgroupAny(has_val && heme_isnan(val));
+    float masked = (has_val && !heme_isnan(val)) ? val : -heme_inf();
+    float sg_m = sg_nan ? heme_nan() : subgroupMax(masked);
+    uint sg_id = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    if (subgroupElect()) {
+        s_sg_f[sg_id] = sg_m;
+        s_sg_v[sg_id] = sg_valid ? 1u : 0u;
+    }
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        float peak = -heme_inf();
+        bool have = false;
+        for (uint s = 0u; s < num_sg; ++s) {
+            if (s_sg_v[s] != 0u) {
+                peak = have ? heme_max_nan(peak, s_sg_f[s]) : s_sg_f[s];
+                have = true;
+            }
+        }
+        s_bcast = peak;
+    }
+    barrier();
+    return s_bcast;
+}
+#endif

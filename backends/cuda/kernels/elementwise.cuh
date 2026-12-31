@@ -316,9 +316,10 @@ __global__ void broadcast2d_vec4_kernel(uint64_t op, uint64_t rows, uint64_t qua
 
 // Batched 2D matrix transpose: input [batches, dst_cols, dst_rows] -> output [batches, dst_rows, dst_cols].
 // Interior full-tile fast path avoids per-element bounds branches.
-__global__ void transpose_kernel(uint64_t batches, uint64_t dst_rows, uint64_t dst_cols,
-                                 const float * __restrict__ x, float * __restrict__ out) {
-    __shared__ float tile[32][33];
+template <typename T>
+__device__ HEME_FORCEINLINE void transpose_tile_impl(uint64_t batches, uint64_t dst_rows, uint64_t dst_cols,
+                                                     const T * __restrict__ x, T * __restrict__ out) {
+    __shared__ T tile[32][33];
     const uint64_t plane = dst_rows * dst_cols;
     const uint64_t bx_r = uint64_t(blockIdx.x) * 32;
     const uint64_t by_c = uint64_t(blockIdx.y) * 32;
@@ -330,8 +331,8 @@ __global__ void transpose_kernel(uint64_t batches, uint64_t dst_rows, uint64_t d
     const bool r_in_ok = r_in < dst_rows;
     const bool c_out_ok = c_out < dst_cols;
     for (uint64_t batch = blockIdx.z; batch < batches; batch += gridDim.z) {
-        const float *src = x + batch * plane;
-        float *dst = out + batch * plane;
+        const T *src = x + batch * plane;
+        T *dst = out + batch * plane;
         if (full_tile) {
 #ifdef __CUDACC__
 #pragma unroll
@@ -367,6 +368,11 @@ __global__ void transpose_kernel(uint64_t batches, uint64_t dst_rows, uint64_t d
         }
         if (batch + gridDim.z < batches) __syncthreads();
     }
+}
+
+__global__ void transpose_kernel(uint64_t batches, uint64_t dst_rows, uint64_t dst_cols,
+                                 const float * __restrict__ x, float * __restrict__ out) {
+    transpose_tile_impl<float>(batches, dst_rows, dst_cols, x, out);
 }
 
 // Dedicated [0, 2, 1, 3] permute: input [d0, d2, d1, d3] -> output [d0, d1, d2, d3].
@@ -733,55 +739,7 @@ __global__ void broadcast2d_half_kernel(uint64_t op, uint64_t rows, uint64_t qua
 __global__ void transpose_half_kernel(uint64_t batches, uint64_t dst_rows, uint64_t dst_cols,
                                       const uint16_t * __restrict__ x,
                                       uint16_t * __restrict__ out) {
-    __shared__ uint16_t tile[32][33];
-    const uint64_t plane = dst_rows * dst_cols;
-    const uint64_t bx_r = uint64_t(blockIdx.x) * 32;
-    const uint64_t by_c = uint64_t(blockIdx.y) * 32;
-    const uint64_t r_in = bx_r + threadIdx.x;
-    const uint64_t c_out = by_c + threadIdx.x;
-    const uint64_t c_base = by_c + threadIdx.y;
-    const uint64_t r_base = bx_r + threadIdx.y;
-    const bool full_tile = (bx_r + 32 <= dst_rows) && (by_c + 32 <= dst_cols);
-    const bool r_in_ok = r_in < dst_rows;
-    const bool c_out_ok = c_out < dst_cols;
-    for (uint64_t batch = blockIdx.z; batch < batches; batch += gridDim.z) {
-        const uint16_t *src = x + batch * plane;
-        uint16_t *dst = out + batch * plane;
-        if (full_tile) {
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-            for (unsigned k = 0; k < 32; k += 8) {
-                tile[threadIdx.y + k][threadIdx.x] = src[(c_base + k) * dst_rows + r_in];
-            }
-            __syncthreads();
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-            for (unsigned k = 0; k < 32; k += 8) {
-                dst[(r_base + k) * dst_cols + c_out] = tile[threadIdx.x][threadIdx.y + k];
-            }
-        } else {
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-            for (unsigned k = 0; k < 32; k += 8) {
-                const uint64_t c_in = c_base + k;
-                if (r_in_ok && c_in < dst_cols)
-                    tile[threadIdx.y + k][threadIdx.x] = src[c_in * dst_rows + r_in];
-            }
-            __syncthreads();
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-            for (unsigned k = 0; k < 32; k += 8) {
-                const uint64_t r_out = r_base + k;
-                if (r_out < dst_rows && c_out_ok)
-                    dst[r_out * dst_cols + c_out] = tile[threadIdx.x][threadIdx.y + k];
-            }
-        }
-        if (batch + gridDim.z < batches) __syncthreads();
-    }
+    transpose_tile_impl<uint16_t>(batches, dst_rows, dst_cols, x, out);
 }
 
 // Native 16-bit (FP16 / BF16) [0, 2, 1, 3] head permute (64-bit vectorized along d3).

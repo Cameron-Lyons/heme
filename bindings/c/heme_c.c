@@ -476,20 +476,13 @@ int heme_c_session_read_async(
     return session->backend->api->read_async(session->context, slot, data, byte_len, stream->stream);
 }
 
-int heme_c_buffer_alloc(
+static int wrap_buffer(
     HemeBackend *backend,
     int32_t device,
     uint64_t count,
     uint32_t dtype,
+    void *raw,
     HemeBuffer **out_buffer) {
-    if (!backend || !backend->api || !out_buffer) return HE_INVALID;
-    *out_buffer = NULL;
-    if (!backend->api->buf_alloc || !backend->api->buf_free) return HE_UNSUPPORTED;
-
-    void *raw = NULL;
-    int rc = backend->api->buf_alloc(device, count, dtype, &raw);
-    if (rc != HE_OK) return rc;
-
     HemeBuffer *hb = (HemeBuffer *)calloc(1, sizeof(*hb));
     if (!hb) {
         backend->api->buf_free(raw);
@@ -503,6 +496,22 @@ int heme_c_buffer_alloc(
     hb->dtype = dtype;
     *out_buffer = hb;
     return HE_OK;
+}
+
+int heme_c_buffer_alloc(
+    HemeBackend *backend,
+    int32_t device,
+    uint64_t count,
+    uint32_t dtype,
+    HemeBuffer **out_buffer) {
+    if (!backend || !backend->api || !out_buffer) return HE_INVALID;
+    *out_buffer = NULL;
+    if (!backend->api->buf_alloc || !backend->api->buf_free) return HE_UNSUPPORTED;
+
+    void *raw = NULL;
+    int rc = backend->api->buf_alloc(device, count, dtype, &raw);
+    if (rc != HE_OK) return rc;
+    return wrap_buffer(backend, device, count, dtype, raw, out_buffer);
 }
 
 void heme_c_buffer_free(HemeBuffer *buffer) {
@@ -630,19 +639,8 @@ int heme_c_buffer_from_dlpack(
     uint32_t dtype = HE_DTYPE_F32;
     int rc = backend->api->dlpack_import(device, (void *)dlpack, &raw, &count, &dtype);
     if (rc != HE_OK) return rc;
-
-    HemeBuffer *hb = (HemeBuffer *)calloc(1, sizeof(*hb));
-    if (!hb) {
-        backend->api->buf_free(raw);
-        return HE_ALLOC;
-    }
-    backend_retain(backend);
-    hb->backend = backend;
-    hb->buf = raw;
-    hb->device = device;
-    hb->count = count;
-    hb->dtype = dtype;
-    *out_buffer = hb;
+    rc = wrap_buffer(backend, device, count, dtype, raw, out_buffer);
+    if (rc != HE_OK) return rc;
     if (out_count) *out_count = count;
     if (out_dtype) *out_dtype = dtype;
     return HE_OK;
@@ -674,19 +672,7 @@ int heme_c_ipc_import(
     void *raw = NULL;
     int rc = backend->api->ipc_import_handle(device, handle, len, count, dtype, &raw);
     if (rc != HE_OK) return rc;
-    HemeBuffer *hb = (HemeBuffer *)calloc(1, sizeof(*hb));
-    if (!hb) {
-        backend->api->buf_free(raw);
-        return HE_ALLOC;
-    }
-    backend_retain(backend);
-    hb->backend = backend;
-    hb->buf = raw;
-    hb->device = device;
-    hb->count = count;
-    hb->dtype = dtype;
-    *out_buffer = hb;
-    return HE_OK;
+    return wrap_buffer(backend, device, count, dtype, raw, out_buffer);
 }
 
 int heme_c_comm_unique_id(HemeBackend *backend, uint8_t *id_out, size_t *len_inout) {
@@ -732,16 +718,11 @@ void heme_c_comm_destroy(HemeComm *comm) {
     free(comm);
 }
 
-int heme_c_collective_allreduce(
-    HemeComm *comm,
+static int collect_session_ctxs(
     HemeSession *const *sessions,
     size_t world_size,
-    const uint64_t *slots,
-    size_t slot_count,
-    uint32_t reduce_op) {
-    if (!comm || !comm->backend || !sessions || world_size == 0 || !slots) return HE_INVALID;
-    if (!comm->backend->api->collective_allreduce) return HE_UNSUPPORTED;
-    void *stack_ctxs[16] = {0};
+    void **stack_ctxs,
+    void ***out_ctxs) {
     void **ctxs = stack_ctxs;
     if (world_size > 16) {
         ctxs = (void **)malloc(world_size * sizeof(void *));
@@ -754,7 +735,24 @@ int heme_c_collective_allreduce(
         }
         ctxs[i] = sessions[i]->context;
     }
-    int rc = comm->backend->api->collective_allreduce(
+    *out_ctxs = ctxs;
+    return HE_OK;
+}
+
+int heme_c_collective_allreduce(
+    HemeComm *comm,
+    HemeSession *const *sessions,
+    size_t world_size,
+    const uint64_t *slots,
+    size_t slot_count,
+    uint32_t reduce_op) {
+    if (!comm || !comm->backend || !sessions || world_size == 0 || !slots) return HE_INVALID;
+    if (!comm->backend->api->collective_allreduce) return HE_UNSUPPORTED;
+    void *stack_ctxs[16] = {0};
+    void **ctxs = NULL;
+    int rc = collect_session_ctxs(sessions, world_size, stack_ctxs, &ctxs);
+    if (rc != HE_OK) return rc;
+    rc = comm->backend->api->collective_allreduce(
         comm->comm, ctxs, world_size, slots, slot_count, reduce_op);
     if (ctxs != stack_ctxs) free(ctxs);
     return rc;
@@ -769,19 +767,10 @@ int heme_c_collective_broadcast(
     if (!comm || !comm->backend || !sessions || world_size == 0) return HE_INVALID;
     if (!comm->backend->api->collective_broadcast) return HE_UNSUPPORTED;
     void *stack_ctxs[16] = {0};
-    void **ctxs = stack_ctxs;
-    if (world_size > 16) {
-        ctxs = (void **)malloc(world_size * sizeof(void *));
-        if (!ctxs) return HE_ALLOC;
-    }
-    for (size_t i = 0; i < world_size; ++i) {
-        if (!sessions[i]) {
-            if (ctxs != stack_ctxs) free(ctxs);
-            return HE_INVALID;
-        }
-        ctxs[i] = sessions[i]->context;
-    }
-    int rc = comm->backend->api->collective_broadcast(comm->comm, ctxs, world_size, slot, root);
+    void **ctxs = NULL;
+    int rc = collect_session_ctxs(sessions, world_size, stack_ctxs, &ctxs);
+    if (rc != HE_OK) return rc;
+    rc = comm->backend->api->collective_broadcast(comm->comm, ctxs, world_size, slot, root);
     if (ctxs != stack_ctxs) free(ctxs);
     return rc;
 }

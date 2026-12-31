@@ -53,17 +53,6 @@ struct CudaBufHandle {
     std::shared_ptr<CudaBufStorage> storage;
 };
 
-struct CudaDlpackManager {
-    std::shared_ptr<CudaBufStorage> storage;
-    int64_t shape[HEME_RANK]{};
-};
-
-inline void cuda_dlpack_deleter(DLManagedTensor *self) {
-    if (!self) return;
-    delete static_cast<CudaDlpackManager *>(self->manager_ctx);
-    delete self;
-}
-
 inline int matmul_f64(cublasHandle_t blas, const HemeSpec &s,
                       const double *a, const double *b, double *out) {
     const int m = static_cast<int>(s.rows);
@@ -1950,63 +1939,23 @@ struct Cuda {
                              void **dl_managed_out) {
         auto *h = static_cast<CudaBufHandle *>(buf);
         if (!h || !h->storage) return HE_INVALID;
-        DLDataType dldt{};
-        if (!heme_dtype_to_dlpack(h->storage->dtype, dldt)) return HE_UNSUPPORTED;
-        uint64_t expected = 1;
-        for (int32_t d = 0; d < ndim; ++d) {
-            if (shape[d] <= 0) return HE_INVALID;
-            if (!mul_checked(expected, static_cast<uint64_t>(shape[d]), expected)) return HE_INVALID;
-        }
-        if (expected != h->storage->count) return HE_INVALID;
-
-        auto *mgr = new (std::nothrow) CudaDlpackManager{};
-        auto *dlm = new (std::nothrow) DLManagedTensor{};
-        if (!mgr || !dlm) {
-            delete mgr;
-            delete dlm;
-            return HE_ALLOC;
-        }
-        mgr->storage = h->storage;
-        for (int32_t d = 0; d < ndim; ++d) mgr->shape[d] = shape[d];
-        dlm->dl_tensor.data = h->storage->ptr;
-        dlm->dl_tensor.device = DLDevice{kDLCUDA, h->storage->device};
-        dlm->dl_tensor.ndim = ndim;
-        dlm->dl_tensor.dtype = dldt;
-        dlm->dl_tensor.shape = ndim > 0 ? mgr->shape : nullptr;
-        dlm->dl_tensor.strides = nullptr;
-        dlm->dl_tensor.byte_offset = 0;
-        dlm->manager_ctx = mgr;
-        dlm->deleter = cuda_dlpack_deleter;
-        *dl_managed_out = dlm;
-        return HE_OK;
+        return dlpack_export_box(h->storage, h->storage->ptr, kDLCUDA, h->storage->device,
+                                 h->storage->dtype, h->storage->count, shape, ndim, false,
+                                 dl_managed_out);
     }
 
     static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
                              uint64_t *count_out, uint32_t *dtype_out) {
         auto *dlm = static_cast<DLManagedTensor *>(dl_managed);
+        if (!dlm) return HE_INVALID;
         const DLTensor &t = dlm->dl_tensor;
         if (t.device.device_type != kDLCUDA && t.device.device_type != kDLCUDAManaged) {
             return HE_UNSUPPORTED;
         }
         if (t.device.device_type == kDLCUDA && t.device.device_id != dev) return HE_DEVICE;
-        if (t.ndim < 0 || t.ndim > HEME_RANK || (t.ndim > 0 && !t.shape)) return HE_INVALID;
         uint32_t hdt = 0;
-        if (!dlpack_to_heme_dtype(t.dtype, hdt)) return HE_UNSUPPORTED;
-        uint64_t count = 1;
-        for (int32_t d = 0; d < t.ndim; ++d) {
-            if (t.shape[d] <= 0) return HE_INVALID;
-            if (!mul_checked(count, static_cast<uint64_t>(t.shape[d]), count)) return HE_INVALID;
-        }
-        if (t.strides != nullptr) {
-            int64_t expected_stride = 1;
-            for (int32_t d = t.ndim - 1; d >= 0; --d) {
-                if (t.shape[d] > 1 && t.strides[d] != expected_stride) return HE_UNSUPPORTED;
-                expected_stride *= t.shape[d];
-            }
-        }
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(hdt, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
-        if (!t.data && bytes > 0) return HE_INVALID;
+        uint64_t count = 0, bytes = 0;
+        HE_TRY(dlpack_parse_import(dlm, hdt, count, bytes));
 
         auto st = std::make_shared<CudaBufStorage>();
         st->device = dev;
@@ -2067,22 +2016,6 @@ struct Cuda {
         return HE_OK;
     }
 };
-
-// Direct C entrypoint for packed varlen FlashAttention (also ensures all Dh=32..256 varlen
-// kernels are compiled and verified zero-spill across sm_75..sm_120 by `make check-cuda`).
-int heme_cuda_flash_attn_varlen(
-    cudaStream_t stream, uint32_t num_seqs, uint32_t max_seqlen_q,
-    uint32_t Hq, uint32_t Hkv, uint32_t Dh,
-    const int32_t *cu_seqlens_q, const int32_t *cu_seqlens_k,
-    const float *Q, const float *K, const float *V,
-    float scale, int32_t window_size, bool causal,
-    float dropout_p, uint64_t dropout_seed,
-    float *O, float *LSE) {
-    launch_flash_attn_varlen_fwd(stream, num_seqs, max_seqlen_q, Hq, Hkv, Dh,
-                                 cu_seqlens_q, cu_seqlens_k, Q, K, V, scale,
-                                 window_size, causal, dropout_p, dropout_seed, O, LSE);
-    return status(cudaGetLastError());
-}
 
 } // namespace heme
 

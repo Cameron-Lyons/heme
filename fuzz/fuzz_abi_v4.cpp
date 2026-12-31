@@ -62,20 +62,6 @@ struct ByteReader {
         if (pos >= size) return 0;
         return data[pos++];
     }
-
-    uint32_t u32() {
-        uint32_t v = 0;
-        for (int i = 0; i < 4; ++i) {
-            v |= static_cast<uint32_t>(u8()) << (i * 8);
-        }
-        return v;
-    }
-
-    uint64_t u64() {
-        uint64_t lo = u32();
-        uint64_t hi = u32();
-        return lo | (hi << 32);
-    }
 };
 
 void fuzz_session_api(const HemeApi *api, ByteReader &r) {

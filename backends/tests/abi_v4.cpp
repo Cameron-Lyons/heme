@@ -11,11 +11,72 @@
 namespace {
 
 using heme_test::close;
+using heme_test::close_lib;
 using heme_test::encode_nf4;
 using heme_test::encode_q4_0;
 using heme_test::encode_q8_0;
 using heme_test::load_api;
 using heme_test::test_collectives_local_and_multirank;
+using heme_test::test_trailing_abi_extensions;
+
+void test_device_discovery_and_large_gemm(const HemeApi *api) {
+    int32_t count = 0;
+    assert(api->device_count(&count) == HE_OK && count >= 1);
+    HemeDeviceInfo info{};
+    assert(api->device_info(0, &info) == HE_OK);
+    assert(info.ordinal == 0 && info.memory_bytes > 0 && info.name[0] != '\0');
+    assert(api->device_info(-1, &info) == HE_DEVICE);
+    assert(api->device_info(count, &info) == HE_DEVICE);
+
+    // 67 x 73 @ 73 x 59 exercises SIMD unaligned tails, multi-threading, and optional CBLAS.
+    constexpr uint64_t M = 67, K = 73, N = 59;
+    std::vector<float> A(M * K), B(K * N), ref(M * N, 0.0f);
+    for (size_t i = 0; i < A.size(); ++i) A[i] = std::sin(static_cast<float>(i) * 0.13f);
+    for (size_t i = 0; i < B.size(); ++i) B[i] = std::cos(static_cast<float>(i) * 0.17f);
+    for (uint64_t m = 0; m < M; ++m) {
+        for (uint64_t n = 0; n < N; ++n) {
+            double s = 0.0;
+            for (uint64_t k = 0; k < K; ++k) s += double(A[m * K + k]) * double(B[k * N + n]);
+            ref[m * N + n] = static_cast<float>(s);
+        }
+    }
+    void *ctx = nullptr;
+    assert(api->open(0, 3, &ctx) == HE_OK);
+    HemeSpec sa{}; sa.op = HE_LEAF; sa.count = M * K;
+    HemeSpec sb{}; sb.op = HE_LEAF; sb.count = K * N;
+    HemeSpec sm{}; sm.op = HE_MATMUL; sm.a = 0; sm.b = 1;
+    sm.rows = M; sm.cols = N; sm.inner = K; sm.count = M * N;
+    assert(api->append(ctx, &sa, A.data(), A.size()) == HE_OK);
+    assert(api->append(ctx, &sb, B.data(), B.size()) == HE_OK);
+    assert(api->append(ctx, &sm, nullptr, 0) == HE_OK);
+    assert(api->forward(ctx, 3) == HE_OK);
+    std::vector<float> out(M * N);
+    assert(api->read(ctx, 2, out.data(), out.size()) == HE_OK);
+    for (size_t i = 0; i < out.size(); ++i) close(out[i], ref[i], 1e-3f);
+    api->close(ctx);
+
+    // Exact F64 DGEMM check (precision beyond float32).
+    constexpr uint64_t DM = 17, DK = 19, DN = 15;
+    std::vector<double> DA(DM * DK), DB(DK * DN), dref(DM * DN, 0.0);
+    for (size_t i = 0; i < DA.size(); ++i) DA[i] = 1.0 + 1e-9 * static_cast<double>(i);
+    for (size_t i = 0; i < DB.size(); ++i) DB[i] = -0.5 + 1e-9 * static_cast<double>((i * 3) % 29);
+    for (uint64_t m = 0; m < DM; ++m)
+        for (uint64_t n = 0; n < DN; ++n)
+            for (uint64_t k = 0; k < DK; ++k) dref[m * DN + n] += DA[m * DK + k] * DB[k * DN + n];
+    assert(api->open(0, 3, &ctx) == HE_OK);
+    HemeSpec sda{}; sda.op = HE_LEAF; sda.count = DM * DK; sda.dtype = HE_DTYPE_F64;
+    HemeSpec sdb{}; sdb.op = HE_LEAF; sdb.count = DK * DN; sdb.dtype = HE_DTYPE_F64;
+    HemeSpec sdm{}; sdm.op = HE_MATMUL; sdm.a = 0; sdm.b = 1;
+    sdm.rows = DM; sdm.cols = DN; sdm.inner = DK; sdm.count = DM * DN; sdm.dtype = HE_DTYPE_F64;
+    assert(api->append_typed(ctx, &sda, reinterpret_cast<const uint8_t *>(DA.data()), DA.size() * sizeof(double)) == HE_OK);
+    assert(api->append_typed(ctx, &sdb, reinterpret_cast<const uint8_t *>(DB.data()), DB.size() * sizeof(double)) == HE_OK);
+    assert(api->append_typed(ctx, &sdm, nullptr, 0) == HE_OK);
+    assert(api->forward(ctx, 3) == HE_OK);
+    std::vector<double> dout(DM * DN);
+    assert(api->read_bytes(ctx, 2, reinterpret_cast<uint8_t *>(dout.data()), dout.size() * sizeof(double)) == HE_OK);
+    for (size_t i = 0; i < dout.size(); ++i) assert(std::fabs(dout[i] - dref[i]) < 1e-11);
+    api->close(ctx);
+}
 
 void test_native_storage_and_cast(const HemeApi *api) {
     // 1. Native FP16, BF16, FP8_E4M3, FP8_E5M2 storage_dtype sessions + memory_stats savings.
@@ -586,166 +647,26 @@ void test_flash_attn_varlen(const HemeApi *api) {
     api->close(ctx);
 }
 
-void test_trailing_abi_extensions(const HemeApi *api) {
-    assert(api->stream_create && api->stream_destroy && api->stream_sync);
-    assert(api->event_create && api->event_destroy && api->event_record && api->event_wait);
-    assert(api->forward_async && api->train_async && api->write_async && api->read_async);
-    assert(api->collective_wait && api->collective_poll);
-    assert(api->buf_alloc && api->buf_free && api->buf_write && api->buf_read &&
-           api->buf_copy_d2d && api->exec_eager_op);
-    assert(api->slot_copy_d2d && api->slot_alias_buf);
-    assert(api->host_alloc_pinned && api->host_free_pinned);
-    assert(api->dlpack_export && api->dlpack_import);
-    assert(api->ipc_export_handle && api->ipc_import_handle);
-
-    // 1. Streams, events, async forward/write/read, collective_wait/poll.
-    {
-        void *ctx = nullptr;
-        assert(api->open(0, 3, &ctx) == HE_OK);
-        void *st = nullptr, *ev = nullptr;
-        assert(api->stream_create(ctx, &st) == HE_OK && st != nullptr);
-        assert(api->event_create(ctx, &ev) == HE_OK && ev != nullptr);
-        const float x[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-        const float y[4] = {10.0f, 20.0f, 30.0f, 40.0f};
-        HemeSpec sx{}; sx.op = HE_LEAF; sx.count = 4;
-        HemeSpec sy{}; sy.op = HE_LEAF; sy.count = 4;
-        HemeSpec sz{}; sz.op = HE_ADD; sz.a = 0; sz.b = 1; sz.count = 4;
-        assert(api->append(ctx, &sx, x, 4) == HE_OK);
-        assert(api->append(ctx, &sy, y, 4) == HE_OK);
-        assert(api->append(ctx, &sz, nullptr, 0) == HE_OK);
-
-        const float x2[4] = {2.0f, 3.0f, 4.0f, 5.0f};
-        assert(api->write_async(ctx, 0, reinterpret_cast<const uint8_t *>(x2), sizeof(x2), st) == HE_OK);
-        assert(api->forward_async(ctx, 3, st) == HE_OK);
-        assert(api->event_record(ctx, ev, st) == HE_OK);
-        assert(api->event_wait(ctx, st, ev) == HE_OK);
-        float out[4]{};
-        assert(api->read_async(ctx, 2, reinterpret_cast<uint8_t *>(out), sizeof(out), st) == HE_OK);
-        assert(api->stream_sync(ctx, st) == HE_OK);
-        for (int i = 0; i < 4; ++i) close(out[i], x2[i] + y[i]);
-
-        int32_t done = 0;
-        assert(api->collective_wait(nullptr, ctx, st) == HE_OK);
-        assert(api->collective_poll(nullptr, ctx, &done) == HE_OK && done == 1);
-
-        assert(api->event_destroy(ctx, ev) == HE_OK);
-        assert(api->stream_destroy(ctx, st) == HE_OK);
-        api->close(ctx);
-    }
-
-    // 2. Persistent device buffers, buf_copy_d2d, exec_eager_op, slot_copy_d2d, slot_alias_buf.
-    {
-        void *ba = nullptr, *bb = nullptr, *bc = nullptr;
-        assert(api->buf_alloc(0, 4, HE_DTYPE_F32, &ba) == HE_OK);
-        assert(api->buf_alloc(0, 4, HE_DTYPE_F32, &bb) == HE_OK);
-        assert(api->buf_alloc(0, 4, HE_DTYPE_F32, &bc) == HE_OK);
-        const float va[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-        assert(api->buf_write(ba, reinterpret_cast<const uint8_t *>(va), sizeof(va)) == HE_OK);
-        assert(api->buf_copy_d2d(bb, 0, ba, 0, sizeof(va)) == HE_OK);
-
-        HemeSpec add_spec{};
-        add_spec.op = HE_ADD; add_spec.a = 0; add_spec.b = 1; add_spec.count = 4;
-        void *ins[2] = {ba, bb};
-        assert(api->exec_eager_op(0, &add_spec, ins, 2, bc, HE_MATH_PEDANTIC_F32) == HE_OK);
-        float vc[4]{};
-        assert(api->buf_read(bc, reinterpret_cast<uint8_t *>(vc), sizeof(vc)) == HE_OK);
-        for (int i = 0; i < 4; ++i) close(vc[i], va[i] * 2.0f);
-
-        // Shared weight buffer aliased into two separate sessions + slot_copy_d2d.
-        void *s1 = nullptr, *s2 = nullptr;
-        assert(api->open(0, 2, &s1) == HE_OK);
-        assert(api->open(0, 2, &s2) == HE_OK);
-        HemeSpec sl{}; sl.op = HE_LEAF; sl.count = 4;
-        HemeSpec sneg{}; sneg.op = HE_NEG; sneg.a = 0; sneg.count = 4;
-        const float zeros[4] = {0, 0, 0, 0};
-        assert(api->append(s1, &sl, zeros, 4) == HE_OK);
-        assert(api->append(s1, &sneg, nullptr, 0) == HE_OK);
-        assert(api->append(s2, &sl, zeros, 4) == HE_OK);
-        assert(api->append(s2, &sneg, nullptr, 0) == HE_OK);
-        assert(api->slot_alias_buf(s1, 0, bc) == HE_OK);
-        assert(api->slot_alias_buf(s2, 0, bc) == HE_OK);
-        assert(api->forward(s1, 2) == HE_OK);
-        assert(api->forward(s2, 2) == HE_OK);
-        float r1[4]{}, r2[4]{};
-        assert(api->read(s1, 1, r1, 4) == HE_OK);
-        assert(api->read(s2, 1, r2, 4) == HE_OK);
-        for (int i = 0; i < 4; ++i) {
-            close(r1[i], -va[i] * 2.0f);
-            close(r2[i], -va[i] * 2.0f);
-        }
-        // D2D slot copy from s1 slot 1 -> s2 slot 0 (which aliases bc!).
-        assert(api->slot_copy_d2d(s2, 0, s1, 1) == HE_OK);
-        float bc_after[4]{};
-        assert(api->buf_read(bc, reinterpret_cast<uint8_t *>(bc_after), sizeof(bc_after)) == HE_OK);
-        for (int i = 0; i < 4; ++i) close(bc_after[i], -va[i] * 2.0f);
-
-        api->close(s1);
-        api->close(s2);
-        api->buf_free(ba);
-        api->buf_free(bb);
-        api->buf_free(bc);
-    }
-
-    // 3. Pinned host memory, DLPack v1.0 round-trip (including owner lifetime), and IPC aliasing.
-    {
-        void *pinned = nullptr;
-        assert(api->host_alloc_pinned(0, 128, &pinned) == HE_OK && pinned != nullptr);
-        std::memset(pinned, 0x5A, 128);
-        assert(api->host_free_pinned(pinned) == HE_OK);
-
-        void *buf = nullptr;
-        assert(api->buf_alloc(0, 4, HE_DTYPE_I64, &buf) == HE_OK);
-        const int64_t vals[4] = {(1LL << 55) + 1, -42, 999999999999LL, 0};
-        assert(api->buf_write(buf, reinterpret_cast<const uint8_t *>(vals), sizeof(vals)) == HE_OK);
-
-        // Export IPC handle, import alias, verify live aliasing.
-        uint8_t ipc_h[HEME_IPC_HANDLE_SIZE]{};
-        size_t ipc_len = sizeof(ipc_h);
-        assert(api->ipc_export_handle(buf, ipc_h, &ipc_len) == HE_OK && ipc_len == HEME_IPC_HANDLE_SIZE);
-        void *ipc_alias = nullptr;
-        assert(api->ipc_import_handle(0, ipc_h, ipc_len, 4, HE_DTYPE_I64, &ipc_alias) == HE_OK);
-        int64_t vals_alias[4]{};
-        assert(api->buf_read(ipc_alias, reinterpret_cast<uint8_t *>(vals_alias), sizeof(vals_alias)) == HE_OK);
-        for (int i = 0; i < 4; ++i) assert(vals_alias[i] == vals[i]);
-
-        // Export DLPack v1.0 capsule, free BOTH original buf and ipc_alias BEFORE importing capsule
-        // to prove DLPack manager_ctx holds its own storage reference cleanly!
-        const int64_t shape[2] = {2, 2};
-        void *capsule = nullptr;
-        assert(api->dlpack_export(buf, shape, 2, &capsule) == HE_OK && capsule != nullptr);
-        auto *mt = static_cast<DLManagedTensor *>(capsule);
-        assert(mt->dl_tensor.ndim == 2 && mt->dl_tensor.shape[0] == 2 && mt->dl_tensor.shape[1] == 2);
-        assert(mt->dl_tensor.dtype.code == kDLInt && mt->dl_tensor.dtype.bits == 64 && mt->dl_tensor.dtype.lanes == 1);
-        api->buf_free(buf);
-        api->buf_free(ipc_alias);
-
-        void *imported = nullptr;
-        uint64_t imp_count = 0;
-        uint32_t imp_dtype = 0;
-        assert(api->dlpack_import(0, capsule, &imported, &imp_count, &imp_dtype) == HE_OK);
-        assert(imp_count == 4 && imp_dtype == HE_DTYPE_I64);
-        int64_t imp_vals[4]{};
-        assert(api->buf_read(imported, reinterpret_cast<uint8_t *>(imp_vals), sizeof(imp_vals)) == HE_OK);
-        for (int i = 0; i < 4; ++i) assert(imp_vals[i] == vals[i]);
-        api->buf_free(imported);
-    }
-}
-
 } // namespace
 
 int main(int argc, char **argv) {
     const char *path = (argc > 1 && argv[1]) ? argv[1] : "./build/libheme_reference.so";
     void *lib = nullptr;
     const HemeApi *api = load_api(path, lib);
+    HemeDeviceInfo info{};
+    assert(api->device_info(0, &info) == HE_OK);
+    if (std::strstr(path, "heme_cpu")) assert(info.kind == HE_KIND_CPU);
+    if (std::strstr(path, "heme_reference")) assert(info.kind == HE_KIND_REFERENCE);
+    test_device_discovery_and_large_gemm(api);
     test_native_storage_and_cast(api);
     test_qmatmul(api);
     test_conv3d_moe_paged_attn_custom(api);
-    test_collectives_local_and_multirank(api);
+    test_collectives_local_and_multirank(api, info.kind != HE_KIND_REFERENCE);
     test_dtype_validation_rejections(api);
     test_exact_f64_and_integer_dtypes(api);
     test_flash_attn_varlen(api);
-    test_trailing_abi_extensions(api);
-    dlclose(lib);
-    std::puts("Passed ABI v4 reference backend parity, typed storage, custom op, collectives, exact dtypes, varlen attn, and trailing extension tests.");
+    test_trailing_abi_extensions(api, (info.kind == HE_KIND_CPU || info.kind == HE_KIND_REFERENCE) ? kDLCPU : -1);
+    close_lib(lib);
+    std::puts("Passed ABI v4 backend parity, GEMM, typed storage, custom op, collectives, exact dtypes, varlen attn, and trailing extension tests.");
     return 0;
 }

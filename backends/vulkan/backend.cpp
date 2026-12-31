@@ -14,7 +14,6 @@
 #include "../common/engine.hpp"
 #include "../common/host_comm.hpp"
 #include "../common/patterns.hpp"
-#include "vk_ext_shaders.h"
 #include "vulkan_shaders.inc"
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -1439,84 +1438,8 @@ struct VkCmdCacheEntry {
 };
 
 // --- ABI v4.1 Async Streams, Events, Persistent Buffers, DLPack & External Memory IPC ---
-
-struct VkUserEvent {
-    std::mutex mu;
-    std::condition_variable cv;
-    uint64_t seq = 0;
-    uint64_t target_seq = 0;
-
-    void prepare(uint64_t &t) {
-        std::lock_guard<std::mutex> lk(mu);
-        t = ++target_seq;
-    }
-    void signal(uint64_t t) {
-        { std::lock_guard<std::mutex> lk(mu); if (t > seq) seq = t; }
-        cv.notify_all();
-    }
-    void wait(uint64_t t) {
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return seq >= t; });
-    }
-    uint64_t latest() {
-        std::lock_guard<std::mutex> lk(mu);
-        return target_seq;
-    }
-};
-
-struct VkUserStream {
-    int32_t device = 0;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::condition_variable idle_cv;
-    std::deque<std::function<int()>> queue;
-    bool busy = false;
-    bool stop = false;
-    int last_err = HE_OK;
-    std::thread worker;
-
-    explicit VkUserStream(int32_t dev) : device(dev) {
-        worker = std::thread([this] {
-            for (;;) {
-                std::function<int()> fn;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [&] { return stop || !queue.empty(); });
-                    if (stop && queue.empty()) return;
-                    fn = std::move(queue.front());
-                    queue.pop_front();
-                    busy = true;
-                }
-                const int rc = fn();
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    if (rc != HE_OK && last_err == HE_OK) last_err = rc;
-                    busy = false;
-                    if (queue.empty()) idle_cv.notify_all();
-                }
-            }
-        });
-    }
-
-    ~VkUserStream() {
-        { std::lock_guard<std::mutex> lk(mu); stop = true; }
-        cv.notify_all();
-        if (worker.joinable()) worker.join();
-    }
-
-    void enqueue(std::function<int()> task) {
-        { std::lock_guard<std::mutex> lk(mu); queue.push_back(std::move(task)); }
-        cv.notify_one();
-    }
-
-    int sync() {
-        std::unique_lock<std::mutex> lk(mu);
-        idle_cv.wait(lk, [&] { return queue.empty() && !busy; });
-        const int rc = last_err;
-        last_err = HE_OK;
-        return rc;
-    }
-};
+using VkUserEvent = WorkerEvent;
+using VkUserStream = WorkerStream;
 
 struct VkDeviceBufStorage;
 
@@ -1541,7 +1464,6 @@ struct VkDeviceBufStorage {
     VkBufferEntry entry{};
     bool exportable_fd = false;
     uint64_t ipc_id = 0;
-    DLManagedTensor *dl_owner = nullptr;
 
     ~VkDeviceBufStorage() {
         {
@@ -1549,10 +1471,6 @@ struct VkDeviceBufStorage {
             std::lock_guard<std::mutex> lk(reg.mu);
             if (entry.base) reg.by_base.erase(entry.base);
             if (ipc_id != 0) reg.by_ipc.erase(ipc_id);
-        }
-        if (dl_owner) {
-            if (dl_owner->deleter) dl_owner->deleter(dl_owner);
-            return;
         }
         if (shared && shared->device != VK_NULL_HANDLE) {
             if (entry.mapped) vkUnmapMemory(shared->device, entry.memory);
@@ -1569,26 +1487,14 @@ struct VkDeviceBufHandle {
     std::shared_ptr<VkDeviceBufStorage> storage;
 };
 
-struct VkDlpackManager {
-    std::shared_ptr<VkDeviceBufStorage> storage;
-    int64_t shape[HEME_RANK]{};
-    int64_t strides[HEME_RANK]{};
+struct Vulkan;
+struct VkCommOps {
+    static void *direct_ptr(Vulkan *rt, void *buf, size_t bytes);
+    static int read_bytes(Vulkan *rt, const void *buf, uint8_t *dst, size_t bytes);
+    static int write_bytes(Vulkan *rt, void *buf, const uint8_t *src, size_t bytes);
 };
 
-inline void vk_dlpack_deleter(DLManagedTensor *self) {
-    if (!self) return;
-    delete static_cast<VkDlpackManager *>(self->manager_ctx);
-    delete self;
-}
-
-struct VkPinnedRegistry {
-    struct Rec { size_t bytes = 0; bool locked = false; };
-    std::mutex mu;
-    std::unordered_map<void *, Rec> map;
-    static VkPinnedRegistry &get() { static VkPinnedRegistry r; return r; }
-};
-
-struct Vulkan {
+struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
     static constexpr bool supports_typed_objective = true;
 
     std::shared_ptr<VkSharedDevice> shared;
@@ -3743,269 +3649,160 @@ struct Vulkan {
         return true;
     }
 
-    // Fuses Residual Add + LayerNorm Fwd (when LayerNorm intermediates are dead).
-    bool try_fuse_residual_layernorm(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
-        const auto &sa = st.slots[i].spec;
-        if (!vk_is_flat(sa, HE_ADD, sa.count) || sa.count == 0) return false;
-        const uint64_t n0 = st.next_op(i + 1);
-        if (n0 >= st.count) return false;
+    static bool match_layernorm_chain(const VkScheduleState &st, uint64_t n0, uint64_t x_slot,
+                                      uint64_t ext_anchor, uint64_t idx[9],
+                                      uint64_t &rows, uint64_t &cols,
+                                      uint64_t &eps_slot, uint64_t &gam_slot, uint64_t &bet_slot) {
         const auto &s0 = st.slots[n0].spec;
-        if (s0.op != HE_MEAN || s0.a != i || s0.inner != 1 || s0.cols == 0 ||
-            s0.count == 0 || s0.count * s0.cols != sa.count) {
+        if (s0.op != HE_MEAN || s0.a != x_slot || s0.inner != 1 || s0.cols == 0 || s0.count == 0)
             return false;
-        }
-        const uint64_t rows = s0.count, cols = s0.cols, total = rows * cols;
-        uint64_t idx[9];
+        rows = s0.count;
+        cols = s0.cols;
+        const uint64_t total = rows * cols;
         idx[0] = n0;
         for (unsigned k = 1; k < 9; ++k) {
             idx[k] = st.next_op(idx[k - 1] + 1);
             if (idx[k] >= st.count) return false;
         }
-        const auto &s1 = st.slots[idx[1]].spec;
-        const auto &s2 = st.slots[idx[2]].spec;
-        const auto &s3 = st.slots[idx[3]].spec;
-        const auto &s4 = st.slots[idx[4]].spec;
-        const auto &s5 = st.slots[idx[5]].spec;
-        const auto &s6 = st.slots[idx[6]].spec;
-        const auto &s7 = st.slots[idx[7]].spec;
-        const auto &s8 = st.slots[idx[8]].spec;
-
-        if (!vk_is_col_bcast_2d(s1, HE_SUB, rows, cols) || s1.a != i || s1.b != idx[0]) return false;
+        const auto &s1 = st.slots[idx[1]].spec, &s2 = st.slots[idx[2]].spec;
+        const auto &s3 = st.slots[idx[3]].spec, &s4 = st.slots[idx[4]].spec;
+        const auto &s5 = st.slots[idx[5]].spec, &s6 = st.slots[idx[6]].spec;
+        const auto &s7 = st.slots[idx[7]].spec, &s8 = st.slots[idx[8]].spec;
+        if (!vk_is_col_bcast_2d(s1, HE_SUB, rows, cols) || s1.a != x_slot || s1.b != idx[0]) return false;
         if (!vk_is_flat(s2, HE_SQUARE, total) || s2.a != idx[1]) return false;
-        if (s3.op != HE_MEAN || s3.a != idx[2] || s3.count != rows || s3.cols != cols || s3.inner != 1)
-            return false;
-        if (!vk_is_right_scalar(s4, HE_ADD, rows) || s4.a != idx[3] || !st.is_external(s4.b, i))
-            return false;
+        if (s3.op != HE_MEAN || s3.a != idx[2] || s3.count != rows || s3.cols != cols || s3.inner != 1) return false;
+        if (!vk_is_right_scalar(s4, HE_ADD, rows) || s4.a != idx[3] || !st.is_external(s4.b, ext_anchor)) return false;
         if (!vk_is_flat(s5, HE_SQRT, rows) || s5.a != idx[4]) return false;
         if (!vk_is_col_bcast_2d(s6, HE_DIV, rows, cols) || s6.a != idx[1] || s6.b != idx[5]) return false;
-        if (!vk_is_row_bcast_2d(s7, HE_MUL, rows, cols) || s7.a != idx[6] || !st.is_external(s7.b, i))
-            return false;
-        if (!vk_is_row_bcast_2d(s8, HE_ADD, rows, cols) || s8.a != idx[7] || !st.is_external(s8.b, i))
-            return false;
-
-        for (unsigned k = 0; k < 8; ++k) {
-            if (!st.dead_after(idx[k], idx[8])) return false;
-        }
-        const bool keep_res = !st.dead_after(i, idx[8]);
-
-        VkBufRef refs[13]{};
-        if (!resolve_slot(st.slots[sa.a], refs[0]) ||
-            !resolve_slot(st.slots[s4.b], refs[1]) ||
-            !resolve_slot(st.slots[s7.b], refs[2]) ||
-            !resolve_slot(st.slots[s8.b], refs[3]) ||
-            !resolve_slot(st.slots[idx[8]], refs[4]) ||
-            !resolve_slot(st.slots[sa.b], refs[12])) {
-            return false;
-        }
-        for (int b = 5; b < 12; ++b) refs[b] = refs[4];
-        if (keep_res && !resolve_slot(st.slots[i], refs[5])) return false;
-
-        if (!keep_res) st.elide_if_dead(i, idx[8]);
-        for (unsigned k = 0; k < 8; ++k) st.elide_if_dead(idx[k], idx[8]);
-
-        VkOpSpec sp{};
-        sp.op = kFusedResidualLayerNorm;
-        sp.rows = vk_u64(rows);
-        sp.cols = vk_u64(cols);
-        sp.aux = keep_res ? 256u : 0u;
-        for (int b = 0; b < 13; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        const uint32_t rmask = 0x0fu | (1u << 12u);
-        const uint32_t wmask = (1u << 4u) | (keep_res ? (1u << 5u) : 0u);
-        err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_rows(rows), 1u, 1u, rmask, wmask);
-        i = idx[8] + 1;
+        if (!vk_is_row_bcast_2d(s7, HE_MUL, rows, cols) || s7.a != idx[6] || !st.is_external(s7.b, ext_anchor)) return false;
+        if (!vk_is_row_bcast_2d(s8, HE_ADD, rows, cols) || s8.a != idx[7] || !st.is_external(s8.b, ext_anchor)) return false;
+        eps_slot = s4.b;
+        gam_slot = s7.b;
+        bet_slot = s8.b;
         return true;
     }
 
-    // Fuses Residual Add + RMSNorm Fwd (works in both inference & training!).
-    bool try_fuse_residual_rmsnorm(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
-        const auto &sa = st.slots[i].spec;
-        if (!vk_is_flat(sa, HE_ADD, sa.count) || sa.count == 0) return false;
-        const uint64_t n0 = st.next_op(i + 1);
-        if (n0 >= st.count) return false;
+    static bool match_rmsnorm_chain(const VkScheduleState &st, uint64_t n0, uint64_t x_slot,
+                                    uint64_t ext_anchor, uint64_t expected_total, uint64_t idx[6],
+                                    uint64_t &rows, uint64_t &cols,
+                                    uint64_t &eps_slot, uint64_t &gam_slot) {
         const auto &s0 = st.slots[n0].spec;
-        if (!vk_is_flat(s0, HE_SQUARE, sa.count) || s0.a != i) return false;
-        const uint64_t total = sa.count;
-
-        uint64_t idx[6];
+        if (!vk_is_flat(s0, HE_SQUARE, expected_total) || s0.a != x_slot) return false;
         idx[0] = n0;
         for (unsigned k = 1; k < 6; ++k) {
             idx[k] = st.next_op(idx[k - 1] + 1);
             if (idx[k] >= st.count) return false;
         }
-        const auto &s1 = st.slots[idx[1]].spec;
-        const auto &s2 = st.slots[idx[2]].spec;
-        const auto &s3 = st.slots[idx[3]].spec;
-        const auto &s4 = st.slots[idx[4]].spec;
+        const auto &s1 = st.slots[idx[1]].spec, &s2 = st.slots[idx[2]].spec;
+        const auto &s3 = st.slots[idx[3]].spec, &s4 = st.slots[idx[4]].spec;
         const auto &s5 = st.slots[idx[5]].spec;
         if (s1.op != HE_MEAN || s1.a != idx[0] || s1.inner != 1 || s1.cols == 0 ||
-            s1.count == 0 || s1.count * s1.cols != total) {
+            s1.count == 0 || s1.count * s1.cols != expected_total) {
             return false;
         }
-        const uint64_t rows = s1.count, cols = s1.cols;
-        if (!vk_is_right_scalar(s2, HE_ADD, rows) || s2.a != idx[1] || !st.is_external(s2.b, i))
-            return false;
+        rows = s1.count;
+        cols = s1.cols;
+        if (!vk_is_right_scalar(s2, HE_ADD, rows) || s2.a != idx[1] || !st.is_external(s2.b, ext_anchor)) return false;
         if (!vk_is_flat(s3, HE_RSQRT, rows) || s3.a != idx[2]) return false;
-        if (!vk_is_col_bcast_2d(s4, HE_MUL, rows, cols) || s4.a != i || s4.b != idx[3]) return false;
-        if (!vk_is_row_bcast_2d(s5, HE_MUL, rows, cols) || s5.a != idx[4] || !st.is_external(s5.b, i))
-            return false;
-
-        VkBufRef refs[13]{};
-        if (!resolve_slot(st.slots[sa.a], refs[0]) ||
-            !resolve_slot(st.slots[s2.b], refs[1]) ||
-            !resolve_slot(st.slots[s5.b], refs[2]) ||
-            !resolve_slot(st.slots[sa.b], refs[3]) ||
-            !resolve_slot(st.slots[idx[5]], refs[4])) {
-            return false;
-        }
-        uint32_t wmask_sp = 0u;
-        uint32_t wmask_hz = 1u << 4u;
-        for (unsigned k = 0; k < 5; ++k) {
-            if (!st.dead_after(idx[k], idx[5])) {
-                if (!resolve_slot(st.slots[idx[k]], refs[5 + k])) return false;
-                wmask_sp |= (1u << k);
-                wmask_hz |= (1u << (5u + k));
-            } else {
-                refs[5 + k] = refs[4];
-            }
-        }
-        const bool keep_res = !st.dead_after(i, idx[5]);
-        refs[10] = refs[4];
-        refs[11] = refs[4];
-        refs[12] = refs[4];
-        if (keep_res) {
-            if (!resolve_slot(st.slots[i], refs[10])) return false;
-            wmask_sp |= 32u;
-            wmask_hz |= (1u << 10u);
-        }
-
-        if (!keep_res) st.elide_if_dead(i, idx[5]);
-        for (unsigned k = 0; k < 5; ++k) {
-            if ((wmask_sp & (1u << k)) == 0u) st.elide_if_dead(idx[k], idx[5]);
-        }
-
-        VkOpSpec sp{};
-        sp.op = kFusedResidualRmsNorm;
-        sp.rows = vk_u64(rows);
-        sp.cols = vk_u64(cols);
-        sp.aux = wmask_sp;
-        for (int b = 0; b < 11; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_rows(rows), 1u, 1u,
-                                    0x0fu, wmask_hz);
-        i = idx[5] + 1;
+        if (!vk_is_col_bcast_2d(s4, HE_MUL, rows, cols) || s4.a != x_slot || s4.b != idx[3]) return false;
+        if (!vk_is_row_bcast_2d(s5, HE_MUL, rows, cols) || s5.a != idx[4] || !st.is_external(s5.b, ext_anchor)) return false;
+        eps_slot = s2.b;
+        gam_slot = s5.b;
         return true;
     }
 
-    bool try_fuse_layernorm_fwd(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
-        const auto &s0 = st.slots[i].spec;
-        if (s0.op != HE_MEAN || s0.inner != 1 || s0.cols == 0 || s0.count == 0) return false;
-        const uint64_t rows = s0.count, cols = s0.cols, total = rows * cols;
-        const uint64_t x_slot = s0.a;
-
-        uint64_t idx[9];
-        idx[0] = i;
-        for (unsigned k = 1; k < 9; ++k) {
-            idx[k] = st.next_op(idx[k - 1] + 1);
-            if (idx[k] >= st.count) return false;
+    bool try_fuse_layernorm_impl(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err, bool with_residual) {
+        uint64_t n0 = i, x_slot = 0, b_slot = 0;
+        if (with_residual) {
+            const auto &sa = st.slots[i].spec;
+            if (!vk_is_flat(sa, HE_ADD, sa.count) || sa.count == 0) return false;
+            n0 = st.next_op(i + 1);
+            if (n0 >= st.count) return false;
+            x_slot = i;
+            b_slot = sa.b;
+        } else {
+            x_slot = st.slots[i].spec.a;
         }
-        const auto &s1 = st.slots[idx[1]].spec;
-        const auto &s2 = st.slots[idx[2]].spec;
-        const auto &s3 = st.slots[idx[3]].spec;
-        const auto &s4 = st.slots[idx[4]].spec;
-        const auto &s5 = st.slots[idx[5]].spec;
-        const auto &s6 = st.slots[idx[6]].spec;
-        const auto &s7 = st.slots[idx[7]].spec;
-        const auto &s8 = st.slots[idx[8]].spec;
-
-        if (!vk_is_col_bcast_2d(s1, HE_SUB, rows, cols) || s1.a != x_slot || s1.b != idx[0]) return false;
-        if (!vk_is_flat(s2, HE_SQUARE, total) || s2.a != idx[1]) return false;
-        if (s3.op != HE_MEAN || s3.a != idx[2] || s3.count != rows || s3.cols != cols || s3.inner != 1)
+        uint64_t idx[9], rows = 0, cols = 0, eps_slot = 0, gam_slot = 0, bet_slot = 0;
+        if (!match_layernorm_chain(st, n0, x_slot, i, idx, rows, cols, eps_slot, gam_slot, bet_slot))
             return false;
-        if (!vk_is_right_scalar(s4, HE_ADD, rows) || s4.a != idx[3] || !st.is_external(s4.b, i))
-            return false;
-        if (!vk_is_flat(s5, HE_SQRT, rows) || s5.a != idx[4]) return false;
-        if (!vk_is_col_bcast_2d(s6, HE_DIV, rows, cols) || s6.a != idx[1] || s6.b != idx[5]) return false;
-        if (!vk_is_row_bcast_2d(s7, HE_MUL, rows, cols) || s7.a != idx[6] || !st.is_external(s7.b, i))
-            return false;
-        if (!vk_is_row_bcast_2d(s8, HE_ADD, rows, cols) || s8.a != idx[7] || !st.is_external(s8.b, i))
-            return false;
+        if (with_residual && rows * cols != st.slots[i].spec.count) return false;
 
         VkBufRef refs[13]{};
-        if (!resolve_slot(st.slots[x_slot], refs[0]) ||
-            !resolve_slot(st.slots[s4.b], refs[1]) ||
-            !resolve_slot(st.slots[s7.b], refs[2]) ||
-            !resolve_slot(st.slots[s8.b], refs[3]) ||
+        const uint64_t src_a = with_residual ? st.slots[i].spec.a : x_slot;
+        if (!resolve_slot(st.slots[src_a], refs[0]) || !resolve_slot(st.slots[eps_slot], refs[1]) ||
+            !resolve_slot(st.slots[gam_slot], refs[2]) || !resolve_slot(st.slots[bet_slot], refs[3]) ||
             !resolve_slot(st.slots[idx[8]], refs[4])) {
             return false;
         }
-        uint32_t wmask = 0u;
-        uint32_t wmask_hz = 1u << 4u;
-        for (unsigned k = 0; k < 8; ++k) {
-            if (!st.dead_after(idx[k], idx[8])) {
-                if (!resolve_slot(st.slots[idx[k]], refs[5 + k])) return false;
-                wmask |= (1u << k);
-                wmask_hz |= (1u << (5u + k));
-            } else {
-                refs[5 + k] = refs[4];
+        uint32_t wmask = 0u, wmask_hz = 1u << 4u, rmask = 0x0fu;
+        if (with_residual) {
+            for (unsigned k = 0; k < 8; ++k) {
+                if (!st.dead_after(idx[k], idx[8])) return false;
+            }
+            if (!resolve_slot(st.slots[b_slot], refs[12])) return false;
+            for (int b = 5; b < 12; ++b) refs[b] = refs[4];
+            const bool keep_res = !st.dead_after(i, idx[8]);
+            if (keep_res && !resolve_slot(st.slots[i], refs[5])) return false;
+            if (!keep_res) st.elide_if_dead(i, idx[8]);
+            for (unsigned k = 0; k < 8; ++k) st.elide_if_dead(idx[k], idx[8]);
+            wmask = keep_res ? 256u : 0u;
+            wmask_hz |= keep_res ? (1u << 5u) : 0u;
+            rmask |= (1u << 12u);
+        } else {
+            for (unsigned k = 0; k < 8; ++k) {
+                if (!st.dead_after(idx[k], idx[8])) {
+                    if (!resolve_slot(st.slots[idx[k]], refs[5 + k])) return false;
+                    wmask |= (1u << k);
+                    wmask_hz |= (1u << (5u + k));
+                } else {
+                    refs[5 + k] = refs[4];
+                }
+            }
+            for (unsigned k = 0; k < 8; ++k) {
+                if ((wmask & (1u << k)) == 0u) st.elide_if_dead(idx[k], idx[8]);
             }
         }
-        for (unsigned k = 0; k < 8; ++k) {
-            if ((wmask & (1u << k)) == 0u) st.elide_if_dead(idx[k], idx[8]);
-        }
-
         VkOpSpec sp{};
-        sp.op = kFusedLayerNormFwd;
+        sp.op = with_residual ? kFusedResidualLayerNorm : kFusedLayerNormFwd;
         sp.rows = vk_u64(rows);
         sp.cols = vk_u64(cols);
         sp.aux = wmask;
         for (int b = 0; b < 13; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
-        err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_rows(rows), 1u, 1u,
-                                    0x0fu, wmask_hz);
+        err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_rows(rows), 1u, 1u, rmask, wmask_hz);
         i = idx[8] + 1;
         return true;
     }
 
-    bool try_fuse_rmsnorm_fwd(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
-        const auto &s0 = st.slots[i].spec;
-        if (!vk_is_flat(s0, HE_SQUARE, s0.count)) return false;
-        const uint64_t x_slot = s0.a, total = s0.count;
-
-        uint64_t idx[6];
-        idx[0] = i;
-        for (unsigned k = 1; k < 6; ++k) {
-            idx[k] = st.next_op(idx[k - 1] + 1);
-            if (idx[k] >= st.count) return false;
+    bool try_fuse_rmsnorm_impl(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err, bool with_residual) {
+        uint64_t n0 = i, x_slot = 0, total = 0;
+        if (with_residual) {
+            const auto &sa = st.slots[i].spec;
+            if (!vk_is_flat(sa, HE_ADD, sa.count) || sa.count == 0) return false;
+            n0 = st.next_op(i + 1);
+            if (n0 >= st.count) return false;
+            x_slot = i;
+            total = sa.count;
+        } else {
+            x_slot = st.slots[i].spec.a;
+            total = st.slots[i].spec.count;
         }
-        const auto &s1 = st.slots[idx[1]].spec;
-        const auto &s2 = st.slots[idx[2]].spec;
-        const auto &s3 = st.slots[idx[3]].spec;
-        const auto &s4 = st.slots[idx[4]].spec;
-        const auto &s5 = st.slots[idx[5]].spec;
-
-        if (s1.op != HE_MEAN || s1.a != idx[0] || s1.inner != 1 || s1.cols == 0 ||
-            s1.count == 0 || s1.count * s1.cols != total) {
-            return false;
-        }
-        const uint64_t rows = s1.count, cols = s1.cols;
-        if (!vk_is_right_scalar(s2, HE_ADD, rows) || s2.a != idx[1] || !st.is_external(s2.b, i))
-            return false;
-        if (!vk_is_flat(s3, HE_RSQRT, rows) || s3.a != idx[2]) return false;
-        if (!vk_is_col_bcast_2d(s4, HE_MUL, rows, cols) || s4.a != x_slot || s4.b != idx[3]) return false;
-        if (!vk_is_row_bcast_2d(s5, HE_MUL, rows, cols) || s5.a != idx[4] || !st.is_external(s5.b, i))
+        uint64_t idx[6], rows = 0, cols = 0, eps_slot = 0, gam_slot = 0;
+        if (!match_rmsnorm_chain(st, n0, x_slot, i, total, idx, rows, cols, eps_slot, gam_slot))
             return false;
 
         VkBufRef refs[13]{};
-        if (!resolve_slot(st.slots[x_slot], refs[0]) ||
-            !resolve_slot(st.slots[s2.b], refs[1]) ||
-            !resolve_slot(st.slots[s5.b], refs[2]) ||
-            !resolve_slot(st.slots[idx[5]], refs[4])) {
+        const uint64_t src_a = with_residual ? st.slots[i].spec.a : x_slot;
+        if (!resolve_slot(st.slots[src_a], refs[0]) || !resolve_slot(st.slots[eps_slot], refs[1]) ||
+            !resolve_slot(st.slots[gam_slot], refs[2]) || !resolve_slot(st.slots[idx[5]], refs[4])) {
             return false;
         }
-        refs[3] = refs[0];
-        uint32_t wmask = 0u;
-        uint32_t wmask_hz = 1u << 4u;
+        if (with_residual) {
+            if (!resolve_slot(st.slots[st.slots[i].spec.b], refs[3])) return false;
+        } else {
+            refs[3] = refs[0];
+        }
+        uint32_t wmask = 0u, wmask_hz = 1u << 4u;
         for (unsigned k = 0; k < 5; ++k) {
             if (!st.dead_after(idx[k], idx[5])) {
                 if (!resolve_slot(st.slots[idx[k]], refs[5 + k])) return false;
@@ -4016,21 +3813,43 @@ struct Vulkan {
             }
         }
         for (int b = 10; b < 13; ++b) refs[b] = refs[4];
+        if (with_residual) {
+            const bool keep_res = !st.dead_after(i, idx[5]);
+            if (keep_res) {
+                if (!resolve_slot(st.slots[i], refs[10])) return false;
+                wmask |= 32u;
+                wmask_hz |= (1u << 10u);
+            } else {
+                st.elide_if_dead(i, idx[5]);
+            }
+        }
         for (unsigned k = 0; k < 5; ++k) {
             if ((wmask & (1u << k)) == 0u) st.elide_if_dead(idx[k], idx[5]);
         }
-
         VkOpSpec sp{};
-        sp.op = kFusedRmsNormFwd;
+        sp.op = with_residual ? kFusedResidualRmsNorm : kFusedRmsNormFwd;
         sp.rows = vk_u64(rows);
         sp.cols = vk_u64(cols);
         sp.aux = wmask;
-        for (int b = 0; b < 10; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
-
+        const int dims_n = with_residual ? 11 : 10;
+        for (int b = 0; b < dims_n; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
         err = record_fused_dispatch(rc, pipe_fused, refs, sp, groups_rows(rows), 1u, 1u,
-                                    0x07u, wmask_hz);
+                                    with_residual ? 0x0fu : 0x07u, wmask_hz);
         i = idx[5] + 1;
         return true;
+    }
+
+    bool try_fuse_residual_layernorm(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        return try_fuse_layernorm_impl(rc, st, i, err, true);
+    }
+    bool try_fuse_residual_rmsnorm(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        return try_fuse_rmsnorm_impl(rc, st, i, err, true);
+    }
+    bool try_fuse_layernorm_fwd(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        return try_fuse_layernorm_impl(rc, st, i, err, false);
+    }
+    bool try_fuse_rmsnorm_fwd(VkRecordCtx &rc, VkScheduleState &st, uint64_t &i, int &err) {
+        return try_fuse_rmsnorm_impl(rc, st, i, err, false);
     }
 
     static uint64_t collect_leading_reduce_chain(const VkScheduleState &st, uint64_t first,
@@ -6200,299 +6019,6 @@ struct Vulkan {
 
     // --- Local & Multi-Rank Collectives (thread-safe host-staged over Vulkan buffers) ---
 
-    static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
-        return VkCommRegistry::instance().create_unique_id(id_out, len_inout);
-    }
-
-    int comm_init_rank(int32_t world_size, int32_t rank, const uint8_t *unique_id,
-                       size_t id_len, void **comm_out) {
-        std::shared_ptr<HostCommGroup> grp;
-        HE_TRY(VkCommRegistry::instance().join(world_size, rank, unique_id, id_len, grp));
-        auto *c = new (std::nothrow) HostComm{std::move(grp), world_size, rank};
-        if (!c) return HE_ALLOC;
-        *comm_out = c;
-        return HE_OK;
-    }
-
-    static int comm_destroy(void *comm) {
-        auto *c = static_cast<HostComm *>(comm);
-        if (c) {
-            if (c->group) VkCommRegistry::instance().leave(c->group, c->rank);
-            delete c;
-        }
-        return HE_OK;
-    }
-
-    static int allreduce_mean(Vulkan **runtimes, float **buffers, size_t world_size, uint64_t count) {
-        if (!runtimes || !buffers || world_size == 0) return HE_INVALID;
-        if (world_size == 1) return HE_OK;
-        std::vector<void *> raw(world_size);
-        for (size_t r = 0; r < world_size; ++r) raw[r] = static_cast<void *>(buffers[r]);
-        const uint32_t dt = HE_DTYPE_F32;
-        return collective_allreduce(nullptr, runtimes, raw.data(), &count, &dt,
-                                    world_size, 1, HE_REDUCE_OP_MEAN);
-    }
-
-    static int collective_allreduce(void *comm, Vulkan **runtimes, void *const *buffers,
-                                    const uint64_t *counts, const uint32_t *dtypes,
-                                    size_t world_size, size_t slot_count, uint32_t reduce_op) {
-        std::vector<uint64_t> byte_sizes(slot_count);
-        for (size_t s = 0; s < slot_count; ++s) {
-            if (!is_scalar_dtype(dtypes[s]) || !dtype_byte_size(dtypes[s], counts[s], byte_sizes[s])) {
-                return HE_INVALID;
-            }
-        }
-        if (comm != nullptr) {
-            auto *vc = static_cast<HostComm *>(comm);
-            Vulkan *rt = runtimes[0];
-            std::vector<std::vector<uint8_t>> host_slots(slot_count);
-            std::vector<uint8_t> is_direct(slot_count, 0);
-            std::vector<void *> my_ptrs(slot_count);
-            for (size_t s = 0; s < slot_count; ++s) {
-                const size_t nbytes = static_cast<size_t>(byte_sizes[s]);
-                void *dp = (nbytes > 0) ? rt->direct_cached_host_ptr(buffers[s], nbytes) : nullptr;
-                if (dp != nullptr) {
-                    is_direct[s] = 1;
-                    my_ptrs[s] = dp;
-                } else {
-                    host_slots[s].resize(nbytes);
-                    if (!host_slots[s].empty()) {
-                        HE_TRY(rt->read_bytes(buffers[s], host_slots[s].data(), host_slots[s].size()));
-                    }
-                    my_ptrs[s] = host_slots[s].data();
-                }
-            }
-            const int rrc = vc->group->rendezvous(
-                vc->rank, std::move(my_ptrs), nullptr,
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(vc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t s = 0; s < slot_count; ++s) {
-                        for (size_t r = 0; r < ws; ++r) {
-                            if (all_sends[r].size() != slot_count) return HE_INVALID;
-                            per_rank[r] = all_sends[r][s];
-                        }
-                        HE_TRY(host_reduce_in_place(per_rank.data(), ws, counts[s],
-                                                    dtypes[s], reduce_op));
-                    }
-                    return HE_OK;
-                });
-            HE_TRY(rrc);
-            for (size_t s = 0; s < slot_count; ++s) {
-                if (!is_direct[s] && !host_slots[s].empty()) {
-                    HE_TRY(rt->write_bytes(buffers[s], host_slots[s].data(), host_slots[s].size()));
-                }
-            }
-            return HE_OK;
-        }
-
-        // Fast zero-copy path when all buffers are mapped & host-cached (unified memory).
-        std::vector<void *> direct_ptrs(world_size * slot_count, nullptr);
-        bool all_direct = true;
-        for (size_t r = 0; r < world_size && all_direct; ++r) {
-            for (size_t s = 0; s < slot_count; ++s) {
-                const size_t nbytes = static_cast<size_t>(byte_sizes[s]);
-                if (nbytes == 0) continue;
-                void *dp = runtimes[r]->direct_cached_host_ptr(buffers[r * slot_count + s], nbytes);
-                if (!dp) {
-                    all_direct = false;
-                    break;
-                }
-                direct_ptrs[r * slot_count + s] = dp;
-            }
-        }
-        if (all_direct) {
-            std::vector<void *> per_rank(world_size);
-            for (size_t s = 0; s < slot_count; ++s) {
-                if (byte_sizes[s] == 0) continue;
-                for (size_t r = 0; r < world_size; ++r) {
-                    per_rank[r] = direct_ptrs[r * slot_count + s];
-                }
-                HE_TRY(host_reduce_in_place(per_rank.data(), world_size, counts[s],
-                                            dtypes[s], reduce_op));
-            }
-            return HE_OK;
-        }
-
-        std::vector<std::vector<uint8_t>> staged(world_size * slot_count);
-        for (size_t r = 0; r < world_size; ++r) {
-            for (size_t s = 0; s < slot_count; ++s) {
-                auto &vec = staged[r * slot_count + s];
-                vec.resize(static_cast<size_t>(byte_sizes[s]));
-                if (!vec.empty()) {
-                    HE_TRY(runtimes[r]->read_bytes(buffers[r * slot_count + s], vec.data(), vec.size()));
-                }
-            }
-        }
-        std::vector<void *> per_rank(world_size);
-        for (size_t s = 0; s < slot_count; ++s) {
-            for (size_t r = 0; r < world_size; ++r) {
-                per_rank[r] = staged[r * slot_count + s].data();
-            }
-            HE_TRY(host_reduce_in_place(per_rank.data(), world_size, counts[s],
-                                        dtypes[s], reduce_op));
-        }
-        for (size_t r = 0; r < world_size; ++r) {
-            for (size_t s = 0; s < slot_count; ++s) {
-                const auto &vec = staged[r * slot_count + s];
-                if (!vec.empty()) {
-                    HE_TRY(runtimes[r]->write_bytes(buffers[r * slot_count + s], vec.data(), vec.size()));
-                }
-            }
-        }
-        return HE_OK;
-    }
-
-    static int collective_broadcast(void *comm, Vulkan **runtimes, void **buffers,
-                                    size_t world_size, uint64_t count,
-                                    uint32_t dtype, int32_t root) {
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *vc = static_cast<HostComm *>(comm);
-            if (root < 0 || root >= vc->world_size) return HE_INVALID;
-            Vulkan *rt = runtimes[0];
-            std::vector<uint8_t> host_buf(static_cast<size_t>(bytes));
-            if (vc->rank == root && !host_buf.empty()) {
-                HE_TRY(rt->read_bytes(buffers[0], host_buf.data(), host_buf.size()));
-            }
-            const int rrc = vc->group->rendezvous(
-                vc->rank, {host_buf.data()}, nullptr,
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(vc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t r = 0; r < ws; ++r) per_rank[r] = all_sends[r][0];
-                    return host_broadcast_bufs(per_rank.data(), ws, count, dtype, root);
-                });
-            HE_TRY(rrc);
-            if (vc->rank != root && !host_buf.empty()) {
-                HE_TRY(rt->write_bytes(buffers[0], host_buf.data(), host_buf.size()));
-            }
-            return HE_OK;
-        }
-        if (root < 0 || static_cast<size_t>(root) >= world_size) return HE_INVALID;
-        std::vector<uint8_t> root_buf(static_cast<size_t>(bytes));
-        if (!root_buf.empty()) {
-            HE_TRY(runtimes[static_cast<size_t>(root)]->read_bytes(
-                buffers[static_cast<size_t>(root)], root_buf.data(), root_buf.size()));
-            for (size_t r = 0; r < world_size; ++r) {
-                if (static_cast<int32_t>(r) != root) {
-                    HE_TRY(runtimes[r]->write_bytes(buffers[r], root_buf.data(), root_buf.size()));
-                }
-            }
-        }
-        return HE_OK;
-    }
-
-    template <class CheckFn, class OpFn>
-    static int run_host_two_slot_coll(void *comm, Vulkan **runtimes,
-                                      void *const *send_bufs, void **recv_bufs,
-                                      size_t world_size, uint64_t send_bytes, uint64_t recv_bytes,
-                                      CheckFn &&check_comm, OpFn &&op_fn) {
-        if (comm != nullptr) {
-            auto *vc = static_cast<HostComm *>(comm);
-            if (!check_comm(vc->world_size)) return HE_INVALID;
-            Vulkan *rt = runtimes[0];
-            std::vector<uint8_t> hs(static_cast<size_t>(send_bytes));
-            std::vector<uint8_t> hr(static_cast<size_t>(recv_bytes));
-            if (!hs.empty()) HE_TRY(rt->read_bytes(send_bufs[0], hs.data(), hs.size()));
-            const int rrc = vc->group->rendezvous(
-                vc->rank, {hs.data()}, hr.data(),
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &all_recvs) -> int {
-                    const size_t ws = static_cast<size_t>(vc->world_size);
-                    std::vector<void *> sb(ws);
-                    for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return op_fn(sb.data(), all_recvs.data(), ws);
-                });
-            HE_TRY(rrc);
-            if (!hr.empty()) HE_TRY(rt->write_bytes(recv_bufs[0], hr.data(), hr.size()));
-            return HE_OK;
-        }
-        std::vector<std::vector<uint8_t>> sends(world_size, std::vector<uint8_t>(static_cast<size_t>(send_bytes)));
-        std::vector<std::vector<uint8_t>> recvs(world_size, std::vector<uint8_t>(static_cast<size_t>(recv_bytes)));
-        std::vector<void *> sb(world_size), rb(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            if (!sends[r].empty()) HE_TRY(runtimes[r]->read_bytes(send_bufs[r], sends[r].data(), sends[r].size()));
-            sb[r] = sends[r].data();
-            rb[r] = recvs[r].data();
-        }
-        HE_TRY(op_fn(sb.data(), rb.data(), world_size));
-        for (size_t r = 0; r < world_size; ++r) {
-            if (!recvs[r].empty()) HE_TRY(runtimes[r]->write_bytes(recv_bufs[r], recvs[r].data(), recvs[r].size()));
-        }
-        return HE_OK;
-    }
-
-    static int collective_allgather(void *comm, Vulkan **runtimes, void *const *send_bufs,
-                                    void **recv_bufs, size_t world_size,
-                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
-        uint64_t send_bytes = 0, recv_bytes = 0;
-        if (!dtype_byte_size(dtype, send_count, send_bytes) ||
-            !dtype_byte_size(dtype, recv_count, recv_bytes)) return HE_INVALID;
-        return run_host_two_slot_coll(
-            comm, runtimes, send_bufs, recv_bufs, world_size, send_bytes, recv_bytes,
-            [&](int32_t ws) { return recv_count == send_count * static_cast<uint64_t>(ws); },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return host_allgather_bufs(sb, rb, ws, send_count, dtype);
-            });
-    }
-
-    static int collective_reduce_scatter(void *comm, Vulkan **runtimes, void *const *send_bufs,
-                                         void **recv_bufs, size_t world_size,
-                                         uint64_t send_count, uint64_t recv_count,
-                                         uint32_t dtype, uint32_t reduce_op) {
-        uint64_t send_bytes = 0, recv_bytes = 0;
-        if (!is_scalar_dtype(dtype) ||
-            !dtype_byte_size(dtype, send_count, send_bytes) ||
-            !dtype_byte_size(dtype, recv_count, recv_bytes)) return HE_INVALID;
-        return run_host_two_slot_coll(
-            comm, runtimes, send_bufs, recv_bufs, world_size, send_bytes, recv_bytes,
-            [&](int32_t ws) { return send_count == recv_count * static_cast<uint64_t>(ws); },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return host_reduce_scatter_bufs(sb, rb, ws, recv_count, dtype, reduce_op);
-            });
-    }
-
-    static int collective_alltoall(void *comm, Vulkan **runtimes, void *const *send_bufs,
-                                   void **recv_bufs, size_t world_size,
-                                   uint64_t total_count, uint32_t dtype) {
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, total_count, bytes)) return HE_INVALID;
-        return run_host_two_slot_coll(
-            comm, runtimes, send_bufs, recv_bufs, world_size, bytes, bytes,
-            [&](int32_t ws) { return (total_count % static_cast<uint64_t>(ws)) == 0; },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return host_alltoall_bufs(sb, rb, ws, total_count, dtype);
-            });
-    }
-
-    int collective_p2p_send(void *comm, const void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *vc = static_cast<HostComm *>(comm);
-        if (!vc || !vc->group || peer_rank < 0 || peer_rank >= vc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload(static_cast<size_t>(bytes));
-        if (!payload.empty()) HE_TRY(read_bytes(buf, payload.data(), payload.size()));
-        vc->group->p2p_push(vc->rank, peer_rank, std::move(payload));
-        return HE_OK;
-    }
-
-    int collective_p2p_recv(void *comm, void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *vc = static_cast<HostComm *>(comm);
-        if (!vc || !vc->group || peer_rank < 0 || peer_rank >= vc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload;
-        HE_TRY(vc->group->p2p_pop(peer_rank, vc->rank, static_cast<size_t>(bytes), payload));
-        if (!payload.empty()) HE_TRY(write_bytes(buf, payload.data(), payload.size()));
-        return HE_OK;
-    }
-
     // --- ABI v4.1 Async streams, events, persistent buffers, DLPack (kDLVulkan) & external memory IPC ---
 
     int stream_create(void **stream_out) {
@@ -6517,7 +6043,7 @@ struct Vulkan {
         auto *ev = static_cast<VkUserEvent *>(event);
         if (!ev) return HE_INVALID;
         uint64_t t = 0;
-        ev->prepare(t);
+        ev->prepare_record(t);
         if (!stream) { HE_TRY(sync()); ev->signal(t); return HE_OK; }
         static_cast<VkUserStream *>(stream)->enqueue([this, ev, t]() {
             const int rc = sync();
@@ -6529,7 +6055,7 @@ struct Vulkan {
     int event_wait(void *stream, void *event) {
         auto *ev = static_cast<VkUserEvent *>(event);
         if (!ev) return HE_INVALID;
-        const uint64_t t = ev->latest();
+        const uint64_t t = ev->latest_target();
         if (t == 0) return HE_OK;
         if (!stream) { ev->wait(t); return HE_OK; }
         static_cast<VkUserStream *>(stream)->enqueue([ev, t]() { ev->wait(t); return HE_OK; });
@@ -6862,76 +6388,20 @@ struct Vulkan {
         int32_t cnt = 0;
         HE_TRY(device_count(&cnt));
         if (dev < 0 || dev >= cnt) return HE_DEVICE;
-        void *mem = nullptr;
-        const size_t padded = ((byte_len + 63u) & ~size_t(63u));
-#if defined(__unix__) || defined(__APPLE__)
-        if (posix_memalign(&mem, 64u, padded > 0 ? padded : 64u) != 0) mem = nullptr;
-        bool locked = (mem != nullptr && padded > 0 && mlock(mem, padded) == 0);
-#else
-        mem = std::aligned_alloc(64u, padded > 0 ? padded : 64u);
-        bool locked = false;
-#endif
-        if (!mem) return HE_ALLOC;
-        std::memset(mem, 0, padded > 0 ? padded : 64u);
-        {
-            auto &reg = VkPinnedRegistry::get();
-            std::lock_guard<std::mutex> lk(reg.mu);
-            reg.map[mem] = VkPinnedRegistry::Rec{padded, locked};
-        }
-        *ptr_out = mem;
-        return HE_OK;
+        return PinnedHostAllocator::alloc(byte_len, ptr_out, true);
     }
 
     static int host_free_pinned(void *ptr) {
-        if (!ptr) return HE_OK;
-        VkPinnedRegistry::Rec rec{};
-        {
-            auto &reg = VkPinnedRegistry::get();
-            std::lock_guard<std::mutex> lk(reg.mu);
-            auto it = reg.map.find(ptr);
-            if (it != reg.map.end()) { rec = it->second; reg.map.erase(it); }
-        }
-#if defined(__unix__) || defined(__APPLE__)
-        if (rec.locked && rec.bytes > 0) munlock(ptr, rec.bytes);
-#endif
-        std::free(ptr);
-        return HE_OK;
+        return PinnedHostAllocator::free_ptr(ptr);
     }
 
     static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim,
                              void **dl_managed_out) {
         auto *h = static_cast<VkDeviceBufHandle *>(buf);
         if (!h || !h->storage) return HE_INVALID;
-        DLDataType dldt{};
-        if (!heme_dtype_to_dlpack(h->storage->dtype, dldt)) return HE_UNSUPPORTED;
-        uint64_t expected = 1;
-        for (int32_t d = 0; d < ndim; ++d) {
-            if (shape[d] <= 0) return HE_INVALID;
-            if (!mul_checked(expected, static_cast<uint64_t>(shape[d]), expected)) return HE_INVALID;
-        }
-        if (expected != h->storage->count) return HE_INVALID;
-
-        auto *mgr = new (std::nothrow) VkDlpackManager{};
-        auto *dlm = new (std::nothrow) DLManagedTensor{};
-        if (!mgr || !dlm) { delete mgr; delete dlm; return HE_ALLOC; }
-        mgr->storage = h->storage;
-        int64_t st = 1;
-        for (int32_t d = ndim - 1; d >= 0; --d) {
-            mgr->shape[d] = shape[d];
-            mgr->strides[d] = st;
-            st *= shape[d];
-        }
-        dlm->dl_tensor.data = const_cast<uint8_t *>(h->storage->entry.base);
-        dlm->dl_tensor.device = DLDevice{kDLVulkan, h->storage->device_ordinal};
-        dlm->dl_tensor.ndim = ndim;
-        dlm->dl_tensor.dtype = dldt;
-        dlm->dl_tensor.shape = ndim > 0 ? mgr->shape : nullptr;
-        dlm->dl_tensor.strides = ndim > 0 ? mgr->strides : nullptr;
-        dlm->dl_tensor.byte_offset = 0;
-        dlm->manager_ctx = mgr;
-        dlm->deleter = vk_dlpack_deleter;
-        *dl_managed_out = dlm;
-        return HE_OK;
+        return dlpack_export_box(h->storage, const_cast<uint8_t *>(h->storage->entry.base),
+                                 kDLVulkan, h->storage->device_ordinal, h->storage->dtype,
+                                 h->storage->count, shape, ndim, true, dl_managed_out);
     }
 
     static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
@@ -6942,29 +6412,14 @@ struct Vulkan {
         if (t.device.device_type != kDLVulkan && t.device.device_type != kDLCPU) {
             return HE_UNSUPPORTED;
         }
-        if (t.ndim < 0 || t.ndim > HEME_RANK || (t.ndim > 0 && !t.shape)) return HE_INVALID;
         uint32_t hdt = 0;
-        if (!dlpack_to_heme_dtype(t.dtype, hdt)) return HE_UNSUPPORTED;
-        uint64_t count = 1;
-        for (int32_t d = 0; d < t.ndim; ++d) {
-            if (t.shape[d] <= 0) return HE_INVALID;
-            if (!mul_checked(count, static_cast<uint64_t>(t.shape[d]), count)) return HE_INVALID;
-        }
-        if (t.strides && t.ndim > 0) {
-            int64_t expected = 1;
-            for (int32_t d = t.ndim - 1; d >= 0; --d) {
-                if (t.shape[d] > 1 && t.strides[d] != expected) return HE_UNSUPPORTED;
-                expected *= t.shape[d];
-            }
-        }
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(hdt, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
-        if (!t.data && bytes > 0) return HE_INVALID;
+        uint64_t count = 0, bytes = 0;
+        HE_TRY(dlpack_parse_import(dlm, hdt, count, bytes));
 
         // Zero-copy round-trip when importing our own exported kDLVulkan tensor!
-        if (t.device.device_type == kDLVulkan && dlm->deleter == vk_dlpack_deleter &&
+        if (t.device.device_type == kDLVulkan && dlm->deleter == dlpack_box_deleter<VkDeviceBufStorage> &&
             t.byte_offset == 0 && dlm->manager_ctx) {
-            auto *mgr = static_cast<VkDlpackManager *>(dlm->manager_ctx);
+            auto *mgr = static_cast<DlpackBox<VkDeviceBufStorage> *>(dlm->manager_ctx);
             if (mgr->storage && mgr->storage->device_ordinal == dev) {
                 auto st = mgr->storage;
                 dlm->deleter(dlm);
@@ -6976,7 +6431,6 @@ struct Vulkan {
                 return HE_OK;
             }
         }
-        // Generic kDLCPU / external kDLVulkan import: allocate persistent Vulkan buffer and copy.
         void *new_buf = nullptr;
         HE_TRY(buf_alloc(dev, count, hdt, &new_buf));
         const uint8_t *src = static_cast<const uint8_t *>(t.data) + t.byte_offset;
@@ -7133,6 +6587,16 @@ struct Vulkan {
         return HE_INVALID;
     }
 };
+
+void *VkCommOps::direct_ptr(Vulkan *rt, void *buf, size_t bytes) {
+    return rt ? rt->direct_cached_host_ptr(buf, bytes) : nullptr;
+}
+int VkCommOps::read_bytes(Vulkan *rt, const void *buf, uint8_t *dst, size_t bytes) {
+    return rt ? rt->read_bytes(buf, dst, bytes) : HE_INVALID;
+}
+int VkCommOps::write_bytes(Vulkan *rt, void *buf, const uint8_t *src, size_t bytes) {
+    return rt ? rt->write_bytes(buf, src, bytes) : HE_INVALID;
+}
 
 } // namespace
 } // namespace heme

@@ -2,7 +2,11 @@
 // (`backends/tests/abi_v4.cpp` and `backends/tests/vulkan_v4.cpp`).
 #pragma once
 
+// These suites make their API calls inside assert(), so Release builds must keep it.
+#undef NDEBUG
+
 #include "../../cuda/api.h"
+#include "../common/dlpack.h"
 #include "../common/math.hpp"
 
 #include <algorithm>
@@ -10,7 +14,18 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <thread>
 #include <vector>
 
@@ -24,15 +39,31 @@ inline void close(float a, float b, float tol = 1e-4f) {
 }
 
 inline const HemeApi *load_api(const char *path, void *&lib_out) {
+#ifdef _WIN32
+    HMODULE mod = LoadLibraryA(path);
+    assert(mod != nullptr);
+    lib_out = static_cast<void *>(mod);
+    auto entry = reinterpret_cast<HemeEntry>(GetProcAddress(mod, "heme_backend_v1"));
+#else
     lib_out = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     assert(lib_out != nullptr);
     auto entry = reinterpret_cast<HemeEntry>(dlsym(lib_out, "heme_backend_v1"));
+#endif
     assert(entry != nullptr);
     const HemeApi *api = entry();
     assert(api != nullptr);
     assert(api->abi == HEME_ABI);
     assert(api->spec_size == sizeof(HemeSpec));
     return api;
+}
+
+inline void close_lib(void *lib) {
+    if (!lib) return;
+#ifdef _WIN32
+    FreeLibrary(static_cast<HMODULE>(lib));
+#else
+    dlclose(lib);
+#endif
 }
 
 // Quantization encoders matching GGML Q4_0 / Q8_0 and QLoRA NF4 specs in cuda/api.h.
@@ -305,6 +336,163 @@ inline void test_collectives_local_and_multirank(const HemeApi *api,
             });
         }
         for (auto &t : workers) t.join();
+    }
+}
+
+inline void test_trailing_abi_extensions(const HemeApi *api, int32_t expected_dl_device_type = -1) {
+    assert(api->stream_create && api->stream_destroy && api->stream_sync);
+    assert(api->event_create && api->event_destroy && api->event_record && api->event_wait);
+    assert(api->forward_async && api->train_async && api->write_async && api->read_async);
+    assert(api->collective_wait && api->collective_poll);
+    assert(api->buf_alloc && api->buf_free && api->buf_write && api->buf_read &&
+           api->buf_copy_d2d && api->exec_eager_op);
+    assert(api->slot_copy_d2d && api->slot_alias_buf);
+    assert(api->host_alloc_pinned && api->host_free_pinned);
+    assert(api->dlpack_export && api->dlpack_import);
+    assert(api->ipc_export_handle && api->ipc_import_handle);
+
+    // 1. Streams, cross-stream events, async forward/train/write/read, collective_wait/poll.
+    {
+        void *ctx = nullptr;
+        assert(api->open(0, 4, &ctx) == HE_OK);
+        void *s1 = nullptr, *s2 = nullptr, *ev = nullptr;
+        assert(api->stream_create(ctx, &s1) == HE_OK && s1 != nullptr);
+        assert(api->stream_create(ctx, &s2) == HE_OK && s2 != nullptr);
+        assert(api->event_create(ctx, &ev) == HE_OK && ev != nullptr);
+
+        const float w0 = 3.0f, lr = 0.25f;
+        HemeSpec sw{}; sw.op = HE_LEAF; sw.count = 1;
+        HemeSpec slr{}; slr.op = HE_LEAF; slr.count = 1;
+        HemeSpec sloss{}; sloss.op = HE_SQUARE; sloss.a = 0; sloss.count = 1;
+        HemeSpec snext{}; snext.op = HE_SUB; snext.a = 0; snext.b = 1; snext.count = 1;
+        assert(api->append(ctx, &sw, &w0, 1) == HE_OK);
+        assert(api->append(ctx, &slr, &lr, 1) == HE_OK);
+        assert(api->append(ctx, &sloss, nullptr, 0) == HE_OK);
+        assert(api->append(ctx, &snext, nullptr, 0) == HE_OK);
+        assert(api->update(ctx, 0, 3) == HE_OK);
+
+        const float w1 = 4.0f;
+        assert(api->write_async(ctx, 0, reinterpret_cast<const uint8_t *>(&w1), sizeof(w1), s1) == HE_OK);
+        assert(api->forward_async(ctx, 3, s1) == HE_OK);
+        float sq_out = 0.0f;
+        assert(api->read_async(ctx, 2, reinterpret_cast<uint8_t *>(&sq_out), sizeof(sq_out), s1) == HE_OK);
+        assert(api->event_record(ctx, ev, s1) == HE_OK);
+        assert(api->event_wait(ctx, s2, ev) == HE_OK);
+        float loss = 0.0f;
+        assert(api->train_async(ctx, 2, s2, &loss) == HE_OK);
+        assert(api->stream_sync(ctx, s1) == HE_OK);
+        assert(api->stream_sync(ctx, s2) == HE_OK);
+        close(sq_out, 16.0f, 1e-5f);
+        close(loss, 16.0f, 1e-5f);
+        float w_after = 0.0f;
+        assert(api->read(ctx, 0, &w_after, 1) == HE_OK);
+        close(w_after, 3.75f, 1e-5f);
+
+        int32_t done = 0;
+        assert(api->collective_wait(nullptr, ctx, s1) == HE_OK);
+        assert(api->collective_poll(nullptr, ctx, &done) == HE_OK && done == 1);
+
+        assert(api->event_destroy(ctx, ev) == HE_OK);
+        assert(api->stream_destroy(ctx, s2) == HE_OK);
+        assert(api->stream_destroy(ctx, s1) == HE_OK);
+        api->close(ctx);
+    }
+
+    // 2. Persistent device buffers, buf_copy_d2d, exec_eager_op, slot_copy_d2d, slot_alias_buf.
+    {
+        void *ba = nullptr, *bb = nullptr, *bc = nullptr;
+        assert(api->buf_alloc(0, 4, HE_DTYPE_F32, &ba) == HE_OK);
+        assert(api->buf_alloc(0, 4, HE_DTYPE_F32, &bb) == HE_OK);
+        assert(api->buf_alloc(0, 4, HE_DTYPE_F32, &bc) == HE_OK);
+        const float va[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        assert(api->buf_write(ba, reinterpret_cast<const uint8_t *>(va), sizeof(va)) == HE_OK);
+        assert(api->buf_copy_d2d(bb, 0, ba, 0, sizeof(va)) == HE_OK);
+
+        HemeSpec add_spec{};
+        add_spec.op = HE_ADD; add_spec.a = 0; add_spec.b = 1; add_spec.count = 4;
+        void *ins[2] = {ba, bb};
+        assert(api->exec_eager_op(0, &add_spec, ins, 2, bc, HE_MATH_PEDANTIC_F32) == HE_OK);
+        float vc[4]{};
+        assert(api->buf_read(bc, reinterpret_cast<uint8_t *>(vc), sizeof(vc)) == HE_OK);
+        for (int i = 0; i < 4; ++i) close(vc[i], va[i] * 2.0f);
+
+        void *s1 = nullptr, *s2 = nullptr;
+        assert(api->open(0, 2, &s1) == HE_OK);
+        assert(api->open(0, 2, &s2) == HE_OK);
+        HemeSpec sl{}; sl.op = HE_LEAF; sl.count = 4;
+        HemeSpec sneg{}; sneg.op = HE_NEG; sneg.a = 0; sneg.count = 4;
+        const float zeros[4] = {0, 0, 0, 0};
+        assert(api->append(s1, &sl, zeros, 4) == HE_OK);
+        assert(api->append(s1, &sneg, nullptr, 0) == HE_OK);
+        assert(api->append(s2, &sl, zeros, 4) == HE_OK);
+        assert(api->append(s2, &sneg, nullptr, 0) == HE_OK);
+        assert(api->slot_alias_buf(s1, 0, bc) == HE_OK);
+        assert(api->slot_alias_buf(s2, 0, bc) == HE_OK);
+        assert(api->forward(s1, 2) == HE_OK);
+        assert(api->forward(s2, 2) == HE_OK);
+        float r1[4]{}, r2[4]{};
+        assert(api->read(s1, 1, r1, 4) == HE_OK);
+        assert(api->read(s2, 1, r2, 4) == HE_OK);
+        for (int i = 0; i < 4; ++i) {
+            close(r1[i], -va[i] * 2.0f);
+            close(r2[i], -va[i] * 2.0f);
+        }
+        assert(api->slot_copy_d2d(s2, 0, s1, 1) == HE_OK);
+        float bc_after[4]{};
+        assert(api->buf_read(bc, reinterpret_cast<uint8_t *>(bc_after), sizeof(bc_after)) == HE_OK);
+        for (int i = 0; i < 4; ++i) close(bc_after[i], -va[i] * 2.0f);
+
+        api->close(s1);
+        api->close(s2);
+        api->buf_free(ba);
+        api->buf_free(bb);
+        api->buf_free(bc);
+    }
+
+    // 3. Pinned host memory, DLPack v1.0 round-trip (owner lifetime), and live IPC aliasing.
+    {
+        void *pinned = nullptr;
+        assert(api->host_alloc_pinned(0, 128, &pinned) == HE_OK && pinned != nullptr);
+        std::memset(pinned, 0x5A, 128);
+        assert(api->host_free_pinned(pinned) == HE_OK);
+
+        void *buf = nullptr;
+        assert(api->buf_alloc(0, 4, HE_DTYPE_I64, &buf) == HE_OK);
+        const int64_t vals[4] = {(1LL << 55) + 1, -42, 999999999999LL, 0};
+        assert(api->buf_write(buf, reinterpret_cast<const uint8_t *>(vals), sizeof(vals)) == HE_OK);
+
+        uint8_t ipc_h[HEME_IPC_HANDLE_SIZE]{};
+        size_t ipc_len = sizeof(ipc_h);
+        assert(api->ipc_export_handle(buf, ipc_h, &ipc_len) == HE_OK && ipc_len == HEME_IPC_HANDLE_SIZE);
+        void *ipc_alias = nullptr;
+        assert(api->ipc_import_handle(0, ipc_h, ipc_len, 4, HE_DTYPE_I64, &ipc_alias) == HE_OK);
+        const int64_t vals2[4] = {(1LL << 55) + 9, -99, 1234567890123LL, 7};
+        assert(api->buf_write(ipc_alias, reinterpret_cast<const uint8_t *>(vals2), sizeof(vals2)) == HE_OK);
+        int64_t vals_read[4]{};
+        assert(api->buf_read(buf, reinterpret_cast<uint8_t *>(vals_read), sizeof(vals_read)) == HE_OK);
+        for (int i = 0; i < 4; ++i) assert(vals_read[i] == vals2[i]);
+
+        const int64_t shape[2] = {2, 2};
+        void *capsule = nullptr;
+        assert(api->dlpack_export(buf, shape, 2, &capsule) == HE_OK && capsule != nullptr);
+        auto *mt = static_cast<DLManagedTensor *>(capsule);
+        assert(mt->dl_tensor.ndim == 2 && mt->dl_tensor.shape[0] == 2 && mt->dl_tensor.shape[1] == 2);
+        assert(mt->dl_tensor.dtype.code == kDLInt && mt->dl_tensor.dtype.bits == 64 && mt->dl_tensor.dtype.lanes == 1);
+        if (expected_dl_device_type >= 0) {
+            assert(mt->dl_tensor.device.device_type == expected_dl_device_type);
+        }
+        api->buf_free(buf);
+        api->buf_free(ipc_alias);
+
+        void *imported = nullptr;
+        uint64_t imp_count = 0;
+        uint32_t imp_dtype = 0;
+        assert(api->dlpack_import(0, capsule, &imported, &imp_count, &imp_dtype) == HE_OK);
+        assert(imp_count == 4 && imp_dtype == HE_DTYPE_I64);
+        int64_t imp_vals[4]{};
+        assert(api->buf_read(imported, reinterpret_cast<uint8_t *>(imp_vals), sizeof(imp_vals)) == HE_OK);
+        for (int i = 0; i < 4; ++i) assert(imp_vals[i] == vals2[i]);
+        api->buf_free(imported);
     }
 }
 

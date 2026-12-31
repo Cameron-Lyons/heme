@@ -11,11 +11,13 @@
 namespace {
 
 using heme_test::close;
+using heme_test::close_lib;
 using heme_test::encode_nf4;
 using heme_test::encode_q4_0;
 using heme_test::encode_q8_0;
 using heme_test::load_api;
 using heme_test::test_collectives_local_and_multirank;
+using heme_test::test_trailing_abi_extensions;
 
 struct DualCtx {
     const HemeApi *vk;
@@ -357,38 +359,6 @@ void test_v4_compute_ops(const HemeApi *vk, const HemeApi *ref) {
         g.append(sp);
         g.forward(4);
         g.check_slot(3, S * Hq * Dh, 1e-3f);
-    }
-
-    // 5. HE_CUSTOM sandwiched between GPU ops!
-    {
-        struct Cfg { float k; };
-        Cfg cfg{3.0f};
-        auto fn = [](const HemeCustomOpArgs *args, void *u) -> int {
-            const float k = static_cast<const Cfg *>(u)->k;
-            const auto *a = static_cast<const float *>(args->a);
-            auto *o = static_cast<float *>(args->out);
-            for (uint64_t i = 0; i < args->spec->count; ++i) o[i] = a[i] * k + 1.0f;
-            return HE_OK;
-        };
-        void *cv = nullptr;
-        assert(vk->open(0, 4, &cv) == HE_OK);
-        uint64_t op_id = 0;
-        assert(vk->register_custom_op(cv, "scale3_plus1", fn, &cfg, &op_id) == HE_OK);
-        const float x[4] = {-2.0f, 0.5f, 3.0f, -1.0f};
-        HemeSpec s0{}; s0.op = HE_LEAF; s0.count = 4;
-        HemeSpec s1{}; s1.op = HE_RELU; s1.a = 0; s1.count = 4;
-        HemeSpec s2{}; s2.op = HE_CUSTOM; s2.a = 1; s2.count = 4; s2.flags = op_id; s2.left[0] = 1;
-        HemeSpec s3{}; s3.op = HE_SQUARE; s3.a = 2; s3.count = 4;
-        assert(vk->append(cv, &s0, x, 4) == HE_OK);
-        assert(vk->append(cv, &s1, nullptr, 0) == HE_OK);
-        assert(vk->append(cv, &s2, nullptr, 0) == HE_OK);
-        assert(vk->append(cv, &s3, nullptr, 0) == HE_OK);
-        assert(vk->forward(cv, 4) == HE_OK);
-        float out[4]{};
-        assert(vk->read(cv, 3, out, 4) == HE_OK);
-        const float exp_v[4] = {1.0f, 6.25f, 100.0f, 1.0f};
-        for (int i = 0; i < 4; ++i) close(out[i], exp_v[i], 1e-5f);
-        vk->close(cv);
     }
 }
 
@@ -1212,49 +1182,47 @@ void test_vulkan_v41_features(const HemeApi *vk, const HemeApi *ref) {
 
     // 5. Pooled fusion + new fusion passes (cross_entropy_rows, bias_permute_0213, mse_fwd_bwd, relu_bwd, flat_pair).
     {
-        DualCtx g(vk, ref, 11);
+        DualCtx g(vk, ref, 10);
         g.set_options(HemeSessionOptions{HE_MATH_PEDANTIC_F32, 1, HE_DTYPE_F32}); // enable_buffer_pool=1!
         constexpr uint64_t R = 6, C = 10;
         std::vector<float> x(R * C), t(R * C, 0.0f);
         for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 9) - 4) * 0.25f;
         for (uint64_t r = 0; r < R; ++r) t[r * C + (r % C)] = 1.0f;
-        const float inv[1] = {1.0f / float(R * C)};
 
         HemeSpec sx{}; sx.op = HE_LEAF; sx.count = R * C;
         HemeSpec st{}; st.op = HE_LEAF; st.count = R * C;
-        HemeSpec sinv{}; sinv.op = HE_LEAF; sinv.count = 1;
         // cross_entropy_rows: log_softmax -> mul(targets) -> sum(rows) -> neg -> mean
         HemeSpec lsm{}; lsm.op = HE_LOG_SOFTMAX; lsm.a = 0; lsm.cols = C; lsm.inner = 1; lsm.count = R * C;
-        HemeSpec mul{}; mul.op = HE_MUL; mul.a = 3; mul.b = 1; mul.count = R * C;
-        HemeSpec sm{}; sm.op = HE_SUM; sm.a = 4; sm.cols = C; sm.inner = 1; sm.count = R;
-        HemeSpec ng{}; ng.op = HE_NEG; ng.a = 5; ng.count = R;
-        // relu_bwd + flat_pair: relu(x) -> gt(0) -> mul(t) -> add(x) -> mul(inv)
+        HemeSpec mul{}; mul.op = HE_MUL; mul.a = 2; mul.b = 1; mul.count = R * C;
+        HemeSpec sm{}; sm.op = HE_SUM; sm.a = 3; sm.cols = C; sm.inner = 1; sm.count = R;
+        HemeSpec ng{}; ng.op = HE_NEG; ng.a = 4; ng.count = R;
         HemeSpec rl{}; rl.op = HE_RELU; rl.a = 0; rl.count = R * C;
-        HemeSpec sq{}; sq.op = HE_SQUARE; sq.a = 7; sq.count = R * C;
-        HemeSpec ad{}; ad.op = HE_ADD; ad.a = 8; ad.b = 1; ad.count = R * C;
-        HemeSpec mn{}; mn.op = HE_MEAN; mn.a = 6; mn.count = 1; mn.cols = R; mn.inner = 1;
+        HemeSpec sq{}; sq.op = HE_SQUARE; sq.a = 6; sq.count = R * C;
+        HemeSpec ad{}; ad.op = HE_ADD; ad.a = 7; ad.b = 1; ad.count = R * C;
+        HemeSpec mn{}; mn.op = HE_MEAN; mn.a = 5; mn.count = 1; mn.cols = R; mn.inner = 1;
 
         g.append(sx, x.data(), x.size());
         g.append(st, t.data(), t.size());
-        g.append(sinv, inv, 1);
         for (const auto &sp : {lsm, mul, sm, ng, rl, sq, ad, mn}) g.append(sp);
-        g.forward(11);
-        g.check_slot(10, 1, 1e-4f);
-        g.check_slot(9, R * C, 1e-4f);
+        g.forward(10);
+        g.check_slot(9, 1, 1e-4f);
+        g.check_slot(8, R * C, 1e-4f);
     }
 
     // 6. Segmented VkCmdCache replay around HE_CUSTOM (5 consecutive runs with mutated input!).
     {
-        auto fn = [](const HemeCustomOpArgs *args, void *) -> int {
+        struct Cfg { float k, b; } cfg{2.0f, 0.5f};
+        auto fn = [](const HemeCustomOpArgs *args, void *user) -> int {
+            const auto *c = static_cast<const Cfg *>(user);
             const auto *a = static_cast<const float *>(args->a);
             auto *o = static_cast<float *>(args->out);
-            for (uint64_t i = 0; i < args->spec->count; ++i) o[i] = a[i] * 2.0f + 0.5f;
+            for (uint64_t i = 0; i < args->spec->count; ++i) o[i] = a[i] * c->k + c->b;
             return HE_OK;
         };
         void *cv = nullptr;
         assert(vk->open(0, 4, &cv) == HE_OK);
         uint64_t op_id = 0;
-        assert(vk->register_custom_op(cv, "seg_custom", fn, nullptr, &op_id) == HE_OK);
+        assert(vk->register_custom_op(cv, "seg_custom", fn, &cfg, &op_id) == HE_OK);
         float x[4] = {1.0f, -2.0f, 3.0f, 0.5f};
         HemeSpec s0{}; s0.op = HE_LEAF; s0.count = 4;
         HemeSpec s1{}; s1.op = HE_RELU; s1.a = 0; s1.count = 4;
@@ -1277,104 +1245,8 @@ void test_vulkan_v41_features(const HemeApi *vk, const HemeApi *ref) {
         vk->close(cv);
     }
 
-    // 7. All 27 ABI v4.1 entrypoints: streams/events/async, buf_*, slot_copy_d2d, slot_alias_buf,
-    //    exec_eager_op, pinned host alloc, DLPack kDLVulkan round-trip, and IPC export/import!
-    {
-        assert(vk->stream_create && vk->stream_destroy && vk->stream_sync);
-        assert(vk->event_create && vk->event_destroy && vk->event_record && vk->event_wait);
-        assert(vk->forward_async && vk->train_async && vk->write_async && vk->read_async);
-        assert(vk->collective_wait && vk->collective_poll);
-        assert(vk->buf_alloc && vk->buf_free && vk->buf_write && vk->buf_read && vk->buf_copy_d2d);
-        assert(vk->slot_copy_d2d && vk->slot_alias_buf && vk->exec_eager_op);
-        assert(vk->host_alloc_pinned && vk->host_free_pinned);
-        assert(vk->dlpack_export && vk->dlpack_import);
-        assert(vk->ipc_export_handle && vk->ipc_import_handle);
-
-        void *cv = nullptr;
-        assert(vk->open(0, 3, &cv) == HE_OK);
-        void *s1 = nullptr, *s2 = nullptr, *ev = nullptr;
-        assert(vk->stream_create(cv, &s1) == HE_OK && s1 != nullptr);
-        assert(vk->stream_create(cv, &s2) == HE_OK && s2 != nullptr);
-        assert(vk->event_create(cv, &ev) == HE_OK && ev != nullptr);
-
-        // Pinned host alloc
-        void *pin = nullptr;
-        assert(vk->host_alloc_pinned(0, 256, &pin) == HE_OK && pin != nullptr);
-        auto *pf = static_cast<float *>(pin);
-        for (int i = 0; i < 8; ++i) pf[i] = float(i + 1) * 1.5f;
-
-        // Persistent buffers + D2D copy + exec_eager_op
-        void *b0 = nullptr, *b1 = nullptr, *b2 = nullptr;
-        assert(vk->buf_alloc(0, 8, HE_DTYPE_F32, &b0) == HE_OK);
-        assert(vk->buf_alloc(0, 8, HE_DTYPE_F32, &b1) == HE_OK);
-        assert(vk->buf_alloc(0, 8, HE_DTYPE_F32, &b2) == HE_OK);
-        assert(vk->buf_write(b0, reinterpret_cast<const uint8_t *>(pf), 8 * sizeof(float)) == HE_OK);
-        assert(vk->buf_copy_d2d(b1, 0, b0, 0, 8 * sizeof(float)) == HE_OK);
-        HemeSpec add_sp{}; add_sp.op = HE_ADD; add_sp.count = 8; add_sp.dtype = HE_DTYPE_F32;
-        void *ins[2] = {b0, b1};
-        assert(vk->exec_eager_op(0, &add_sp, ins, 2, b2, HE_MATH_PEDANTIC_F32) == HE_OK);
-        float eager_out[8]{};
-        assert(vk->buf_read(b2, reinterpret_cast<uint8_t *>(eager_out), sizeof(eager_out)) == HE_OK);
-        for (int i = 0; i < 8; ++i) close(eager_out[i], pf[i] * 2.0f, 1e-5f);
-
-        // slot_alias_buf + slot_copy_d2d + async forward/write/read + event wait
-        const float z8[8] = {};
-        HemeSpec sl{}; sl.op = HE_LEAF; sl.count = 8;
-        HemeSpec ssq{}; ssq.op = HE_SQUARE; ssq.a = 0; ssq.count = 8;
-        assert(vk->append(cv, &sl, z8, 8) == HE_OK);
-        assert(vk->append(cv, &sl, z8, 8) == HE_OK);
-        assert(vk->append(cv, &ssq, nullptr, 0) == HE_OK);
-        assert(vk->slot_alias_buf(cv, 0, b2) == HE_OK);
-        assert(vk->slot_copy_d2d(cv, 1, cv, 0) == HE_OK);
-        assert(vk->forward_async(cv, 3, s1) == HE_OK);
-        float async_out[8]{};
-        assert(vk->read_async(cv, 2, reinterpret_cast<uint8_t *>(async_out), sizeof(async_out), s1) == HE_OK);
-        assert(vk->event_record(cv, ev, s1) == HE_OK);
-        assert(vk->event_wait(cv, s2, ev) == HE_OK);
-        assert(vk->stream_sync(cv, s2) == HE_OK);
-        for (int i = 0; i < 8; ++i) close(async_out[i], (pf[i] * 2.0f) * (pf[i] * 2.0f), 1e-4f);
-
-        // DLPack kDLVulkan (device_type == 7) export + import round-trip
-        int64_t shape[1] = {8};
-        void *dlm = nullptr;
-        assert(vk->dlpack_export(b2, shape, 1, &dlm) == HE_OK && dlm != nullptr);
-        auto *mt = static_cast<DLManagedTensor *>(dlm);
-        assert(mt->dl_tensor.device.device_type == kDLVulkan);
-        void *b_dl = nullptr;
-        uint64_t dl_cnt = 0;
-        uint32_t dl_dt = 0;
-        assert(vk->dlpack_import(0, dlm, &b_dl, &dl_cnt, &dl_dt) == HE_OK);
-        assert(dl_cnt == 8 && dl_dt == HE_DTYPE_F32 && b_dl != nullptr);
-        float dl_in[8]{};
-        assert(vk->buf_read(b_dl, reinterpret_cast<uint8_t *>(dl_in), sizeof(dl_in)) == HE_OK);
-        for (int i = 0; i < 8; ++i) close(dl_in[i], eager_out[i], 1e-5f);
-        vk->buf_free(b_dl);
-
-        // IPC export + import round-trip
-        uint8_t ipc_h[64]{};
-        size_t ipc_len = sizeof(ipc_h);
-        assert(vk->ipc_export_handle(b2, ipc_h, &ipc_len) == HE_OK && ipc_len > 0);
-        void *b_ipc = nullptr;
-        assert(vk->ipc_import_handle(0, ipc_h, ipc_len, 8, HE_DTYPE_F32, &b_ipc) == HE_OK && b_ipc != nullptr);
-        float ipc_in[8]{};
-        assert(vk->buf_read(b_ipc, reinterpret_cast<uint8_t *>(ipc_in), sizeof(ipc_in)) == HE_OK);
-        for (int i = 0; i < 8; ++i) close(ipc_in[i], eager_out[i], 1e-5f);
-        vk->buf_free(b_ipc);
-
-        // Collective poll/wait (no pending collective -> done == 1)
-        int32_t done = 0;
-        assert(vk->collective_poll(nullptr, cv, &done) == HE_OK && done == 1);
-        assert(vk->collective_wait(nullptr, cv, s1) == HE_OK);
-
-        vk->buf_free(b0);
-        vk->buf_free(b1);
-        vk->buf_free(b2);
-        assert(vk->host_free_pinned(pin) == HE_OK);
-        assert(vk->event_destroy(cv, ev) == HE_OK);
-        assert(vk->stream_destroy(cv, s1) == HE_OK);
-        assert(vk->stream_destroy(cv, s2) == HE_OK);
-        vk->close(cv);
-    }
+    // 7. All trailing ABI v4.1 entrypoints (streams, events, async, buffers, eager, DLPack, IPC).
+    test_trailing_abi_extensions(vk, kDLVulkan);
 }
 
 } // namespace
@@ -1394,8 +1266,8 @@ int main(int argc, char **argv) {
     test_vulkan_v41_features(vk, ref);
     test_collectives_local_and_multirank(vk, true);
 
-    dlclose(ref_lib);
-    dlclose(vk_lib);
+    close_lib(ref_lib);
+    close_lib(vk_lib);
     std::puts("Passed comprehensive Vulkan ABI v4.1 parity, GEMM, coopmat, FlashAttn bwd, fusion, replay, and collective tests.");
     return 0;
 }

@@ -245,8 +245,9 @@ def strip_blood_noncode(text: str) -> str:
                     out.append("\n" if text[k] == "\n" else " ")
                 i = end
                 continue
-        # Regular string literal: "..."
-        if ch == '"':
+        # Regular string or character literal: "..." or '...'
+        if ch in ('"', "'"):
+            quote = ch
             out.append(" ")
             i += 1
             while i < n:
@@ -256,21 +257,7 @@ def strip_blood_noncode(text: str) -> str:
                 if c == "\\" and i < n:
                     out.append("\n" if text[i] == "\n" else " ")
                     i += 1
-                elif c == '"':
-                    break
-            continue
-        # Character literal: '...'
-        if ch == "'":
-            out.append(" ")
-            i += 1
-            while i < n:
-                c = text[i]
-                out.append("\n" if c == "\n" else " ")
-                i += 1
-                if c == "\\" and i < n:
-                    out.append("\n" if text[i] == "\n" else " ")
-                    i += 1
-                elif c == "'":
+                elif c == quote:
                     break
             continue
         out.append(ch)

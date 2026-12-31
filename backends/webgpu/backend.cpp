@@ -237,7 +237,7 @@ struct WgpuApi {
     }
 };
 
-// Matches `WgOpSpec` in `shaders.wgsl` exactly (4-byte aligned, 68 * u32 = 272 bytes).
+// Matches `WgOpSpec` in `shaders_embed.h` exactly (4-byte aligned, 68 * u32 = 272 bytes).
 struct WgOpSpec {
     uint32_t op = 0;
     uint32_t rank = 0;
@@ -684,18 +684,6 @@ struct WgEvent {
     std::atomic<bool> signaled{true};
 };
 
-struct WgDlpackMgr {
-    std::shared_ptr<WgBufStorage> storage;
-    int64_t shape[HEME_RANK]{};
-    int64_t strides[HEME_RANK]{};
-};
-
-inline void wg_dlpack_deleter(DLManagedTensor *self) {
-    if (!self) return;
-    delete static_cast<WgDlpackMgr *>(self->manager_ctx);
-    delete self;
-}
-
 struct WgIpcPayload {
     uint32_t magic;
     uint32_t kind;
@@ -823,7 +811,28 @@ inline int dispatch_wg_op(WgSharedDevice &sd, const HemeSpec &s,
     return HE_OK;
 }
 
-struct WebGpuRuntime {
+struct WebGpuRuntime;
+struct WgCommOps {
+    static void *direct_ptr(WebGpuRuntime *, void *, size_t) { return nullptr; }
+    static int read_bytes(WebGpuRuntime *, const void *va, uint8_t *dst, size_t bytes) {
+        if (!bytes) return HE_OK;
+        WGPUBuffer b = nullptr; uint64_t off = 0; size_t sz = 0;
+        std::shared_ptr<WgSharedDevice> sd;
+        if (!WgDeviceRegistry::get().resolve(va, b, off, sz, &sd) || off + bytes > sz) return HE_INVALID;
+        std::lock_guard<std::mutex> lock(sd->exec_mu);
+        return sd->read_buffer_sync(b, off, dst, bytes);
+    }
+    static int write_bytes(WebGpuRuntime *, void *va, const uint8_t *src, size_t bytes) {
+        if (!bytes) return HE_OK;
+        WGPUBuffer b = nullptr; uint64_t off = 0; size_t sz = 0;
+        std::shared_ptr<WgSharedDevice> sd;
+        if (!WgDeviceRegistry::get().resolve(va, b, off, sz, &sd) || off + bytes > sz) return HE_INVALID;
+        std::lock_guard<std::mutex> lock(sd->exec_mu);
+        return sd->write_buffer_sync(b, off, src, bytes);
+    }
+};
+
+struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps> {
     static constexpr bool supports_typed_objective = true;
 
     std::shared_ptr<WgSharedDevice> dev;
@@ -867,7 +876,6 @@ struct WebGpuRuntime {
     }
 
     int activate() { return dev ? HE_OK : HE_DEVICE; }
-    void close() { dev.reset(); }
 
     int set_options(const HemeSessionOptions *opt) {
         if (!opt) return HE_INVALID;
@@ -876,10 +884,7 @@ struct WebGpuRuntime {
         pool_active = (opt->enable_buffer_pool != 0);
         return HE_OK;
     }
-    void set_math_mode(uint32_t mode) { math_mode = mode; }
-    void set_storage_dtype(uint32_t dt) { storage_dtype = dt; }
     void set_pool_active(bool active) { pool_active = active; }
-    void on_graph_mutated() {}
     void invalidate_caches() {}
     template <class Fn>
     int replay(ReplayKey, Fn &&fn) { return fn(); }
@@ -1138,254 +1143,9 @@ struct WebGpuRuntime {
         return (rc == HE_NONFINITE) ? HE_OK : rc;
     }
 
-    int begin_validation() { train_finite = true; return HE_OK; }
-    int check_slot(const Slot &) { return HE_OK; }
-    int stage_validation_slot(const Slot &) { return HE_OK; }
     int finish_validation(float *loss) {
         if (loss) *loss = staged_loss;
         return train_finite ? HE_OK : HE_NONFINITE;
-    }
-
-    // --- Collectives (local + multi-rank via HostCommRegistry<HE_KIND_WEBGPU>) ---
-    static int read_va(const void *va, uint8_t *dst, size_t bytes) {
-        if (!bytes) return HE_OK;
-        WGPUBuffer b = nullptr; uint64_t off = 0; size_t sz = 0;
-        std::shared_ptr<WgSharedDevice> sd;
-        if (!WgDeviceRegistry::get().resolve(va, b, off, sz, &sd) || off + bytes > sz) return HE_INVALID;
-        std::lock_guard<std::mutex> lock(sd->exec_mu);
-        return sd->read_buffer_sync(b, off, dst, bytes);
-    }
-
-    static int write_va(void *va, const uint8_t *src, size_t bytes) {
-        if (!bytes) return HE_OK;
-        WGPUBuffer b = nullptr; uint64_t off = 0; size_t sz = 0;
-        std::shared_ptr<WgSharedDevice> sd;
-        if (!WgDeviceRegistry::get().resolve(va, b, off, sz, &sd) || off + bytes > sz) return HE_INVALID;
-        std::lock_guard<std::mutex> lock(sd->exec_mu);
-        return sd->write_buffer_sync(b, off, src, bytes);
-    }
-
-    static int allreduce_mean(WebGpuRuntime **runtimes, float **buffers,
-                              size_t world_size, uint64_t count) {
-        std::vector<void *> raw(world_size);
-        for (size_t r = 0; r < world_size; ++r) raw[r] = static_cast<void *>(buffers[r]);
-        const uint32_t dt = HE_DTYPE_F32;
-        return collective_allreduce(nullptr, runtimes, raw.data(), &count, &dt,
-                                    world_size, 1, HE_REDUCE_OP_MEAN);
-    }
-
-    static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
-        return WgCommRegistry::instance().create_unique_id(id_out, len_inout);
-    }
-
-    int comm_init_rank(int32_t world_size, int32_t rank, const uint8_t *unique_id,
-                       size_t id_len, void **comm_out) {
-        std::shared_ptr<HostCommGroup> grp;
-        HE_TRY(WgCommRegistry::instance().join(world_size, rank, unique_id, id_len, grp));
-        auto *c = new (std::nothrow) HostComm{std::move(grp), world_size, rank};
-        if (!c) return HE_ALLOC;
-        *comm_out = c;
-        return HE_OK;
-    }
-
-    static int comm_destroy(void *comm) {
-        auto *c = static_cast<HostComm *>(comm);
-        if (c) {
-            if (c->group) WgCommRegistry::instance().leave(c->group, c->rank);
-            delete c;
-        }
-        return HE_OK;
-    }
-
-    static int collective_allreduce(void *comm, WebGpuRuntime **, void *const *buffers,
-                                    const uint64_t *counts, const uint32_t *dtypes,
-                                    size_t world_size, size_t slot_count, uint32_t reduce_op) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            std::vector<std::vector<uint8_t>> hb(slot_count);
-            std::vector<void *> ptrs(slot_count);
-            for (size_t s = 0; s < slot_count; ++s) {
-                uint64_t bytes = 0;
-                if (!dtype_byte_size(dtypes[s], counts[s], bytes)) return HE_INVALID;
-                hb[s].resize(static_cast<size_t>(bytes));
-                HE_TRY(read_va(buffers[s], hb[s].data(), hb[s].size()));
-                ptrs[s] = hb[s].data();
-            }
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, std::move(ptrs), nullptr,
-                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t s = 0; s < slot_count; ++s) {
-                        for (size_t r = 0; r < ws; ++r) per_rank[r] = as[r][s];
-                        HE_TRY(host_reduce_in_place(per_rank.data(), ws, counts[s], dtypes[s], reduce_op));
-                    }
-                    return HE_OK;
-                }));
-            for (size_t s = 0; s < slot_count; ++s) HE_TRY(write_va(buffers[s], hb[s].data(), hb[s].size()));
-            return HE_OK;
-        }
-        for (size_t s = 0; s < slot_count; ++s) {
-            uint64_t bytes = 0;
-            if (!dtype_byte_size(dtypes[s], counts[s], bytes)) return HE_INVALID;
-            std::vector<std::vector<uint8_t>> st(world_size, std::vector<uint8_t>(static_cast<size_t>(bytes)));
-            std::vector<void *> ptrs(world_size);
-            for (size_t r = 0; r < world_size; ++r) {
-                HE_TRY(read_va(buffers[r * slot_count + s], st[r].data(), st[r].size()));
-                ptrs[r] = st[r].data();
-            }
-            HE_TRY(host_reduce_in_place(ptrs.data(), world_size, counts[s], dtypes[s], reduce_op));
-            for (size_t r = 0; r < world_size; ++r) HE_TRY(write_va(buffers[r * slot_count + s], st[r].data(), st[r].size()));
-        }
-        return HE_OK;
-    }
-
-    static int collective_broadcast(void *comm, WebGpuRuntime **, void **buffers,
-                                    size_t world_size, uint64_t count,
-                                    uint32_t dtype, int32_t root) {
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            if (root < 0 || root >= rc->world_size) return HE_INVALID;
-            std::vector<uint8_t> hb(static_cast<size_t>(bytes));
-            HE_TRY(read_va(buffers[0], hb.data(), hb.size()));
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, {hb.data()}, nullptr,
-                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> pr(ws);
-                    for (size_t r = 0; r < ws; ++r) pr[r] = as[r][0];
-                    return host_broadcast_bufs(pr.data(), ws, count, dtype, root);
-                }));
-            return write_va(buffers[0], hb.data(), hb.size());
-        }
-        std::vector<uint8_t> hb(static_cast<size_t>(bytes));
-        HE_TRY(read_va(buffers[root], hb.data(), hb.size()));
-        for (size_t r = 0; r < world_size; ++r) {
-            if (static_cast<int32_t>(r) != root) HE_TRY(write_va(buffers[r], hb.data(), hb.size()));
-        }
-        return HE_OK;
-    }
-
-    static int collective_allgather(void *comm, WebGpuRuntime **, void *const *send_bufs,
-                                    void **recv_bufs, size_t world_size,
-                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
-        uint64_t sbytes = 0, rbytes = 0;
-        if (!dtype_byte_size(dtype, send_count, sbytes) || !dtype_byte_size(dtype, recv_count, rbytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            if (recv_count != send_count * static_cast<uint64_t>(rc->world_size)) return HE_INVALID;
-            std::vector<uint8_t> sb(static_cast<size_t>(sbytes)), rb(static_cast<size_t>(rbytes));
-            HE_TRY(read_va(send_bufs[0], sb.data(), sb.size()));
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, {sb.data()}, rb.data(),
-                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &ar) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sp(ws);
-                    for (size_t r = 0; r < ws; ++r) sp[r] = as[r][0];
-                    return host_allgather_bufs(sp.data(), ar.data(), ws, send_count, dtype);
-                }));
-            return write_va(recv_bufs[0], rb.data(), rb.size());
-        }
-        std::vector<std::vector<uint8_t>> sb(world_size, std::vector<uint8_t>(static_cast<size_t>(sbytes)));
-        std::vector<std::vector<uint8_t>> rb(world_size, std::vector<uint8_t>(static_cast<size_t>(rbytes)));
-        std::vector<void *> sp(world_size), rp(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            HE_TRY(read_va(send_bufs[r], sb[r].data(), sb[r].size()));
-            sp[r] = sb[r].data(); rp[r] = rb[r].data();
-        }
-        HE_TRY(host_allgather_bufs(sp.data(), rp.data(), world_size, send_count, dtype));
-        for (size_t r = 0; r < world_size; ++r) HE_TRY(write_va(recv_bufs[r], rb[r].data(), rb[r].size()));
-        return HE_OK;
-    }
-
-    static int collective_reduce_scatter(void *comm, WebGpuRuntime **, void *const *send_bufs,
-                                         void **recv_bufs, size_t world_size,
-                                         uint64_t send_count, uint64_t recv_count,
-                                         uint32_t dtype, uint32_t reduce_op) {
-        uint64_t sbytes = 0, rbytes = 0;
-        if (!dtype_byte_size(dtype, send_count, sbytes) || !dtype_byte_size(dtype, recv_count, rbytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            if (send_count != recv_count * static_cast<uint64_t>(rc->world_size)) return HE_INVALID;
-            std::vector<uint8_t> sb(static_cast<size_t>(sbytes)), rb(static_cast<size_t>(rbytes));
-            HE_TRY(read_va(send_bufs[0], sb.data(), sb.size()));
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, {sb.data()}, rb.data(),
-                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &ar) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sp(ws);
-                    for (size_t r = 0; r < ws; ++r) sp[r] = as[r][0];
-                    return host_reduce_scatter_bufs(sp.data(), ar.data(), ws, recv_count, dtype, reduce_op);
-                }));
-            return write_va(recv_bufs[0], rb.data(), rb.size());
-        }
-        std::vector<std::vector<uint8_t>> sb(world_size, std::vector<uint8_t>(static_cast<size_t>(sbytes)));
-        std::vector<std::vector<uint8_t>> rb(world_size, std::vector<uint8_t>(static_cast<size_t>(rbytes)));
-        std::vector<void *> sp(world_size), rp(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            HE_TRY(read_va(send_bufs[r], sb[r].data(), sb[r].size()));
-            sp[r] = sb[r].data(); rp[r] = rb[r].data();
-        }
-        HE_TRY(host_reduce_scatter_bufs(sp.data(), rp.data(), world_size, recv_count, dtype, reduce_op));
-        for (size_t r = 0; r < world_size; ++r) HE_TRY(write_va(recv_bufs[r], rb[r].data(), rb[r].size()));
-        return HE_OK;
-    }
-
-    static int collective_alltoall(void *comm, WebGpuRuntime **, void *const *send_bufs,
-                                   void **recv_bufs, size_t world_size,
-                                   uint64_t total_count, uint32_t dtype) {
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, total_count, bytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            if ((total_count % static_cast<uint64_t>(rc->world_size)) != 0) return HE_INVALID;
-            std::vector<uint8_t> sb(static_cast<size_t>(bytes)), rb(static_cast<size_t>(bytes));
-            HE_TRY(read_va(send_bufs[0], sb.data(), sb.size()));
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, {sb.data()}, rb.data(),
-                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &ar) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sp(ws);
-                    for (size_t r = 0; r < ws; ++r) sp[r] = as[r][0];
-                    return host_alltoall_bufs(sp.data(), ar.data(), ws, total_count, dtype);
-                }));
-            return write_va(recv_bufs[0], rb.data(), rb.size());
-        }
-        std::vector<std::vector<uint8_t>> sb(world_size, std::vector<uint8_t>(static_cast<size_t>(bytes)));
-        std::vector<std::vector<uint8_t>> rb(world_size, std::vector<uint8_t>(static_cast<size_t>(bytes)));
-        std::vector<void *> sp(world_size), rp(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            HE_TRY(read_va(send_bufs[r], sb[r].data(), sb[r].size()));
-            sp[r] = sb[r].data(); rp[r] = rb[r].data();
-        }
-        HE_TRY(host_alltoall_bufs(sp.data(), rp.data(), world_size, total_count, dtype));
-        for (size_t r = 0; r < world_size; ++r) HE_TRY(write_va(recv_bufs[r], rb[r].data(), rb[r].size()));
-        return HE_OK;
-    }
-
-    int collective_p2p_send(void *comm, const void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<HostComm *>(comm);
-        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload(static_cast<size_t>(bytes));
-        HE_TRY(read_va(buf, payload.data(), payload.size()));
-        rc->group->p2p_push(rc->rank, peer_rank, std::move(payload));
-        return HE_OK;
-    }
-
-    int collective_p2p_recv(void *comm, void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<HostComm *>(comm);
-        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload;
-        HE_TRY(rc->group->p2p_pop(peer_rank, rc->rank, static_cast<size_t>(bytes), payload));
-        return write_va(buf, payload.data(), payload.size());
     }
 
     // --- ABI v4.1 Streams, Events & Async Execution ---
@@ -1505,28 +1265,33 @@ struct WebGpuRuntime {
         return h->storage->dev->read_buffer_sync(h->storage->buf, 0, data, byte_len);
     }
 
-    static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
-                            void *src_buf, uint64_t src_off, size_t byte_len) {
-        auto *dh = static_cast<WgBufHandle *>(dst_buf);
-        auto *sh = static_cast<WgBufHandle *>(src_buf);
-        if (!dh || !dh->storage || !sh || !sh->storage) return HE_INVALID;
-        if (dst_off + byte_len > dh->storage->bytes || src_off + byte_len > sh->storage->bytes) return HE_INVALID;
-        if (!byte_len) return HE_OK;
+    static int copy_wg_buf(WgSharedDevice &sd, WGPUBuffer dst_b, uint64_t dst_off,
+                           WGPUBuffer src_b, uint64_t src_off, size_t bytes) {
+        if (!bytes) return HE_OK;
         auto &wg = WgpuApi::get();
-        auto &sd = *dh->storage->dev;
         std::lock_guard<std::mutex> lock(sd.exec_mu);
-        if ((dst_off & 3ULL) == 0ULL && (src_off & 3ULL) == 0ULL && (byte_len & 3u) == 0u) {
+        if ((dst_off & 3ULL) == 0ULL && (src_off & 3ULL) == 0ULL && (bytes & 3u) == 0u) {
             WGPUCommandEncoder enc = wg.wgpuDeviceCreateCommandEncoder(sd.device, nullptr);
-            wg.wgpuCommandEncoderCopyBufferToBuffer(enc, sh->storage->buf, src_off, dh->storage->buf, dst_off, byte_len);
+            wg.wgpuCommandEncoderCopyBufferToBuffer(enc, src_b, src_off, dst_b, dst_off, bytes);
             WGPUCommandBuffer cb = wg.wgpuCommandEncoderFinish(enc, nullptr);
             wg.wgpuQueueSubmit(sd.queue, 1, &cb);
             wg.wgpuCommandBufferRelease(cb);
             wg.wgpuCommandEncoderRelease(enc);
             return sd.wait_queue_done();
         }
-        std::vector<uint8_t> tmp(byte_len);
-        HE_TRY(sd.read_buffer_sync(sh->storage->buf, src_off, tmp.data(), byte_len));
-        return sd.write_buffer_sync(dh->storage->buf, dst_off, tmp.data(), byte_len);
+        std::vector<uint8_t> tmp(bytes);
+        HE_TRY(sd.read_buffer_sync(src_b, src_off, tmp.data(), bytes));
+        return sd.write_buffer_sync(dst_b, dst_off, tmp.data(), bytes);
+    }
+
+    static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
+                            void *src_buf, uint64_t src_off, size_t byte_len) {
+        auto *dh = static_cast<WgBufHandle *>(dst_buf);
+        auto *sh = static_cast<WgBufHandle *>(src_buf);
+        if (!dh || !dh->storage || !sh || !sh->storage) return HE_INVALID;
+        if (dst_off + byte_len > dh->storage->bytes || src_off + byte_len > sh->storage->bytes) return HE_INVALID;
+        return copy_wg_buf(*dh->storage->dev, dh->storage->buf, dst_off,
+                           sh->storage->buf, src_off, byte_len);
     }
 
     static void *buf_raw_ptr(void *buf) {
@@ -1555,20 +1320,7 @@ struct WebGpuRuntime {
         if (!WgDeviceRegistry::get().resolve(dst, bd, od, szd, &sd) ||
             !WgDeviceRegistry::get().resolve(src, bs, os, szs) ||
             od + bytes > szd || os + bytes > szs) return HE_INVALID;
-        auto &wg = WgpuApi::get();
-        std::lock_guard<std::mutex> lock(sd->exec_mu);
-        if ((od & 3ULL) == 0ULL && (os & 3ULL) == 0ULL && (bytes & 3u) == 0u) {
-            WGPUCommandEncoder enc = wg.wgpuDeviceCreateCommandEncoder(sd->device, nullptr);
-            wg.wgpuCommandEncoderCopyBufferToBuffer(enc, bs, os, bd, od, bytes);
-            WGPUCommandBuffer cb = wg.wgpuCommandEncoderFinish(enc, nullptr);
-            wg.wgpuQueueSubmit(sd->queue, 1, &cb);
-            wg.wgpuCommandBufferRelease(cb);
-            wg.wgpuCommandEncoderRelease(enc);
-            return sd->wait_queue_done();
-        }
-        std::vector<uint8_t> tmp(bytes);
-        HE_TRY(sd->read_buffer_sync(bs, os, tmp.data(), bytes));
-        return sd->write_buffer_sync(bd, od, tmp.data(), bytes);
+        return copy_wg_buf(*sd, bd, od, bs, os, bytes);
     }
 
     static int exec_eager_op(int32_t dev_ord, const HemeSpec *spec,
@@ -1607,63 +1359,19 @@ struct WebGpuRuntime {
     // --- ABI v4.1 Pinned Host Staging, DLPack kDLWebGPU, IPC Handles ---
     static int host_alloc_pinned(int32_t, size_t byte_len, void **ptr_out) {
         if (!ptr_out || !byte_len) return HE_INVALID;
-        void *p = nullptr;
-#if defined(_WIN32)
-        p = _aligned_malloc(byte_len, 64);
-#else
-        const size_t aligned = (byte_len + 63u) & ~size_t(63u);
-        if (posix_memalign(&p, 64, aligned) != 0) p = nullptr;
-        if (p) (void)mlock(p, aligned);
-#endif
-        if (!p) return HE_ALLOC;
-        *ptr_out = p;
-        return HE_OK;
+        return PinnedHostAllocator::alloc(byte_len, ptr_out, false);
     }
 
     static int host_free_pinned(void *ptr) {
-        if (!ptr) return HE_OK;
-#if defined(_WIN32)
-        _aligned_free(ptr);
-#else
-        std::free(ptr);
-#endif
-        return HE_OK;
+        return PinnedHostAllocator::free_ptr(ptr);
     }
 
     static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim, void **dl_managed_out) {
         auto *h = static_cast<WgBufHandle *>(buf);
-        if (!h || !h->storage || !shape || ndim <= 0 || ndim > HEME_RANK || !dl_managed_out) {
-            return HE_INVALID;
-        }
-        DLDataType dldt{};
-        if (!heme_dtype_to_dlpack(h->storage->dtype, dldt)) return HE_UNSUPPORTED;
-        uint64_t prod = 1;
-        for (int32_t d = 0; d < ndim; ++d) {
-            if (shape[d] <= 0 || !mul_checked(prod, static_cast<uint64_t>(shape[d]), prod)) return HE_INVALID;
-        }
-        if (prod != h->storage->count) return HE_INVALID;
-
-        auto *mgr = new (std::nothrow) WgDlpackMgr{};
-        auto *mt = new (std::nothrow) DLManagedTensor{};
-        if (!mgr || !mt) { delete mgr; delete mt; return HE_ALLOC; }
-        mgr->storage = h->storage;
-        int64_t st = 1;
-        for (int32_t d = ndim - 1; d >= 0; --d) {
-            mgr->shape[d] = shape[d];
-            mgr->strides[d] = st;
-            st *= shape[d];
-        }
-        mt->dl_tensor.data = static_cast<void *>(h->storage->buf);
-        mt->dl_tensor.device = DLDevice{kDLWebGPU, h->storage->dev->ordinal};
-        mt->dl_tensor.ndim = ndim;
-        mt->dl_tensor.dtype = dldt;
-        mt->dl_tensor.shape = mgr->shape;
-        mt->dl_tensor.strides = mgr->strides;
-        mt->dl_tensor.byte_offset = 0;
-        mt->manager_ctx = mgr;
-        mt->deleter = wg_dlpack_deleter;
-        *dl_managed_out = mt;
-        return HE_OK;
+        if (!h || !h->storage || ndim <= 0) return HE_INVALID;
+        return dlpack_export_box(h->storage, static_cast<void *>(h->storage->buf), kDLWebGPU,
+                                 h->storage->dev->ordinal, h->storage->dtype, h->storage->count,
+                                 shape, ndim, true, dl_managed_out);
     }
 
     static int dlpack_import(int32_t dev_ord, void *dl_managed, void **buf_out,
@@ -1671,15 +1379,10 @@ struct WebGpuRuntime {
         if (!dl_managed || !buf_out || !count_out || !dtype_out) return HE_INVALID;
         auto *mt = static_cast<DLManagedTensor *>(dl_managed);
         const DLTensor &t = mt->dl_tensor;
-        if (!t.data || t.ndim <= 0 || t.ndim > HEME_RANK || !t.shape) return HE_INVALID;
+        if (!t.data || t.ndim <= 0) return HE_INVALID;
         uint32_t dt = HE_DTYPE_F32;
-        if (!dlpack_to_heme_dtype(t.dtype, dt)) return HE_UNSUPPORTED;
-        uint64_t cnt = 1;
-        for (int32_t d = 0; d < t.ndim; ++d) {
-            if (t.shape[d] <= 0 || !mul_checked(cnt, static_cast<uint64_t>(t.shape[d]), cnt)) return HE_INVALID;
-        }
-        uint64_t bytes64 = 0;
-        if (!dtype_byte_size(dt, cnt, bytes64) || bytes64 > SIZE_MAX) return HE_INVALID;
+        uint64_t cnt = 0, bytes64 = 0;
+        HE_TRY(dlpack_parse_import(mt, dt, cnt, bytes64, false));
 
         if (t.device.device_type == kDLWebGPU && t.byte_offset == 0) {
             std::shared_ptr<WgSharedDevice> sd;
@@ -1705,23 +1408,13 @@ struct WebGpuRuntime {
                 *dtype_out = dt;
                 return HE_OK;
             }
-            // Fallback D2D copy into an owned WGPUBuffer when wgpuBufferReference isn't exported
             void *nb = nullptr;
             HE_TRY(buf_alloc(dev_ord, cnt, dt, &nb));
             auto *nh = static_cast<WgBufHandle *>(nb);
-            const uint64_t copy_bytes = (bytes64 + 3ULL) & ~3ULL;
-            {
-                std::lock_guard<std::mutex> lock(sd->exec_mu);
-                WGPUCommandEncoder enc = wg.wgpuDeviceCreateCommandEncoder(sd->device, nullptr);
-                wg.wgpuCommandEncoderCopyBufferToBuffer(enc, wbuf, 0, nh->storage->buf, 0, copy_bytes);
-                WGPUCommandBuffer cb = wg.wgpuCommandEncoderFinish(enc, nullptr);
-                wg.wgpuQueueSubmit(sd->queue, 1, &cb);
-                wg.wgpuCommandBufferRelease(cb);
-                wg.wgpuCommandEncoderRelease(enc);
-                const int rc = sd->wait_queue_done();
-                if (mt->deleter) mt->deleter(mt);
-                if (rc != HE_OK) { buf_free(nb); return rc; }
-            }
+            const int rc = copy_wg_buf(*sd, nh->storage->buf, 0, wbuf, 0,
+                                       static_cast<size_t>((bytes64 + 3ULL) & ~3ULL));
+            if (mt->deleter) mt->deleter(mt);
+            if (rc != HE_OK) { buf_free(nb); return rc; }
             *buf_out = nb;
             *count_out = cnt;
             *dtype_out = dt;

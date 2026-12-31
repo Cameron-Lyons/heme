@@ -1,5 +1,5 @@
 #pragma once
-// Auto-embedded from backends/webgpu/shaders.wgsl
+// Embedded WGSL compute shader source for Heme ABI v4.1 (`HE_KIND_WEBGPU`).
 static const char kHemeWebGpuShaderSrc[] = R"HEME_WGSL_END(
 // WGSL compute shaders for Heme ABI v4.1 (`HE_KIND_WEBGPU`).
 // Supports all 18 ABI v4.1 dtypes (including exact 64-bit integer math via vec2<u32>,

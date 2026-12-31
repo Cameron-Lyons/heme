@@ -34,9 +34,6 @@ inline uint64_t pool_align_to(uint64_t n, uint64_t align) {
     return (n + mask) & ~mask;
 }
 
-inline uint64_t pool_align_up(uint64_t n) { return pool_align_to(n, PoolPlan::align_floats); }
-inline uint64_t pool_align_bytes(uint64_t n) { return pool_align_to(n, BytePoolPlan::align_bytes); }
-
 namespace detail {
 
 // Computes a single-arena linear-scan plan over a validated schedule.

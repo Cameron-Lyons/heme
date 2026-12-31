@@ -9,11 +9,14 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace heme {
@@ -463,6 +466,436 @@ struct HostComm {
     std::shared_ptr<HostCommGroup> group;
     int32_t world_size = 0;
     int32_t rank = 0;
+};
+
+// Reusable host-staged / zero-copy collective adapter for Reference, CPU, OpenCL, WebGPU, and Vulkan.
+// `Ops` provides:
+//   static void *direct_ptr(Runtime *rt, void *buf, size_t bytes);
+//   static int read_bytes(Runtime *rt, const void *buf, uint8_t *dst, size_t bytes);
+//   static int write_bytes(Runtime *rt, void *buf, const uint8_t *src, size_t bytes);
+template <class Runtime>
+struct HostDirectCommOps {
+    static void *direct_ptr(Runtime *, void *buf, size_t) { return buf; }
+    static int read_bytes(Runtime *, const void *buf, uint8_t *dst, size_t bytes) {
+        if (bytes > 0) std::memcpy(dst, buf, bytes);
+        return HE_OK;
+    }
+    static int write_bytes(Runtime *, void *buf, const uint8_t *src, size_t bytes) {
+        if (bytes > 0) std::memcpy(buf, src, bytes);
+        return HE_OK;
+    }
+};
+
+template <uint64_t Tag, class Runtime, class Ops>
+struct HostCommAdapter {
+    using Registry = HostCommRegistry<Tag>;
+
+    static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
+        return Registry::instance().create_unique_id(id_out, len_inout);
+    }
+
+    int comm_init_rank(int32_t world_size, int32_t rank, const uint8_t *unique_id,
+                       size_t id_len, void **comm_out) {
+        std::shared_ptr<HostCommGroup> grp;
+        const int rc = Registry::instance().join(world_size, rank, unique_id, id_len, grp);
+        if (rc != HE_OK) return rc;
+        auto *c = new (std::nothrow) HostComm{std::move(grp), world_size, rank};
+        if (!c) return HE_ALLOC;
+        *comm_out = c;
+        return HE_OK;
+    }
+
+    static int comm_destroy(void *comm) {
+        auto *c = static_cast<HostComm *>(comm);
+        if (c) {
+            if (c->group) Registry::instance().leave(c->group, c->rank);
+            delete c;
+        }
+        return HE_OK;
+    }
+
+    static int allreduce_mean(Runtime **runtimes, float **buffers,
+                              size_t world_size, uint64_t count) {
+        if (!runtimes || !buffers || world_size == 0) return HE_INVALID;
+        if (world_size == 1) return HE_OK;
+        std::vector<void *> raw(world_size);
+        for (size_t r = 0; r < world_size; ++r) raw[r] = static_cast<void *>(buffers[r]);
+        const uint32_t dt = HE_DTYPE_F32;
+        return collective_allreduce(nullptr, runtimes, raw.data(), &count, &dt,
+                                    world_size, 1, HE_REDUCE_OP_MEAN);
+    }
+
+    static int collective_allreduce(void *comm, Runtime **runtimes, void *const *buffers,
+                                    const uint64_t *counts, const uint32_t *dtypes,
+                                    size_t world_size, size_t slot_count, uint32_t reduce_op) {
+        std::vector<uint64_t> byte_sizes(slot_count);
+        for (size_t s = 0; s < slot_count; ++s) {
+            if (!is_scalar_dtype(dtypes[s]) || !dtype_byte_size(dtypes[s], counts[s], byte_sizes[s])) {
+                return HE_INVALID;
+            }
+        }
+        if (comm != nullptr) {
+            auto *rc = static_cast<HostComm *>(comm);
+            Runtime *rt = runtimes ? runtimes[0] : nullptr;
+            std::vector<std::vector<uint8_t>> host_slots(slot_count);
+            std::vector<uint8_t> is_direct(slot_count, 0);
+            std::vector<void *> my_ptrs(slot_count, nullptr);
+            for (size_t s = 0; s < slot_count; ++s) {
+                const size_t nb = static_cast<size_t>(byte_sizes[s]);
+                void *dp = (nb > 0) ? Ops::direct_ptr(rt, buffers[s], nb) : nullptr;
+                if (dp != nullptr) {
+                    is_direct[s] = 1;
+                    my_ptrs[s] = dp;
+                } else {
+                    host_slots[s].resize(nb);
+                    if (nb > 0) {
+                        const int rrc = Ops::read_bytes(rt, buffers[s], host_slots[s].data(), nb);
+                        if (rrc != HE_OK) return rrc;
+                    }
+                    my_ptrs[s] = host_slots[s].data();
+                }
+            }
+            const int rrc = rc->group->rendezvous(
+                rc->rank, std::move(my_ptrs), nullptr,
+                [&](const std::vector<std::vector<void *>> &all_sends,
+                    const std::vector<void *> &) -> int {
+                    const size_t ws = static_cast<size_t>(rc->world_size);
+                    std::vector<void *> per_rank(ws);
+                    for (size_t s = 0; s < slot_count; ++s) {
+                        for (size_t r = 0; r < ws; ++r) {
+                            if (all_sends[r].size() != slot_count) return HE_INVALID;
+                            per_rank[r] = all_sends[r][s];
+                        }
+                        const int rr = host_reduce_in_place(per_rank.data(), ws, counts[s], dtypes[s], reduce_op);
+                        if (rr != HE_OK) return rr;
+                    }
+                    return HE_OK;
+                });
+            if (rrc != HE_OK) return rrc;
+            for (size_t s = 0; s < slot_count; ++s) {
+                if (!is_direct[s] && !host_slots[s].empty()) {
+                    const int wrc = Ops::write_bytes(rt, buffers[s], host_slots[s].data(), host_slots[s].size());
+                    if (wrc != HE_OK) return wrc;
+                }
+            }
+            return HE_OK;
+        }
+        std::vector<void *> ptrs(world_size * slot_count, nullptr);
+        std::vector<std::vector<uint8_t>> staged;
+        bool all_direct = true;
+        for (size_t r = 0; r < world_size && all_direct; ++r) {
+            Runtime *rt = runtimes ? runtimes[r] : nullptr;
+            for (size_t s = 0; s < slot_count; ++s) {
+                const size_t nb = static_cast<size_t>(byte_sizes[s]);
+                if (nb == 0) continue;
+                void *dp = Ops::direct_ptr(rt, buffers[r * slot_count + s], nb);
+                if (!dp) { all_direct = false; break; }
+                ptrs[r * slot_count + s] = dp;
+            }
+        }
+        if (!all_direct) {
+            staged.resize(world_size * slot_count);
+            for (size_t r = 0; r < world_size; ++r) {
+                Runtime *rt = runtimes ? runtimes[r] : nullptr;
+                for (size_t s = 0; s < slot_count; ++s) {
+                    const size_t nb = static_cast<size_t>(byte_sizes[s]);
+                    auto &vec = staged[r * slot_count + s];
+                    vec.resize(nb);
+                    if (nb > 0) {
+                        const int rrc = Ops::read_bytes(rt, buffers[r * slot_count + s], vec.data(), nb);
+                        if (rrc != HE_OK) return rrc;
+                    }
+                    ptrs[r * slot_count + s] = vec.data();
+                }
+            }
+        }
+        std::vector<void *> per_rank(world_size);
+        for (size_t s = 0; s < slot_count; ++s) {
+            if (byte_sizes[s] == 0) continue;
+            for (size_t r = 0; r < world_size; ++r) per_rank[r] = ptrs[r * slot_count + s];
+            const int rr = host_reduce_in_place(per_rank.data(), world_size, counts[s], dtypes[s], reduce_op);
+            if (rr != HE_OK) return rr;
+        }
+        if (!all_direct) {
+            for (size_t r = 0; r < world_size; ++r) {
+                Runtime *rt = runtimes ? runtimes[r] : nullptr;
+                for (size_t s = 0; s < slot_count; ++s) {
+                    const auto &vec = staged[r * slot_count + s];
+                    if (!vec.empty()) {
+                        const int wrc = Ops::write_bytes(rt, buffers[r * slot_count + s], vec.data(), vec.size());
+                        if (wrc != HE_OK) return wrc;
+                    }
+                }
+            }
+        }
+        return HE_OK;
+    }
+
+    static int collective_broadcast(void *comm, Runtime **runtimes, void **buffers,
+                                    size_t world_size, uint64_t count,
+                                    uint32_t dtype, int32_t root) {
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+        const size_t nb = static_cast<size_t>(bytes);
+        if (comm != nullptr) {
+            auto *rc = static_cast<HostComm *>(comm);
+            if (root < 0 || root >= rc->world_size) return HE_INVALID;
+            Runtime *rt = runtimes ? runtimes[0] : nullptr;
+            void *dp = (nb > 0) ? Ops::direct_ptr(rt, buffers[0], nb) : nullptr;
+            std::vector<uint8_t> hb;
+            if (!dp && nb > 0) {
+                hb.resize(nb);
+                if (rc->rank == root) {
+                    const int rrc = Ops::read_bytes(rt, buffers[0], hb.data(), nb);
+                    if (rrc != HE_OK) return rrc;
+                }
+            }
+            const int rrc = rc->group->rendezvous(
+                rc->rank, {dp ? dp : hb.data()}, nullptr,
+                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &) -> int {
+                    const size_t ws = static_cast<size_t>(rc->world_size);
+                    std::vector<void *> pr(ws);
+                    for (size_t r = 0; r < ws; ++r) pr[r] = as[r][0];
+                    return host_broadcast_bufs(pr.data(), ws, count, dtype, root);
+                });
+            if (rrc != HE_OK) return rrc;
+            if (!dp && nb > 0 && rc->rank != root) {
+                return Ops::write_bytes(rt, buffers[0], hb.data(), nb);
+            }
+            return HE_OK;
+        }
+        if (root < 0 || static_cast<size_t>(root) >= world_size) return HE_INVALID;
+        if (nb == 0) return HE_OK;
+        std::vector<void *> dptrs(world_size, nullptr);
+        bool all_direct = true;
+        for (size_t r = 0; r < world_size; ++r) {
+            dptrs[r] = Ops::direct_ptr(runtimes ? runtimes[r] : nullptr, buffers[r], nb);
+            if (!dptrs[r]) { all_direct = false; break; }
+        }
+        if (all_direct) return host_broadcast_bufs(dptrs.data(), world_size, count, dtype, root);
+        std::vector<uint8_t> hb(nb);
+        const size_t ridx = static_cast<size_t>(root);
+        const int rrc = Ops::read_bytes(runtimes ? runtimes[ridx] : nullptr, buffers[ridx], hb.data(), nb);
+        if (rrc != HE_OK) return rrc;
+        for (size_t r = 0; r < world_size; ++r) {
+            if (static_cast<int32_t>(r) != root) {
+                const int wrc = Ops::write_bytes(runtimes ? runtimes[r] : nullptr, buffers[r], hb.data(), nb);
+                if (wrc != HE_OK) return wrc;
+            }
+        }
+        return HE_OK;
+    }
+
+    template <class CheckFn, class OpFn>
+    static int run_two_slot(void *comm, Runtime **runtimes,
+                            void *const *send_bufs, void **recv_bufs,
+                            size_t world_size, uint64_t send_bytes, uint64_t recv_bytes,
+                            CheckFn &&check_comm, OpFn &&op_fn) {
+        const size_t sb_n = static_cast<size_t>(send_bytes);
+        const size_t rb_n = static_cast<size_t>(recv_bytes);
+        if (comm != nullptr) {
+            auto *rc = static_cast<HostComm *>(comm);
+            if (!check_comm(rc->world_size)) return HE_INVALID;
+            Runtime *rt = runtimes ? runtimes[0] : nullptr;
+            void *sdp = (sb_n > 0) ? Ops::direct_ptr(rt, send_bufs[0], sb_n) : nullptr;
+            void *rdp = (rb_n > 0) ? Ops::direct_ptr(rt, recv_bufs[0], rb_n) : nullptr;
+            std::vector<uint8_t> hs, hr;
+            if (!sdp && sb_n > 0) {
+                hs.resize(sb_n);
+                const int rrc = Ops::read_bytes(rt, send_bufs[0], hs.data(), sb_n);
+                if (rrc != HE_OK) return rrc;
+            }
+            if (!rdp && rb_n > 0) hr.resize(rb_n);
+            const int rrc = rc->group->rendezvous(
+                rc->rank, {sdp ? sdp : hs.data()}, rdp ? rdp : hr.data(),
+                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &ar) -> int {
+                    const size_t ws = static_cast<size_t>(rc->world_size);
+                    std::vector<void *> sp(ws);
+                    for (size_t r = 0; r < ws; ++r) sp[r] = as[r][0];
+                    return op_fn(sp.data(), ar.data(), ws);
+                });
+            if (rrc != HE_OK) return rrc;
+            if (!rdp && rb_n > 0) return Ops::write_bytes(rt, recv_bufs[0], hr.data(), rb_n);
+            return HE_OK;
+        }
+        std::vector<void *> sp(world_size, nullptr), rp(world_size, nullptr);
+        bool all_direct = true;
+        for (size_t r = 0; r < world_size; ++r) {
+            Runtime *rt = runtimes ? runtimes[r] : nullptr;
+            sp[r] = (sb_n > 0) ? Ops::direct_ptr(rt, send_bufs[r], sb_n) : send_bufs[r];
+            rp[r] = (rb_n > 0) ? Ops::direct_ptr(rt, recv_bufs[r], rb_n) : recv_bufs[r];
+            if ((sb_n > 0 && !sp[r]) || (rb_n > 0 && !rp[r])) { all_direct = false; break; }
+        }
+        if (all_direct) return op_fn(sp.data(), rp.data(), world_size);
+        std::vector<std::vector<uint8_t>> hs(world_size, std::vector<uint8_t>(sb_n));
+        std::vector<std::vector<uint8_t>> hr(world_size, std::vector<uint8_t>(rb_n));
+        for (size_t r = 0; r < world_size; ++r) {
+            Runtime *rt = runtimes ? runtimes[r] : nullptr;
+            if (sb_n > 0) {
+                const int rrc = Ops::read_bytes(rt, send_bufs[r], hs[r].data(), sb_n);
+                if (rrc != HE_OK) return rrc;
+            }
+            sp[r] = hs[r].data();
+            rp[r] = hr[r].data();
+        }
+        const int orc = op_fn(sp.data(), rp.data(), world_size);
+        if (orc != HE_OK) return orc;
+        for (size_t r = 0; r < world_size; ++r) {
+            if (rb_n > 0) {
+                const int wrc = Ops::write_bytes(runtimes ? runtimes[r] : nullptr, recv_bufs[r], hr[r].data(), rb_n);
+                if (wrc != HE_OK) return wrc;
+            }
+        }
+        return HE_OK;
+    }
+
+    static int collective_allgather(void *comm, Runtime **runtimes, void *const *send_bufs,
+                                    void **recv_bufs, size_t world_size,
+                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
+        uint64_t sb = 0, rb = 0;
+        if (!dtype_byte_size(dtype, send_count, sb) || !dtype_byte_size(dtype, recv_count, rb)) return HE_INVALID;
+        return run_two_slot(
+            comm, runtimes, send_bufs, recv_bufs, world_size, sb, rb,
+            [&](int32_t ws) { return recv_count == send_count * static_cast<uint64_t>(ws); },
+            [&](void *const *s, void *const *r, size_t ws) {
+                return host_allgather_bufs(s, r, ws, send_count, dtype);
+            });
+    }
+
+    static int collective_reduce_scatter(void *comm, Runtime **runtimes, void *const *send_bufs,
+                                         void **recv_bufs, size_t world_size,
+                                         uint64_t send_count, uint64_t recv_count,
+                                         uint32_t dtype, uint32_t reduce_op) {
+        uint64_t sb = 0, rb = 0;
+        if (!is_scalar_dtype(dtype) ||
+            !dtype_byte_size(dtype, send_count, sb) || !dtype_byte_size(dtype, recv_count, rb)) return HE_INVALID;
+        return run_two_slot(
+            comm, runtimes, send_bufs, recv_bufs, world_size, sb, rb,
+            [&](int32_t ws) { return send_count == recv_count * static_cast<uint64_t>(ws); },
+            [&](void *const *s, void *const *r, size_t ws) {
+                return host_reduce_scatter_bufs(s, r, ws, recv_count, dtype, reduce_op);
+            });
+    }
+
+    static int collective_alltoall(void *comm, Runtime **runtimes, void *const *send_bufs,
+                                   void **recv_bufs, size_t world_size,
+                                   uint64_t total_count, uint32_t dtype) {
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, total_count, bytes)) return HE_INVALID;
+        return run_two_slot(
+            comm, runtimes, send_bufs, recv_bufs, world_size, bytes, bytes,
+            [&](int32_t ws) { return (total_count % static_cast<uint64_t>(ws)) == 0; },
+            [&](void *const *s, void *const *r, size_t ws) {
+                return host_alltoall_bufs(s, r, ws, total_count, dtype);
+            });
+    }
+
+    int collective_p2p_send(void *comm, const void *buf, uint64_t count,
+                            uint32_t dtype, int32_t peer_rank) {
+        auto *rc = static_cast<HostComm *>(comm);
+        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+        std::vector<uint8_t> payload(static_cast<size_t>(bytes));
+        if (!payload.empty()) {
+            const int rrc = Ops::read_bytes(static_cast<Runtime *>(this), buf, payload.data(), payload.size());
+            if (rrc != HE_OK) return rrc;
+        }
+        rc->group->p2p_push(rc->rank, peer_rank, std::move(payload));
+        return HE_OK;
+    }
+
+    int collective_p2p_recv(void *comm, void *buf, uint64_t count,
+                            uint32_t dtype, int32_t peer_rank) {
+        auto *rc = static_cast<HostComm *>(comm);
+        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
+        uint64_t bytes = 0;
+        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
+        std::vector<uint8_t> payload;
+        const int prc = rc->group->p2p_pop(peer_rank, rc->rank, static_cast<size_t>(bytes), payload);
+        if (prc != HE_OK) return prc;
+        if (!payload.empty()) return Ops::write_bytes(static_cast<Runtime *>(this), buf, payload.data(), payload.size());
+        return HE_OK;
+    }
+};
+
+// Shared ordered async worker stream & event used by CPU and Vulkan backends.
+struct WorkerEvent {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t seq = 0;
+    uint64_t target_seq = 0;
+
+    void prepare_record(uint64_t &ticket) {
+        std::lock_guard<std::mutex> lk(mu);
+        ticket = ++target_seq;
+    }
+    void signal(uint64_t ticket) {
+        { std::lock_guard<std::mutex> lk(mu); if (ticket > seq) seq = ticket; }
+        cv.notify_all();
+    }
+    void wait(uint64_t ticket) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return seq >= ticket; });
+    }
+    uint64_t latest_target() {
+        std::lock_guard<std::mutex> lk(mu);
+        return target_seq;
+    }
+};
+
+struct WorkerStream {
+    int32_t device = 0;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable idle_cv;
+    std::deque<std::function<int()>> queue;
+    bool busy = false;
+    bool stop = false;
+    int last_err = HE_OK;
+    std::thread worker;
+
+    explicit WorkerStream(int32_t dev) : device(dev) {
+        worker = std::thread([this] {
+            for (;;) {
+                std::function<int()> fn;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return stop || !queue.empty(); });
+                    if (stop && queue.empty()) return;
+                    fn = std::move(queue.front());
+                    queue.pop_front();
+                    busy = true;
+                }
+                const int rc = fn();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (rc != HE_OK && last_err == HE_OK) last_err = rc;
+                    busy = false;
+                    if (queue.empty()) idle_cv.notify_all();
+                }
+            }
+        });
+    }
+
+    ~WorkerStream() {
+        { std::lock_guard<std::mutex> lk(mu); stop = true; }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    void enqueue(std::function<int()> task) {
+        { std::lock_guard<std::mutex> lk(mu); queue.push_back(std::move(task)); }
+        cv.notify_one();
+    }
+
+    int sync() {
+        std::unique_lock<std::mutex> lk(mu);
+        idle_cv.wait(lk, [&] { return queue.empty() && !busy; });
+        const int rc = last_err;
+        last_err = HE_OK;
+        return rc;
+    }
 };
 
 } // namespace heme

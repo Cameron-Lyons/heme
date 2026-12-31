@@ -41,19 +41,43 @@ class MemoryStats:
     saved_bytes: int
 
 
-class Stream:
-    """Asynchronous execution stream bound to a `Session`."""
-
-    def __init__(self, session: "Session", handle: ctypes.c_void_p) -> None:
-        self._session = session
-        self._lib = session._lib
-        self._handle: Optional[ctypes.c_void_p] = handle
+class _HandleResource:
+    _closed_msg: str = "handle is closed"
+    _destroy_fn: str = ""
+    _lib: ctypes.CDLL
+    _handle: Optional[ctypes.c_void_p]
 
     @property
     def handle(self) -> ctypes.c_void_p:
         if self._handle is None:
-            raise HemeError(Status.INVALID, "stream is closed")
+            raise HemeError(Status.INVALID, self._closed_msg)
         return self._handle
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None) is not None:
+            getattr(self._lib, self._destroy_fn)(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class Stream(_HandleResource):
+    """Asynchronous execution stream bound to a `Session`."""
+
+    _closed_msg = "stream is closed"
+    _destroy_fn = "heme_c_stream_destroy"
+
+    def __init__(self, session: "Session", handle: ctypes.c_void_p) -> None:
+        self._session = session
+        self._lib = session._lib
+        self._handle = handle
 
     def sync(self) -> None:
         rc = self._lib.heme_c_stream_sync(self.handle)
@@ -63,56 +87,28 @@ class Stream:
         rc = self._lib.heme_c_event_wait(self.handle, event.handle)
         check_status(self._lib, rc, "event_wait")
 
-    def close(self) -> None:
-        if self._handle is not None:
-            self._lib.heme_c_stream_destroy(self._handle)
-            self._handle = None
 
-    def __enter__(self) -> "Stream":
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        self.close()
-
-
-class Event:
+class Event(_HandleResource):
     """Synchronization event bound to a `Session`."""
+
+    _closed_msg = "event is closed"
+    _destroy_fn = "heme_c_event_destroy"
 
     def __init__(self, session: "Session", handle: ctypes.c_void_p) -> None:
         self._session = session
         self._lib = session._lib
-        self._handle: Optional[ctypes.c_void_p] = handle
-
-    @property
-    def handle(self) -> ctypes.c_void_p:
-        if self._handle is None:
-            raise HemeError(Status.INVALID, "event is closed")
-        return self._handle
+        self._handle = handle
 
     def record(self, stream: Stream) -> None:
         rc = self._lib.heme_c_event_record(self.handle, stream.handle)
         check_status(self._lib, rc, "event_record")
 
-    def close(self) -> None:
-        if self._handle is not None:
-            self._lib.heme_c_event_destroy(self._handle)
-            self._handle = None
 
-    def __enter__(self) -> "Event":
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        self.close()
-
-
-class Session:
+class Session(_HandleResource):
     """Compiled computation-graph session on a Heme HAL device."""
+
+    _closed_msg = "session is closed"
+    _destroy_fn = "heme_c_session_close"
 
     def __init__(
         self,
@@ -125,14 +121,8 @@ class Session:
         self._lib = backend._lib
         self.device = int(device)
         self.capacity = int(capacity)
-        self._handle: Optional[ctypes.c_void_p] = handle
+        self._handle = handle
         self._slot_count = 0
-
-    @property
-    def handle(self) -> ctypes.c_void_p:
-        if self._handle is None:
-            raise HemeError(Status.INVALID, "session is closed")
-        return self._handle
 
     def append(self, spec: HemeSpec, data: Optional[Sequence[float]] = None) -> int:
         if data is not None:
@@ -242,23 +232,12 @@ class Session:
         check_status(self._lib, rc, "event_create")
         return Event(self, handle)
 
-    def close(self) -> None:
-        if self._handle is not None:
-            self._lib.heme_c_session_close(self._handle)
-            self._handle = None
 
-    def __enter__(self) -> "Session":
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        self.close()
-
-
-class Backend:
+class Backend(_HandleResource):
     """Dynamically loaded Heme ABI v4.1 HAL backend (`libheme_*.{so,dylib,dll}`)."""
+
+    _closed_msg = "backend is unloaded"
+    _destroy_fn = "heme_c_backend_unload"
 
     def __init__(
         self,
@@ -266,7 +245,7 @@ class Backend:
         *,
         heme_c_path: Optional[str | os.PathLike[str]] = None,
     ) -> None:
-        self._handle: Optional[ctypes.c_void_p] = None
+        self._handle = None
         self._lib = load_heme_c_library(heme_c_path)
         self.library_path = str(library_path)
         handle = ctypes.c_void_p()
@@ -282,12 +261,6 @@ class Backend:
         heme_c_path: Optional[str | os.PathLike[str]] = None,
     ) -> "Backend":
         return cls(library_path, heme_c_path=heme_c_path)
-
-    @property
-    def handle(self) -> ctypes.c_void_p:
-        if self._handle is None:
-            raise HemeError(Status.INVALID, "backend is unloaded")
-        return self._handle
 
     def device_count(self) -> int:
         count = ctypes.c_int32(0)
@@ -336,17 +309,3 @@ class Backend:
         )
         check_status(self._lib, rc, "session_open")
         return Session(self, device, capacity, handle)
-
-    def close(self) -> None:
-        if self._handle is not None:
-            self._lib.heme_c_backend_unload(self._handle)
-            self._handle = None
-
-    def __enter__(self) -> "Backend":
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        self.close()

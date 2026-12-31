@@ -762,99 +762,8 @@ inline void dequant_block_to_f32(uint32_t dtype, const uint8_t *src, uint64_t co
 }
 
 // --- Async ordered worker streams & cross-stream events ---
-
-struct CpuEvent {
-    std::mutex mu;
-    std::condition_variable cv;
-    uint64_t seq = 0;
-    uint64_t target_seq = 0;
-
-    void prepare_record(uint64_t &ticket) {
-        std::lock_guard<std::mutex> lk(mu);
-        ticket = ++target_seq;
-    }
-
-    void signal(uint64_t ticket) {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            if (ticket > seq) seq = ticket;
-        }
-        cv.notify_all();
-    }
-
-    void wait(uint64_t ticket) {
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return seq >= ticket; });
-    }
-
-    uint64_t latest_target() {
-        std::lock_guard<std::mutex> lk(mu);
-        return target_seq;
-    }
-};
-
-struct CpuStream {
-    int32_t device = 0;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::condition_variable idle_cv;
-    std::deque<std::function<int()>> queue;
-    bool busy = false;
-    bool stop = false;
-    int last_err = HE_OK;
-    std::thread worker;
-
-    explicit CpuStream(int32_t dev) : device(dev) {
-        worker = std::thread([this] { run_loop(); });
-    }
-
-    ~CpuStream() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv.notify_all();
-        if (worker.joinable()) worker.join();
-    }
-
-    void enqueue(std::function<int()> task) {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            queue.push_back(std::move(task));
-        }
-        cv.notify_one();
-    }
-
-    int sync() {
-        std::unique_lock<std::mutex> lk(mu);
-        idle_cv.wait(lk, [&] { return queue.empty() && !busy; });
-        const int rc = last_err;
-        last_err = HE_OK;
-        return rc;
-    }
-
-private:
-    void run_loop() {
-        for (;;) {
-            std::function<int()> fn;
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return stop || !queue.empty(); });
-                if (stop && queue.empty()) return;
-                fn = std::move(queue.front());
-                queue.pop_front();
-                busy = true;
-            }
-            const int rc = fn();
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                if (rc != HE_OK && last_err == HE_OK) last_err = rc;
-                busy = false;
-                if (queue.empty()) idle_cv.notify_all();
-            }
-        }
-    }
-};
+using CpuEvent = heme::WorkerEvent;
+using CpuStream = heme::WorkerStream;
 
 // --- Persistent device buffers, DLPack v1.0, pinned host memory, and POSIX shm IPC ---
 
@@ -922,29 +831,6 @@ struct CpuBufHandle {
     std::shared_ptr<CpuBufStorage> storage;
 };
 
-struct CpuDlpackManager {
-    std::shared_ptr<CpuBufStorage> storage;
-    int64_t shape[HEME_RANK]{};
-    int64_t strides[HEME_RANK]{};
-};
-
-inline void cpu_dlpack_deleter(DLManagedTensor *self) {
-    if (!self) return;
-    delete static_cast<CpuDlpackManager *>(self->manager_ctx);
-    delete self;
-}
-
-struct PinnedAllocRegistry {
-    struct Rec { size_t bytes = 0; bool locked = false; };
-    std::mutex mu;
-    std::unordered_map<void *, Rec> map;
-
-    static PinnedAllocRegistry &instance() {
-        static PinnedAllocRegistry reg;
-        return reg;
-    }
-};
-
 struct CustomOpEntry {
     std::string name;
     HemeCustomOpFn fn = nullptr;
@@ -953,7 +839,7 @@ struct CustomOpEntry {
 
 // --- Native CPU HAL Runtime ---
 
-struct CpuRuntime {
+struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, heme::HostDirectCommOps<CpuRuntime>> {
     static constexpr bool supports_typed_objective = true;
 
     int32_t device = 0;
@@ -1112,168 +998,6 @@ struct CpuRuntime {
     int finish_validation(float *loss) {
         *loss = staged_objective_val;
         return finite ? HE_OK : HE_NONFINITE;
-    }
-
-    // --- Collectives (local + multi-rank via HostCommRegistry) ---
-
-    static int allreduce_mean(CpuRuntime **runtimes, float **buffers,
-                              size_t world_size, uint64_t count) {
-        std::vector<void *> raw(world_size);
-        for (size_t r = 0; r < world_size; ++r) raw[r] = static_cast<void *>(buffers[r]);
-        const uint32_t dt = HE_DTYPE_F32;
-        return collective_allreduce(nullptr, runtimes, raw.data(), &count, &dt,
-                                    world_size, 1, HE_REDUCE_OP_MEAN);
-    }
-
-    static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
-        return CpuCommRegistry::instance().create_unique_id(id_out, len_inout);
-    }
-
-    int comm_init_rank(int32_t world_size, int32_t rank, const uint8_t *unique_id,
-                       size_t id_len, void **comm_out) {
-        std::shared_ptr<heme::HostCommGroup> grp;
-        HE_TRY(CpuCommRegistry::instance().join(world_size, rank, unique_id, id_len, grp));
-        auto *c = new (std::nothrow) heme::HostComm{std::move(grp), world_size, rank};
-        if (!c) return HE_ALLOC;
-        *comm_out = c;
-        return HE_OK;
-    }
-
-    static int comm_destroy(void *comm) {
-        auto *c = static_cast<heme::HostComm *>(comm);
-        if (c) {
-            if (c->group) CpuCommRegistry::instance().leave(c->group, c->rank);
-            delete c;
-        }
-        return HE_OK;
-    }
-
-    static int collective_allreduce(void *comm, CpuRuntime **, void *const *buffers,
-                                    const uint64_t *counts, const uint32_t *dtypes,
-                                    size_t world_size, size_t slot_count, uint32_t reduce_op) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<heme::HostComm *>(comm);
-            std::vector<void *> my_slots(buffers, buffers + slot_count);
-            return rc->group->rendezvous(
-                rc->rank, std::move(my_slots), nullptr,
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t s = 0; s < slot_count; ++s) {
-                        for (size_t r = 0; r < ws; ++r) {
-                            if (all_sends[r].size() != slot_count) return HE_INVALID;
-                            per_rank[r] = all_sends[r][s];
-                        }
-                        HE_TRY(heme::host_reduce_in_place(per_rank.data(), ws, counts[s],
-                                                          dtypes[s], reduce_op));
-                    }
-                    return HE_OK;
-                });
-        }
-        std::vector<void *> per_rank(world_size);
-        for (size_t s = 0; s < slot_count; ++s) {
-            for (size_t r = 0; r < world_size; ++r) per_rank[r] = buffers[r * slot_count + s];
-            HE_TRY(heme::host_reduce_in_place(per_rank.data(), world_size, counts[s],
-                                              dtypes[s], reduce_op));
-        }
-        return HE_OK;
-    }
-
-    static int collective_broadcast(void *comm, CpuRuntime **, void **buffers,
-                                    size_t world_size, uint64_t count,
-                                    uint32_t dtype, int32_t root) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<heme::HostComm *>(comm);
-            if (root < 0 || root >= rc->world_size) return HE_INVALID;
-            return rc->group->rendezvous(
-                rc->rank, {buffers[0]}, nullptr,
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t r = 0; r < ws; ++r) per_rank[r] = all_sends[r][0];
-                    return heme::host_broadcast_bufs(per_rank.data(), ws, count, dtype, root);
-                });
-        }
-        return heme::host_broadcast_bufs(buffers, world_size, count, dtype, root);
-    }
-
-    template <class CheckFn, class OpFn>
-    static int run_two_slot_coll(void *comm, void *const *send_bufs, void **recv_bufs,
-                                 size_t world_size, CheckFn &&check_comm, OpFn &&op_fn) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<heme::HostComm *>(comm);
-            if (!check_comm(rc->world_size)) return HE_INVALID;
-            return rc->group->rendezvous(
-                rc->rank, {send_bufs[0]}, recv_bufs[0],
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &all_recvs) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sb(ws);
-                    for (size_t r = 0; r < ws; ++r) sb[r] = all_sends[r][0];
-                    return op_fn(sb.data(), all_recvs.data(), ws);
-                });
-        }
-        return op_fn(send_bufs, recv_bufs, world_size);
-    }
-
-    static int collective_allgather(void *comm, CpuRuntime **, void *const *send_bufs,
-                                    void **recv_bufs, size_t world_size,
-                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
-        return run_two_slot_coll(
-            comm, send_bufs, recv_bufs, world_size,
-            [&](int32_t ws) { return recv_count == send_count * static_cast<uint64_t>(ws); },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return heme::host_allgather_bufs(sb, rb, ws, send_count, dtype);
-            });
-    }
-
-    static int collective_reduce_scatter(void *comm, CpuRuntime **, void *const *send_bufs,
-                                         void **recv_bufs, size_t world_size,
-                                         uint64_t send_count, uint64_t recv_count,
-                                         uint32_t dtype, uint32_t reduce_op) {
-        return run_two_slot_coll(
-            comm, send_bufs, recv_bufs, world_size,
-            [&](int32_t ws) { return send_count == recv_count * static_cast<uint64_t>(ws); },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return heme::host_reduce_scatter_bufs(sb, rb, ws, recv_count, dtype, reduce_op);
-            });
-    }
-
-    static int collective_alltoall(void *comm, CpuRuntime **, void *const *send_bufs,
-                                   void **recv_bufs, size_t world_size,
-                                   uint64_t total_count, uint32_t dtype) {
-        return run_two_slot_coll(
-            comm, send_bufs, recv_bufs, world_size,
-            [&](int32_t ws) { return (total_count % static_cast<uint64_t>(ws)) == 0; },
-            [&](void *const *sb, void *const *rb, size_t ws) {
-                return heme::host_alltoall_bufs(sb, rb, ws, total_count, dtype);
-            });
-    }
-
-    int collective_p2p_send(void *comm, const void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<heme::HostComm *>(comm);
-        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!heme::dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload(static_cast<size_t>(bytes));
-        if (bytes > 0) std::memcpy(payload.data(), buf, static_cast<size_t>(bytes));
-        rc->group->p2p_push(rc->rank, peer_rank, std::move(payload));
-        return HE_OK;
-    }
-
-    int collective_p2p_recv(void *comm, void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<heme::HostComm *>(comm);
-        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!heme::dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload;
-        HE_TRY(rc->group->p2p_pop(peer_rank, rc->rank, static_cast<size_t>(bytes), payload));
-        if (bytes > 0) std::memcpy(buf, payload.data(), static_cast<size_t>(bytes));
-        return HE_OK;
     }
 
     // --- ABI v4.1 Async worker streams, events, persistent buffers, DLPack & POSIX shm IPC ---
@@ -1504,77 +1228,20 @@ struct CpuRuntime {
 
     static int host_alloc_pinned(int32_t dev, size_t byte_len, void **ptr_out) {
         if (dev < 0 || dev >= logical_device_count()) return HE_DEVICE;
-        void *mem = aligned_alloc_bytes(byte_len, 64);
-        if (!mem) return HE_ALLOC;
-        bool locked = false;
-#if defined(__unix__) || defined(__APPLE__)
-        if (byte_len > 0 && mlock(mem, byte_len) == 0) locked = true;
-#endif
-        {
-            auto &reg = PinnedAllocRegistry::instance();
-            std::lock_guard<std::mutex> lk(reg.mu);
-            reg.map[mem] = PinnedAllocRegistry::Rec{byte_len, locked};
-        }
-        *ptr_out = mem;
-        return HE_OK;
+        return heme::PinnedHostAllocator::alloc(byte_len, ptr_out, true);
     }
 
     static int host_free_pinned(void *ptr) {
-        if (!ptr) return HE_OK;
-        PinnedAllocRegistry::Rec rec{};
-        {
-            auto &reg = PinnedAllocRegistry::instance();
-            std::lock_guard<std::mutex> lk(reg.mu);
-            auto it = reg.map.find(ptr);
-            if (it != reg.map.end()) {
-                rec = it->second;
-                reg.map.erase(it);
-            }
-        }
-#if defined(__unix__) || defined(__APPLE__)
-        if (rec.locked && rec.bytes > 0) munlock(ptr, rec.bytes);
-#endif
-        aligned_free_bytes(ptr);
-        return HE_OK;
+        return heme::PinnedHostAllocator::free_ptr(ptr);
     }
 
     static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim,
                              void **dl_managed_out) {
         auto *h = static_cast<CpuBufHandle *>(buf);
         if (!h || !h->storage) return HE_INVALID;
-        DLDataType dl_dt{};
-        if (!heme::heme_dtype_to_dlpack(h->storage->dtype, dl_dt)) return HE_UNSUPPORTED;
-        uint64_t prod = 1;
-        for (int32_t d = 0; d < ndim; ++d) {
-            if (shape[d] <= 0) return HE_INVALID;
-            if (!heme::mul_checked(prod, static_cast<uint64_t>(shape[d]), prod)) return HE_INVALID;
-        }
-        if (prod != h->storage->count) return HE_INVALID;
-        auto *mgr = new (std::nothrow) CpuDlpackManager{};
-        auto *mt = new (std::nothrow) DLManagedTensor{};
-        if (!mgr || !mt) {
-            delete mgr;
-            delete mt;
-            return HE_ALLOC;
-        }
-        mgr->storage = h->storage;
-        int64_t st = 1;
-        for (int32_t d = ndim - 1; d >= 0; --d) {
-            mgr->shape[d] = shape[d];
-            mgr->strides[d] = st;
-            st *= shape[d];
-        }
-        mt->dl_tensor.data = h->storage->ptr;
-        mt->dl_tensor.device = DLDevice{kDLCPU, h->storage->device};
-        mt->dl_tensor.ndim = ndim;
-        mt->dl_tensor.dtype = dl_dt;
-        mt->dl_tensor.shape = ndim > 0 ? mgr->shape : nullptr;
-        mt->dl_tensor.strides = ndim > 0 ? mgr->strides : nullptr;
-        mt->dl_tensor.byte_offset = 0;
-        mt->manager_ctx = mgr;
-        mt->deleter = cpu_dlpack_deleter;
-        *dl_managed_out = mt;
-        return HE_OK;
+        return heme::dlpack_export_box(h->storage, h->storage->ptr, kDLCPU, h->storage->device,
+                                       h->storage->dtype, h->storage->count, shape, ndim, true,
+                                       dl_managed_out);
     }
 
     static int dlpack_import(int32_t dev, void *dl_managed, void **buf_out,
@@ -1586,24 +1253,9 @@ struct CpuRuntime {
         if (t.device.device_type != kDLCPU && t.device.device_type != kDLCUDAHost) {
             return HE_UNSUPPORTED;
         }
-        if (t.ndim < 0 || t.ndim > HEME_RANK || (t.ndim > 0 && !t.shape)) return HE_INVALID;
         uint32_t dt = 0;
-        if (!heme::dlpack_to_heme_dtype(t.dtype, dt)) return HE_UNSUPPORTED;
-        uint64_t count = 1;
-        for (int32_t d = 0; d < t.ndim; ++d) {
-            if (t.shape[d] <= 0) return HE_INVALID;
-            if (!heme::mul_checked(count, static_cast<uint64_t>(t.shape[d]), count)) return HE_INVALID;
-        }
-        if (t.strides && t.ndim > 0) {
-            int64_t expected = 1;
-            for (int32_t d = t.ndim - 1; d >= 0; --d) {
-                if (t.shape[d] > 1 && t.strides[d] != expected) return HE_UNSUPPORTED;
-                expected *= t.shape[d];
-            }
-        }
-        uint64_t bytes = 0;
-        if (!heme::dtype_byte_size(dt, count, bytes) || bytes > SIZE_MAX) return HE_INVALID;
-        if (!t.data && bytes > 0) return HE_INVALID;
+        uint64_t count = 0, bytes = 0;
+        HE_TRY(heme::dlpack_parse_import(mt, dt, count, bytes));
         auto st = std::make_shared<CpuBufStorage>();
         st->device = dev;
         st->ptr = t.data ? static_cast<void *>(static_cast<uint8_t *>(t.data) + t.byte_offset) : nullptr;

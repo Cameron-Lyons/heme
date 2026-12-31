@@ -100,15 +100,19 @@ if(HEME_BUILD_CPU AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/backends/cpu/backend.c
     endif()
     heme_apply_warnings(heme_cpu)
 
-    if(HEME_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/backends/tests/cpu_backend_test.cpp")
-        add_executable(cpu_backend_test backends/tests/cpu_backend_test.cpp)
-        target_link_libraries(cpu_backend_test PRIVATE Threads::Threads)
+    if(HEME_BUILD_TESTS)
+        add_executable(abi_v4_test backends/tests/abi_v4.cpp)
+        target_link_libraries(abi_v4_test PRIVATE Threads::Threads)
         if(UNIX)
-            target_link_libraries(cpu_backend_test PRIVATE ${CMAKE_DL_LIBS})
+            target_link_libraries(abi_v4_test PRIVATE ${CMAKE_DL_LIBS})
         endif()
-        heme_apply_warnings(cpu_backend_test)
+        heme_apply_warnings(abi_v4_test)
         add_test(NAME heme_cpu_backend
-            COMMAND cpu_backend_test $<TARGET_FILE:heme_cpu>)
+            COMMAND abi_v4_test $<TARGET_FILE:heme_cpu>)
+        if(HEME_BUILD_REFERENCE)
+            add_test(NAME heme_reference_abi_v4
+                COMMAND abi_v4_test $<TARGET_FILE:heme_reference>)
+        endif()
     endif()
 endif()
 

@@ -208,7 +208,7 @@ struct ClApi {
     }
 };
 
-// Matches `ClOpSpec` layout in `kernels.cl` exactly.
+// Matches `ClOpSpec` layout in `kernels_embed.h` exactly.
 struct ClOpSpec {
     uint32_t op = 0;
     uint32_t rank = 0;
@@ -528,18 +528,6 @@ struct ClEvent {
     }
 };
 
-struct ClDlpackMgr {
-    std::shared_ptr<ClBufStorage> storage;
-    int64_t shape[HEME_RANK]{};
-    int64_t strides[HEME_RANK]{};
-};
-
-inline void cl_dlpack_deleter(DLManagedTensor *self) {
-    if (!self) return;
-    delete static_cast<ClDlpackMgr *>(self->manager_ctx);
-    delete self;
-}
-
 struct ClIpcPayload {
     uint32_t magic;
     uint32_t kind; // 1 = in-process live handle, 2 = POSIX shm snapshot
@@ -707,9 +695,30 @@ struct ClCustomOpEntry {
     void *user_data = nullptr;
 };
 
-using ClCommRegistry = HostCommRegistry<HE_KIND_OPENCL>;
+struct OpenCLRuntime;
+struct ClCommOps {
+    static void *direct_ptr(OpenCLRuntime *, void *, size_t) { return nullptr; }
+    static int read_bytes(OpenCLRuntime *, const void *va, uint8_t *dst, size_t bytes) {
+        if (!bytes) return HE_OK;
+        cl_mem m = nullptr; uint64_t off = 0; size_t av = 0;
+        std::shared_ptr<ClSharedDevice> sd;
+        if (!ClDeviceRegistry::get().resolve(va, m, off, av, &sd) || bytes > av) return HE_INVALID;
+        std::lock_guard<std::mutex> lock(sd->exec_mu);
+        return ClApi::get().clEnqueueReadBuffer(sd->queue, m, CL_TRUE, static_cast<size_t>(off),
+                                                bytes, dst, 0, nullptr, nullptr) == CL_SUCCESS ? HE_OK : HE_DEVICE;
+    }
+    static int write_bytes(OpenCLRuntime *, void *va, const uint8_t *src, size_t bytes) {
+        if (!bytes) return HE_OK;
+        cl_mem m = nullptr; uint64_t off = 0; size_t av = 0;
+        std::shared_ptr<ClSharedDevice> sd;
+        if (!ClDeviceRegistry::get().resolve(va, m, off, av, &sd) || bytes > av) return HE_INVALID;
+        std::lock_guard<std::mutex> lock(sd->exec_mu);
+        return ClApi::get().clEnqueueWriteBuffer(sd->queue, m, CL_TRUE, static_cast<size_t>(off),
+                                                 bytes, src, 0, nullptr, nullptr) == CL_SUCCESS ? HE_OK : HE_DEVICE;
+    }
+};
 
-struct OpenCLRuntime {
+struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps> {
     static constexpr bool supports_typed_objective = true;
 
     std::shared_ptr<ClSharedDevice> dev;
@@ -754,8 +763,6 @@ struct OpenCLRuntime {
     }
 
     int activate() { return dev ? HE_OK : HE_DEVICE; }
-    void shutdown() { dev.reset(); }
-    void close() { shutdown(); }
 
     int set_options(const HemeSessionOptions *opt) {
         if (!opt) return HE_INVALID;
@@ -764,10 +771,7 @@ struct OpenCLRuntime {
         pool_active = (opt->enable_buffer_pool != 0);
         return HE_OK;
     }
-    void set_math_mode(uint32_t mode) { math_mode = mode; }
-    void set_storage_dtype(uint32_t dt) { storage_dtype = dt; }
     void set_pool_active(bool active) { pool_active = active; }
-    void on_graph_mutated() {}
     void invalidate_caches() {}
     template <class Fn>
     int replay(ReplayKey, Fn &&fn) { return fn(); }
@@ -1086,262 +1090,9 @@ struct OpenCLRuntime {
         return (rc == HE_NONFINITE) ? HE_OK : rc;
     }
 
-    int begin_validation() { train_finite = true; return HE_OK; }
-    int check_slot(const Slot &) { return HE_OK; }
-    int stage_validation_slot(const Slot &) { return HE_OK; }
     int finish_validation(float *loss) {
         if (loss) *loss = staged_loss;
         return train_finite ? HE_OK : HE_NONFINITE;
-    }
-
-    // --- Collectives (local + multi-rank via HostCommRegistry with D2H/H2D staging) ---
-    static int allreduce_mean(OpenCLRuntime **runtimes, float **buffers,
-                              size_t world_size, uint64_t count) {
-        std::vector<void *> raw(world_size);
-        for (size_t r = 0; r < world_size; ++r) raw[r] = static_cast<void *>(buffers[r]);
-        const uint32_t dt = HE_DTYPE_F32;
-        return collective_allreduce(nullptr, runtimes, raw.data(), &count, &dt,
-                                    world_size, 1, HE_REDUCE_OP_MEAN);
-    }
-
-    static int comm_unique_id(uint8_t *id_out, size_t *len_inout) {
-        return ClCommRegistry::instance().create_unique_id(id_out, len_inout);
-    }
-
-    int comm_init_rank(int32_t world_size, int32_t rank, const uint8_t *unique_id,
-                       size_t id_len, void **comm_out) {
-        std::shared_ptr<HostCommGroup> grp;
-        HE_TRY(ClCommRegistry::instance().join(world_size, rank, unique_id, id_len, grp));
-        auto *c = new (std::nothrow) HostComm{std::move(grp), world_size, rank};
-        if (!c) return HE_ALLOC;
-        *comm_out = c;
-        return HE_OK;
-    }
-
-    static int comm_destroy(void *comm) {
-        auto *c = static_cast<HostComm *>(comm);
-        if (c) {
-            if (c->group) ClCommRegistry::instance().leave(c->group, c->rank);
-            delete c;
-        }
-        return HE_OK;
-    }
-
-    static int read_va_bytes(const void *va, uint8_t *dst, size_t bytes) {
-        if (!bytes) return HE_OK;
-        cl_mem m = nullptr; uint64_t off = 0; size_t av = 0;
-        std::shared_ptr<ClSharedDevice> sd;
-        if (!ClDeviceRegistry::get().resolve(va, m, off, av, &sd) || bytes > av) return HE_INVALID;
-        std::lock_guard<std::mutex> lock(sd->exec_mu);
-        return ClApi::get().clEnqueueReadBuffer(sd->queue, m, CL_TRUE, static_cast<size_t>(off),
-                                                bytes, dst, 0, nullptr, nullptr) == CL_SUCCESS ? HE_OK : HE_DEVICE;
-    }
-
-    static int write_va_bytes(void *va, const uint8_t *src, size_t bytes) {
-        if (!bytes) return HE_OK;
-        cl_mem m = nullptr; uint64_t off = 0; size_t av = 0;
-        std::shared_ptr<ClSharedDevice> sd;
-        if (!ClDeviceRegistry::get().resolve(va, m, off, av, &sd) || bytes > av) return HE_INVALID;
-        std::lock_guard<std::mutex> lock(sd->exec_mu);
-        return ClApi::get().clEnqueueWriteBuffer(sd->queue, m, CL_TRUE, static_cast<size_t>(off),
-                                                 bytes, src, 0, nullptr, nullptr) == CL_SUCCESS ? HE_OK : HE_DEVICE;
-    }
-
-    static int collective_allreduce(void *comm, OpenCLRuntime **, void *const *buffers,
-                                    const uint64_t *counts, const uint32_t *dtypes,
-                                    size_t world_size, size_t slot_count, uint32_t reduce_op) {
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            std::vector<std::vector<uint8_t>> host_bufs(slot_count);
-            std::vector<void *> my_ptrs(slot_count);
-            for (size_t s = 0; s < slot_count; ++s) {
-                uint64_t bytes = 0;
-                if (!dtype_byte_size(dtypes[s], counts[s], bytes)) return HE_INVALID;
-                host_bufs[s].resize(static_cast<size_t>(bytes));
-                HE_TRY(read_va_bytes(buffers[s], host_bufs[s].data(), host_bufs[s].size()));
-                my_ptrs[s] = host_bufs[s].data();
-            }
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, std::move(my_ptrs), nullptr,
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t s = 0; s < slot_count; ++s) {
-                        for (size_t r = 0; r < ws; ++r) per_rank[r] = all_sends[r][s];
-                        HE_TRY(host_reduce_in_place(per_rank.data(), ws, counts[s], dtypes[s], reduce_op));
-                    }
-                    return HE_OK;
-                }));
-            for (size_t s = 0; s < slot_count; ++s) {
-                HE_TRY(write_va_bytes(buffers[s], host_bufs[s].data(), host_bufs[s].size()));
-            }
-            return HE_OK;
-        }
-        for (size_t s = 0; s < slot_count; ++s) {
-            uint64_t bytes = 0;
-            if (!dtype_byte_size(dtypes[s], counts[s], bytes)) return HE_INVALID;
-            std::vector<std::vector<uint8_t>> staging(world_size, std::vector<uint8_t>(static_cast<size_t>(bytes)));
-            std::vector<void *> ptrs(world_size);
-            for (size_t r = 0; r < world_size; ++r) {
-                HE_TRY(read_va_bytes(buffers[r * slot_count + s], staging[r].data(), staging[r].size()));
-                ptrs[r] = staging[r].data();
-            }
-            HE_TRY(host_reduce_in_place(ptrs.data(), world_size, counts[s], dtypes[s], reduce_op));
-            for (size_t r = 0; r < world_size; ++r) {
-                HE_TRY(write_va_bytes(buffers[r * slot_count + s], staging[r].data(), staging[r].size()));
-            }
-        }
-        return HE_OK;
-    }
-
-    static int collective_broadcast(void *comm, OpenCLRuntime **, void **buffers,
-                                    size_t world_size, uint64_t count,
-                                    uint32_t dtype, int32_t root) {
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            if (root < 0 || root >= rc->world_size) return HE_INVALID;
-            std::vector<uint8_t> hb(static_cast<size_t>(bytes));
-            HE_TRY(read_va_bytes(buffers[0], hb.data(), hb.size()));
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, {hb.data()}, nullptr,
-                [&](const std::vector<std::vector<void *>> &all_sends,
-                    const std::vector<void *> &) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> per_rank(ws);
-                    for (size_t r = 0; r < ws; ++r) per_rank[r] = all_sends[r][0];
-                    return host_broadcast_bufs(per_rank.data(), ws, count, dtype, root);
-                }));
-            return write_va_bytes(buffers[0], hb.data(), hb.size());
-        }
-        std::vector<uint8_t> hb(static_cast<size_t>(bytes));
-        HE_TRY(read_va_bytes(buffers[root], hb.data(), hb.size()));
-        for (size_t r = 0; r < world_size; ++r) {
-            if (static_cast<int32_t>(r) != root) HE_TRY(write_va_bytes(buffers[r], hb.data(), hb.size()));
-        }
-        return HE_OK;
-    }
-
-    static int collective_allgather(void *comm, OpenCLRuntime **, void *const *send_bufs,
-                                    void **recv_bufs, size_t world_size,
-                                    uint64_t send_count, uint64_t recv_count, uint32_t dtype) {
-        uint64_t sbytes = 0, rbytes = 0;
-        if (!dtype_byte_size(dtype, send_count, sbytes) || !dtype_byte_size(dtype, recv_count, rbytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            if (recv_count != send_count * static_cast<uint64_t>(rc->world_size)) return HE_INVALID;
-            std::vector<uint8_t> sb(static_cast<size_t>(sbytes)), rb(static_cast<size_t>(rbytes));
-            HE_TRY(read_va_bytes(send_bufs[0], sb.data(), sb.size()));
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, {sb.data()}, rb.data(),
-                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &ar) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sptrs(ws);
-                    for (size_t r = 0; r < ws; ++r) sptrs[r] = as[r][0];
-                    return host_allgather_bufs(sptrs.data(), ar.data(), ws, send_count, dtype);
-                }));
-            return write_va_bytes(recv_bufs[0], rb.data(), rb.size());
-        }
-        std::vector<std::vector<uint8_t>> sb(world_size, std::vector<uint8_t>(static_cast<size_t>(sbytes)));
-        std::vector<std::vector<uint8_t>> rb(world_size, std::vector<uint8_t>(static_cast<size_t>(rbytes)));
-        std::vector<void *> sptrs(world_size), rptrs(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            HE_TRY(read_va_bytes(send_bufs[r], sb[r].data(), sb[r].size()));
-            sptrs[r] = sb[r].data(); rptrs[r] = rb[r].data();
-        }
-        HE_TRY(host_allgather_bufs(sptrs.data(), rptrs.data(), world_size, send_count, dtype));
-        for (size_t r = 0; r < world_size; ++r) HE_TRY(write_va_bytes(recv_bufs[r], rb[r].data(), rb[r].size()));
-        return HE_OK;
-    }
-
-    static int collective_reduce_scatter(void *comm, OpenCLRuntime **, void *const *send_bufs,
-                                         void **recv_bufs, size_t world_size,
-                                         uint64_t send_count, uint64_t recv_count,
-                                         uint32_t dtype, uint32_t reduce_op) {
-        uint64_t sbytes = 0, rbytes = 0;
-        if (!dtype_byte_size(dtype, send_count, sbytes) || !dtype_byte_size(dtype, recv_count, rbytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            if (send_count != recv_count * static_cast<uint64_t>(rc->world_size)) return HE_INVALID;
-            std::vector<uint8_t> sb(static_cast<size_t>(sbytes)), rb(static_cast<size_t>(rbytes));
-            HE_TRY(read_va_bytes(send_bufs[0], sb.data(), sb.size()));
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, {sb.data()}, rb.data(),
-                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &ar) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sptrs(ws);
-                    for (size_t r = 0; r < ws; ++r) sptrs[r] = as[r][0];
-                    return host_reduce_scatter_bufs(sptrs.data(), ar.data(), ws, recv_count, dtype, reduce_op);
-                }));
-            return write_va_bytes(recv_bufs[0], rb.data(), rb.size());
-        }
-        std::vector<std::vector<uint8_t>> sb(world_size, std::vector<uint8_t>(static_cast<size_t>(sbytes)));
-        std::vector<std::vector<uint8_t>> rb(world_size, std::vector<uint8_t>(static_cast<size_t>(rbytes)));
-        std::vector<void *> sptrs(world_size), rptrs(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            HE_TRY(read_va_bytes(send_bufs[r], sb[r].data(), sb[r].size()));
-            sptrs[r] = sb[r].data(); rptrs[r] = rb[r].data();
-        }
-        HE_TRY(host_reduce_scatter_bufs(sptrs.data(), rptrs.data(), world_size, recv_count, dtype, reduce_op));
-        for (size_t r = 0; r < world_size; ++r) HE_TRY(write_va_bytes(recv_bufs[r], rb[r].data(), rb[r].size()));
-        return HE_OK;
-    }
-
-    static int collective_alltoall(void *comm, OpenCLRuntime **, void *const *send_bufs,
-                                   void **recv_bufs, size_t world_size,
-                                   uint64_t total_count, uint32_t dtype) {
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, total_count, bytes)) return HE_INVALID;
-        if (comm != nullptr) {
-            auto *rc = static_cast<HostComm *>(comm);
-            if ((total_count % static_cast<uint64_t>(rc->world_size)) != 0) return HE_INVALID;
-            std::vector<uint8_t> sb(static_cast<size_t>(bytes)), rb(static_cast<size_t>(bytes));
-            HE_TRY(read_va_bytes(send_bufs[0], sb.data(), sb.size()));
-            HE_TRY(rc->group->rendezvous(
-                rc->rank, {sb.data()}, rb.data(),
-                [&](const std::vector<std::vector<void *>> &as, const std::vector<void *> &ar) -> int {
-                    const size_t ws = static_cast<size_t>(rc->world_size);
-                    std::vector<void *> sptrs(ws);
-                    for (size_t r = 0; r < ws; ++r) sptrs[r] = as[r][0];
-                    return host_alltoall_bufs(sptrs.data(), ar.data(), ws, total_count, dtype);
-                }));
-            return write_va_bytes(recv_bufs[0], rb.data(), rb.size());
-        }
-        std::vector<std::vector<uint8_t>> sb(world_size, std::vector<uint8_t>(static_cast<size_t>(bytes)));
-        std::vector<std::vector<uint8_t>> rb(world_size, std::vector<uint8_t>(static_cast<size_t>(bytes)));
-        std::vector<void *> sptrs(world_size), rptrs(world_size);
-        for (size_t r = 0; r < world_size; ++r) {
-            HE_TRY(read_va_bytes(send_bufs[r], sb[r].data(), sb[r].size()));
-            sptrs[r] = sb[r].data(); rptrs[r] = rb[r].data();
-        }
-        HE_TRY(host_alltoall_bufs(sptrs.data(), rptrs.data(), world_size, total_count, dtype));
-        for (size_t r = 0; r < world_size; ++r) HE_TRY(write_va_bytes(recv_bufs[r], rb[r].data(), rb[r].size()));
-        return HE_OK;
-    }
-
-    int collective_p2p_send(void *comm, const void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<HostComm *>(comm);
-        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload(static_cast<size_t>(bytes));
-        HE_TRY(read_va_bytes(buf, payload.data(), payload.size()));
-        rc->group->p2p_push(rc->rank, peer_rank, std::move(payload));
-        return HE_OK;
-    }
-
-    int collective_p2p_recv(void *comm, void *buf, uint64_t count,
-                            uint32_t dtype, int32_t peer_rank) {
-        auto *rc = static_cast<HostComm *>(comm);
-        if (!rc || !rc->group || peer_rank < 0 || peer_rank >= rc->world_size) return HE_INVALID;
-        uint64_t bytes = 0;
-        if (!dtype_byte_size(dtype, count, bytes)) return HE_INVALID;
-        std::vector<uint8_t> payload;
-        HE_TRY(rc->group->p2p_pop(peer_rank, rc->rank, static_cast<size_t>(bytes), payload));
-        return write_va_bytes(buf, payload.data(), payload.size());
     }
 
     // --- ABI v4.1 Streams, Events & Async Execution ---
@@ -1520,64 +1271,10 @@ struct OpenCLRuntime {
                    ? HE_OK : HE_DEVICE;
     }
 
-    static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
-                            void *src_buf, uint64_t src_off, size_t byte_len) {
-        auto *dh = static_cast<ClBufHandle *>(dst_buf);
-        auto *sh = static_cast<ClBufHandle *>(src_buf);
-        if (!dh || !dh->storage || !sh || !sh->storage) return HE_INVALID;
-        if (dst_off + byte_len > dh->storage->bytes || src_off + byte_len > sh->storage->bytes) return HE_INVALID;
-        if (!byte_len) return HE_OK;
-        auto &cl = ClApi::get();
-        if (dh->storage->dev == sh->storage->dev) {
-            std::lock_guard<std::mutex> lock(dh->storage->dev->exec_mu);
-            if (cl.clEnqueueCopyBuffer(dh->storage->dev->queue, sh->storage->mem, dh->storage->mem,
-                                       static_cast<size_t>(src_off), static_cast<size_t>(dst_off),
-                                       byte_len, 0, nullptr, nullptr) != CL_SUCCESS) return HE_DEVICE;
-            return cl.clFinish(dh->storage->dev->queue) == CL_SUCCESS ? HE_OK : HE_DEVICE;
-        }
-        std::vector<uint8_t> tmp(byte_len);
-        {
-            std::lock_guard<std::mutex> lock(sh->storage->dev->exec_mu);
-            if (cl.clEnqueueReadBuffer(sh->storage->dev->queue, sh->storage->mem, CL_TRUE,
-                                       static_cast<size_t>(src_off), byte_len, tmp.data(),
-                                       0, nullptr, nullptr) != CL_SUCCESS) return HE_DEVICE;
-        }
-        {
-            std::lock_guard<std::mutex> lock(dh->storage->dev->exec_mu);
-            if (cl.clEnqueueWriteBuffer(dh->storage->dev->queue, dh->storage->mem, CL_TRUE,
-                                        static_cast<size_t>(dst_off), byte_len, tmp.data(),
-                                        0, nullptr, nullptr) != CL_SUCCESS) return HE_DEVICE;
-        }
-        return HE_OK;
-    }
-
-    static void *buf_raw_ptr(void *buf) {
-        auto *h = static_cast<ClBufHandle *>(buf);
-        return (h && h->storage) ? h->storage->va : nullptr;
-    }
-
-    static bool buf_meta(void *buf, int32_t &dev_out, uint64_t &count_out,
-                         uint32_t &dtype_out, uint64_t &bytes_out) {
-        auto *h = static_cast<ClBufHandle *>(buf);
-        if (!h || !h->storage || !h->storage->dev) return false;
-        dev_out = h->storage->dev->ordinal;
-        count_out = h->storage->count;
-        dtype_out = h->storage->dtype;
-        bytes_out = static_cast<uint64_t>(h->storage->bytes);
-        return true;
-    }
-
-    static int copy_slot_d2d(OpenCLRuntime *dst_rt, void *dst, OpenCLRuntime *src_rt,
-                             const void *src, size_t bytes) {
+    static int copy_cl_mem(const std::shared_ptr<ClSharedDevice> &dd, cl_mem md, uint64_t od,
+                           const std::shared_ptr<ClSharedDevice> &sd, cl_mem ms, uint64_t os,
+                           size_t bytes) {
         if (!bytes) return HE_OK;
-        cl_mem md = nullptr, ms = nullptr;
-        uint64_t od = 0, os = 0;
-        size_t avd = 0, avs = 0;
-        std::shared_ptr<ClSharedDevice> dd, sd;
-        if (!ClDeviceRegistry::get().resolve(dst, md, od, avd, &dd) ||
-            !ClDeviceRegistry::get().resolve(src, ms, os, avs, &sd) ||
-            bytes > avd || bytes > avs) return HE_INVALID;
-        (void)dst_rt; (void)src_rt;
         auto &cl = ClApi::get();
         if (dd == sd) {
             std::lock_guard<std::mutex> lock(dd->exec_mu);
@@ -1597,6 +1294,45 @@ struct OpenCLRuntime {
                                         tmp.data(), 0, nullptr, nullptr) != CL_SUCCESS) return HE_DEVICE;
         }
         return HE_OK;
+    }
+
+    static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
+                            void *src_buf, uint64_t src_off, size_t byte_len) {
+        auto *dh = static_cast<ClBufHandle *>(dst_buf);
+        auto *sh = static_cast<ClBufHandle *>(src_buf);
+        if (!dh || !dh->storage || !sh || !sh->storage) return HE_INVALID;
+        if (dst_off + byte_len > dh->storage->bytes || src_off + byte_len > sh->storage->bytes) return HE_INVALID;
+        return copy_cl_mem(dh->storage->dev, dh->storage->mem, dst_off,
+                           sh->storage->dev, sh->storage->mem, src_off, byte_len);
+    }
+
+    static void *buf_raw_ptr(void *buf) {
+        auto *h = static_cast<ClBufHandle *>(buf);
+        return (h && h->storage) ? h->storage->va : nullptr;
+    }
+
+    static bool buf_meta(void *buf, int32_t &dev_out, uint64_t &count_out,
+                         uint32_t &dtype_out, uint64_t &bytes_out) {
+        auto *h = static_cast<ClBufHandle *>(buf);
+        if (!h || !h->storage || !h->storage->dev) return false;
+        dev_out = h->storage->dev->ordinal;
+        count_out = h->storage->count;
+        dtype_out = h->storage->dtype;
+        bytes_out = static_cast<uint64_t>(h->storage->bytes);
+        return true;
+    }
+
+    static int copy_slot_d2d(OpenCLRuntime *, void *dst, OpenCLRuntime *,
+                             const void *src, size_t bytes) {
+        if (!bytes) return HE_OK;
+        cl_mem md = nullptr, ms = nullptr;
+        uint64_t od = 0, os = 0;
+        size_t avd = 0, avs = 0;
+        std::shared_ptr<ClSharedDevice> dd, sd;
+        if (!ClDeviceRegistry::get().resolve(dst, md, od, avd, &dd) ||
+            !ClDeviceRegistry::get().resolve(src, ms, os, avs, &sd) ||
+            bytes > avd || bytes > avs) return HE_INVALID;
+        return copy_cl_mem(dd, md, od, sd, ms, os, bytes);
     }
 
     static int exec_eager_op(int32_t dev_ord, const HemeSpec *spec,
@@ -1634,63 +1370,19 @@ struct OpenCLRuntime {
     // --- ABI v4.1 Pinned Host Alloc, DLPack kDLOpenCL, IPC Handles ---
     static int host_alloc_pinned(int32_t, size_t byte_len, void **ptr_out) {
         if (!ptr_out || !byte_len) return HE_INVALID;
-        void *p = nullptr;
-#if defined(_WIN32)
-        p = _aligned_malloc(byte_len, 64);
-#else
-        const size_t aligned = (byte_len + 63u) & ~size_t(63u);
-        if (posix_memalign(&p, 64, aligned) != 0) p = nullptr;
-        if (p) (void)mlock(p, aligned);
-#endif
-        if (!p) return HE_ALLOC;
-        *ptr_out = p;
-        return HE_OK;
+        return PinnedHostAllocator::alloc(byte_len, ptr_out, false);
     }
 
     static int host_free_pinned(void *ptr) {
-        if (!ptr) return HE_OK;
-#if defined(_WIN32)
-        _aligned_free(ptr);
-#else
-        std::free(ptr);
-#endif
-        return HE_OK;
+        return PinnedHostAllocator::free_ptr(ptr);
     }
 
     static int dlpack_export(void *buf, const int64_t *shape, int32_t ndim, void **dl_managed_out) {
         auto *h = static_cast<ClBufHandle *>(buf);
-        if (!h || !h->storage || !shape || ndim <= 0 || ndim > HEME_RANK || !dl_managed_out) {
-            return HE_INVALID;
-        }
-        DLDataType dldt{};
-        if (!heme_dtype_to_dlpack(h->storage->dtype, dldt)) return HE_UNSUPPORTED;
-        uint64_t prod = 1;
-        for (int32_t d = 0; d < ndim; ++d) {
-            if (shape[d] <= 0 || !mul_checked(prod, static_cast<uint64_t>(shape[d]), prod)) return HE_INVALID;
-        }
-        if (prod != h->storage->count) return HE_INVALID;
-
-        auto *mgr = new (std::nothrow) ClDlpackMgr{};
-        auto *mt = new (std::nothrow) DLManagedTensor{};
-        if (!mgr || !mt) { delete mgr; delete mt; return HE_ALLOC; }
-        mgr->storage = h->storage;
-        int64_t st = 1;
-        for (int32_t d = ndim - 1; d >= 0; --d) {
-            mgr->shape[d] = shape[d];
-            mgr->strides[d] = st;
-            st *= shape[d];
-        }
-        mt->dl_tensor.data = static_cast<void *>(h->storage->mem);
-        mt->dl_tensor.device = DLDevice{kDLOpenCL, h->storage->dev->ordinal};
-        mt->dl_tensor.ndim = ndim;
-        mt->dl_tensor.dtype = dldt;
-        mt->dl_tensor.shape = mgr->shape;
-        mt->dl_tensor.strides = mgr->strides;
-        mt->dl_tensor.byte_offset = 0;
-        mt->manager_ctx = mgr;
-        mt->deleter = cl_dlpack_deleter;
-        *dl_managed_out = mt;
-        return HE_OK;
+        if (!h || !h->storage || ndim <= 0) return HE_INVALID;
+        return dlpack_export_box(h->storage, static_cast<void *>(h->storage->mem), kDLOpenCL,
+                                 h->storage->dev->ordinal, h->storage->dtype, h->storage->count,
+                                 shape, ndim, true, dl_managed_out);
     }
 
     static int dlpack_import(int32_t dev_ord, void *dl_managed, void **buf_out,
@@ -1698,15 +1390,10 @@ struct OpenCLRuntime {
         if (!dl_managed || !buf_out || !count_out || !dtype_out) return HE_INVALID;
         auto *mt = static_cast<DLManagedTensor *>(dl_managed);
         const DLTensor &t = mt->dl_tensor;
-        if (!t.data || t.ndim <= 0 || t.ndim > HEME_RANK || !t.shape) return HE_INVALID;
+        if (!t.data || t.ndim <= 0) return HE_INVALID;
         uint32_t dt = HE_DTYPE_F32;
-        if (!dlpack_to_heme_dtype(t.dtype, dt)) return HE_UNSUPPORTED;
-        uint64_t cnt = 1;
-        for (int32_t d = 0; d < t.ndim; ++d) {
-            if (t.shape[d] <= 0 || !mul_checked(cnt, static_cast<uint64_t>(t.shape[d]), cnt)) return HE_INVALID;
-        }
-        uint64_t bytes64 = 0;
-        if (!dtype_byte_size(dt, cnt, bytes64) || bytes64 > SIZE_MAX) return HE_INVALID;
+        uint64_t cnt = 0, bytes64 = 0;
+        HE_TRY(dlpack_parse_import(mt, dt, cnt, bytes64, false));
 
         if (t.device.device_type == kDLOpenCL && t.byte_offset == 0) {
             std::shared_ptr<ClSharedDevice> sd;

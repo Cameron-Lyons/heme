@@ -12,18 +12,22 @@ import subprocess
 import sys
 import tempfile
 
-SHADER_NAMES = (
-    "elementwise",
-    "structural",
-    "reduce",
-    "softmax",
-    "indexing",
-    "gemm",
-    "validate",
-    "v4_ops",
-    "fused",
-    "attention",
-    "optimizer",
+SHADER_SPECS = (
+    ("elementwise", "vulkan1.1"),
+    ("structural", "vulkan1.1"),
+    ("reduce", "vulkan1.1"),
+    ("softmax", "vulkan1.1"),
+    ("indexing", "vulkan1.1"),
+    ("gemm", "vulkan1.1"),
+    ("validate", "vulkan1.1"),
+    ("v4_ops", "vulkan1.1"),
+    ("fused", "vulkan1.1"),
+    ("attention", "vulkan1.1"),
+    ("optimizer", "vulkan1.1"),
+    ("attention_bwd", "vulkan1.1"),
+    ("f64_ops", "vulkan1.1"),
+    ("storage16", "vulkan1.2"),
+    ("gemm_coopmat", "vulkan1.3"),
 )
 
 
@@ -38,13 +42,13 @@ def main(argv: list[str]) -> int:
     lines = ["#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"]
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = pathlib.Path(tmpdir)
-        for name in SHADER_NAMES:
+        for name, target_env in SHADER_SPECS:
             spv_path = tmp / f"{name}.spv"
             subprocess.run(
                 [
                     glslc,
                     "-O",
-                    "--target-env=vulkan1.1",
+                    f"--target-env={target_env}",
                     str(shader_dir / f"{name}.comp"),
                     "-o",
                     str(spv_path),

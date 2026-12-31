@@ -1,5 +1,5 @@
 #pragma once
-// Auto-embedded from backends/opencl/kernels.cl
+// Embedded OpenCL C 1.2+ compute kernel source for Heme ABI v4.1 (`HE_KIND_OPENCL`).
 static const char kHemeOpenClKernelSrc[] = R"HEME_CL_END(
 // OpenCL C 1.2+ compute kernels for Heme ABI v4.1 (`HE_KIND_OPENCL`).
 // Covers all 18 dtypes (F32, F16, BF16, F8_E4M3, F8_E5M2, I8, U8, I16, U16, I32, U32,

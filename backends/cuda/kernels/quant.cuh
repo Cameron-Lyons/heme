@@ -29,31 +29,6 @@ __device__ HEME_FORCEINLINE float4 qm_load_a4(const void * __restrict__ A, uint3
             qm_load_a(A, a_dtype, idx4 + 2ULL), qm_load_a(A, a_dtype, idx4 + 3ULL)};
 }
 
-__device__ HEME_FORCEINLINE void qm_load_a2(const void * __restrict__ A, uint32_t a_dtype,
-                                            uint64_t idx2, bool a_align8, bool a_align4,
-                                            float &a0, float &a1) {
-#ifdef __CUDACC__
-    if (a_dtype == HE_DTYPE_F32 && a_align8) {
-        const float2 v = __ldg(reinterpret_cast<const float2 *>(A) + (idx2 >> 1));
-        a0 = v.x;
-        a1 = v.y;
-        return;
-    }
-#else
-    (void)a_align8;
-#endif
-    if (a_dtype == HE_DTYPE_F16 && a_align4) {
-        unpack2_f16_bf16<false>(ldg_u32(reinterpret_cast<const uint32_t *>(A) + (idx2 >> 1)), a0, a1);
-        return;
-    }
-    if (a_dtype == HE_DTYPE_BF16 && a_align4) {
-        unpack2_f16_bf16<true>(ldg_u32(reinterpret_cast<const uint32_t *>(A) + (idx2 >> 1)), a0, a1);
-        return;
-    }
-    a0 = qm_load_a(A, a_dtype, idx2);
-    a1 = qm_load_a(A, a_dtype, idx2 + 1ULL);
-}
-
 __device__ HEME_FORCEINLINE float qm_bcast_f16_scale(const uint8_t * __restrict__ p, uint32_t tx) {
 #ifdef __CUDACC__
     const float d = (tx == 0u) ? f16_to_f32(load_u16_le(p)) : 0.0f;
@@ -954,20 +929,19 @@ __global__ void qmatmul_w8a8_dp4a_gemm_kernel(
 
 // --- High-Throughput 64x64x32 Quantized GEMM Kernels (FP32, FP16/BF16 Tensor Core, INT8 Tensor Core) ---
 
-// Pure FP32 32x64x32 4x4 register-tiled dequant-in-SMEM GEMM for 16 <= M < 128 and K % 32 == 0.
-// Doubles block parallelism vs 64x64 (128 blocks for M=64, N=4096 -> eliminates T4 wave quantization),
-// uses 12.5 KB SMEM (5 blocks/SM), direct float4 A loads (zero dtype branches), exact FP32, 0 spills.
-template <uint32_t QuantMode>
-__global__ void qmatmul_f32_32x64_gemm_kernel(
+// Pure FP32 (32x64x32 or 64x64x32) 4x4 register-tiled dequant-in-SMEM GEMM for K % 32 == 0.
+template <uint32_t QuantMode, uint32_t Tm, bool DirectF32A>
+__device__ HEME_FORCEINLINE void qmatmul_f32_tiled_gemm_impl(
     uint64_t M, uint64_t N, uint64_t K, uint64_t group_size,
-    uint32_t out_dtype,
-    const float * __restrict__ A,
+    uint32_t a_dtype, uint32_t out_dtype,
+    const void * __restrict__ A,
     const uint8_t * __restrict__ W,
     const float * __restrict__ scales,
     void * __restrict__ Out) {
-    static constexpr uint32_t Tm = 32;
     static constexpr uint32_t Tn = 64;
     static constexpr uint32_t Tk = 32;
+    static constexpr uint32_t HalfM = Tm >> 1;
+    static constexpr uint32_t RowsPerWarp = (Tm == 32u) ? 16u : 8u;
 
     __shared__ float sA[Tk][Tm + 1];
     __shared__ float sB[Tk][Tn + 1];
@@ -975,9 +949,9 @@ __global__ void qmatmul_f32_32x64_gemm_kernel(
 
     const uint32_t tx = threadIdx.x;
     const uint32_t ty = threadIdx.y;
-    const uint32_t tid = ty * 16u + tx; // 0..127
-    const uint32_t warp_id = tid >> 5;  // 0..3
-    const uint32_t lane = tid & 31u;    // 0..31
+    const uint32_t tid = ty * 16u + tx;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane = tid & 31u;
 
     if constexpr (QuantMode == HE_QUANT_W4A16_NF4) {
         if (tid < 16u) sNf4[tid] = nf4_dequant_nibble(static_cast<uint8_t>(tid));
@@ -993,6 +967,7 @@ __global__ void qmatmul_f32_32x64_gemm_kernel(
     const uint64_t num_groups = (QuantMode == HE_QUANT_W4A16_INT4) ? (K / group_size) : 1ULL;
     const uint64_t blks_per_grp = (QuantMode == HE_QUANT_W4A16_INT4) ? (group_size >> 5) : 1ULL;
     const bool a_align16 = aligned16(A);
+    const bool a_align8 = aligned8(A);
     const bool o_f32_vec4 = (out_dtype == HE_DTYPE_F32) && ((N & 3ULL) == 0ULL) && aligned16(Out);
 
     const uint32_t q4_off = 2u + (lane & 15u);
@@ -1021,21 +996,25 @@ __global__ void qmatmul_f32_32x64_gemm_kernel(
 
             for (uint64_t blk = 0; blk < n_blocks_k; ++blk) {
                 const uint64_t k_base = blk << 5;
-
-                // 128 threads load sA[32][32] = 256 float4s (2 float4/thread).
-                const uint32_t a_r0 = tid >> 3;        // 0..15
-                const uint32_t a_c4 = (tid & 7u) << 2; // 0, 4, ..., 28
+                const uint32_t a_r0 = tid >> 3;
+                const uint32_t a_c4 = (tid & 7u) << 2;
 #ifdef __CUDACC__
 #pragma unroll
 #endif
                 for (uint32_t h = 0; h < 2u; ++h) {
-                    const uint32_t mr = a_r0 + h * 16u;
+                    const uint32_t mr = a_r0 + h * HalfM;
                     const uint64_t gm = m_base + mr;
                     float4 av = {0.0f, 0.0f, 0.0f, 0.0f};
                     if (gm < M) {
-                        const float *pa = A + gm * K + k_base + a_c4;
-                        av = a_align16 ? ldg4(reinterpret_cast<const float4 *>(pa))
-                                       : float4{pa[0], pa[1], pa[2], pa[3]};
+                        if constexpr (DirectF32A) {
+                            (void)a_dtype;
+                            (void)a_align8;
+                            const float *pa = static_cast<const float *>(A) + gm * K + k_base + a_c4;
+                            av = a_align16 ? ldg4(reinterpret_cast<const float4 *>(pa))
+                                           : float4{pa[0], pa[1], pa[2], pa[3]};
+                        } else {
+                            av = qm_load_a4(A, a_dtype, gm * K + k_base + a_c4, a_align16, a_align8);
+                        }
                     }
                     sA[a_c4 + 0u][mr] = av.x;
                     sA[a_c4 + 1u][mr] = av.y;
@@ -1043,12 +1022,11 @@ __global__ void qmatmul_f32_32x64_gemm_kernel(
                     sA[a_c4 + 3u][mr] = av.w;
                 }
 
-                // 4 warps dequantize 16 rows each -> 64 rows x 32 elems into sB[32][64].
 #ifdef __CUDACC__
 #pragma unroll 4
 #endif
-                for (uint32_t j = 0; j < 16u; ++j) {
-                    const uint32_t nr = warp_id * 16u + j;
+                for (uint32_t j = 0; j < RowsPerWarp; ++j) {
+                    const uint32_t nr = warp_id * RowsPerWarp + j;
                     const uint64_t gn = n_base + nr;
                     float wv = 0.0f;
                     if (gn < N) {
@@ -1146,10 +1124,18 @@ __global__ void qmatmul_f32_32x64_gemm_kernel(
     }
 }
 
-// Pure FP32 64x64x32 4x4 register-tiled dequant-in-SMEM GEMM for M >= 128 and K % 32 == 0.
-// Preserves exact FP32 accumulation precision (zero FP16 input rounding) while reusing each
-// dequantized 32-element quant block across 64 rows of A (64x less weight HBM traffic!).
-// Block = (16, 16) = 256 threads, 16.6 KB SMEM, ~42 regs, 0 spills.
+template <uint32_t QuantMode>
+__global__ void qmatmul_f32_32x64_gemm_kernel(
+    uint64_t M, uint64_t N, uint64_t K, uint64_t group_size,
+    uint32_t out_dtype,
+    const float * __restrict__ A,
+    const uint8_t * __restrict__ W,
+    const float * __restrict__ scales,
+    void * __restrict__ Out) {
+    qmatmul_f32_tiled_gemm_impl<QuantMode, 32u, true>(
+        M, N, K, group_size, HE_DTYPE_F32, out_dtype, A, W, scales, Out);
+}
+
 template <uint32_t QuantMode>
 __global__ void qmatmul_f32_64x64_gemm_kernel(
     uint64_t M, uint64_t N, uint64_t K, uint64_t group_size,
@@ -1158,184 +1144,8 @@ __global__ void qmatmul_f32_64x64_gemm_kernel(
     const uint8_t * __restrict__ W,
     const float * __restrict__ scales,
     void * __restrict__ Out) {
-    static constexpr uint32_t Tm = 64;
-    static constexpr uint32_t Tn = 64;
-    static constexpr uint32_t Tk = 32;
-
-    __shared__ float sA[Tk][Tm + 1];
-    __shared__ float sB[Tk][Tn + 1];
-    __shared__ float sNf4[QuantMode == HE_QUANT_W4A16_NF4 ? 16 : 1];
-
-    const uint32_t tx = threadIdx.x;
-    const uint32_t ty = threadIdx.y;
-    const uint32_t tid = ty * 16u + tx;
-    const uint32_t warp_id = tid >> 5;
-    const uint32_t lane = tid & 31u;
-
-    if constexpr (QuantMode == HE_QUANT_W4A16_NF4) {
-        if (tid < 16u) sNf4[tid] = nf4_dequant_nibble(static_cast<uint8_t>(tid));
-        __syncthreads();
-    }
-
-    const uint64_t n_blocks_k = K >> 5;
-    const uint64_t row_bytes = (QuantMode == HE_QUANT_Q8_0)
-                                   ? (n_blocks_k * 34ULL)
-                                   : ((QuantMode == HE_QUANT_W4A16_INT4)
-                                          ? (K >> 1)
-                                          : (n_blocks_k * 18ULL));
-    const uint64_t num_groups = (QuantMode == HE_QUANT_W4A16_INT4) ? (K / group_size) : 1ULL;
-    const uint64_t blks_per_grp = (QuantMode == HE_QUANT_W4A16_INT4) ? (group_size >> 5) : 1ULL;
-    const bool a_align16 = aligned16(A);
-    const bool a_align8 = aligned8(A);
-    const bool o_f32_vec4 = (out_dtype == HE_DTYPE_F32) && ((N & 3ULL) == 0ULL) && aligned16(Out);
-
-    const uint32_t q4_off = 2u + (lane & 15u);
-    const bool q4_hi = lane >= 16u;
-    const uint32_t nf4_off = 2u + (lane >> 1);
-    const bool nf4_odd = (lane & 1u) != 0u;
-    const uint32_t int4_off = lane >> 1;
-
-    for (uint64_t m_base = uint64_t(blockIdx.y) * Tm; m_base < M;
-         m_base += uint64_t(gridDim.y) * Tm) {
-        for (uint64_t n_base = uint64_t(blockIdx.x) * Tn; n_base < N;
-             n_base += uint64_t(gridDim.x) * Tn) {
-            float acc[4][4];
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-            for (uint32_t r = 0; r < 4u; ++r) {
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-                for (uint32_t c = 0; c < 4u; ++c) acc[r][c] = 0.0f;
-            }
-
-            uint64_t g_idx = 0;
-            uint64_t g_rem = blks_per_grp;
-
-            for (uint64_t blk = 0; blk < n_blocks_k; ++blk) {
-                const uint64_t k_base = blk << 5;
-
-                // 256 threads cooperatively load sA[32][64] (2 float4/thread -> 2048 floats).
-                const uint32_t a_r0 = tid >> 3;         // 0..31
-                const uint32_t a_c4 = (tid & 7u) << 2;  // 0, 4, ..., 28
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-                for (uint32_t h = 0; h < 2u; ++h) {
-                    const uint32_t mr = a_r0 + h * 32u;
-                    const uint64_t gm = m_base + mr;
-                    float4 av = {0.0f, 0.0f, 0.0f, 0.0f};
-                    if (gm < M) {
-                        av = qm_load_a4(A, a_dtype, gm * K + k_base + a_c4, a_align16, a_align8);
-                    }
-                    sA[a_c4 + 0u][mr] = av.x;
-                    sA[a_c4 + 1u][mr] = av.y;
-                    sA[a_c4 + 2u][mr] = av.z;
-                    sA[a_c4 + 3u][mr] = av.w;
-                }
-
-                // 8 warps cooperatively dequantize 64 rows x 1 block (32 elems) into sB[32][64].
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-                for (uint32_t j = 0; j < 8u; ++j) {
-                    const uint32_t nr = warp_id * 8u + j;
-                    const uint64_t gn = n_base + nr;
-                    float wv = 0.0f;
-                    if (gn < N) {
-                        if constexpr (QuantMode == HE_QUANT_Q4_0) {
-                            const uint8_t *p = W + gn * row_bytes + blk * 18ULL;
-                            const float d = qm_bcast_f16_scale(p, lane);
-                            const uint8_t packed = p[q4_off];
-                            const int nib = (q4_hi ? (packed >> 4) : (packed & 0x0Fu)) - 8;
-                            wv = static_cast<float>(nib) * d;
-                        } else if constexpr (QuantMode == HE_QUANT_W4A16_NF4) {
-                            const uint8_t *p = W + gn * row_bytes + blk * 18ULL;
-                            const float d = qm_bcast_f16_scale(p, lane);
-                            const uint8_t packed = p[nf4_off];
-                            const uint32_t nib = nf4_odd ? (packed >> 4) : (packed & 0x0Fu);
-                            wv = sNf4[nib] * d;
-                        } else if constexpr (QuantMode == HE_QUANT_Q8_0) {
-                            const uint8_t *p = W + gn * row_bytes + blk * 34ULL;
-                            const float d = qm_bcast_f16_scale(p, lane);
-                            wv = static_cast<float>(static_cast<int8_t>(p[2u + lane])) * d;
-                        } else {
-                            const uint8_t *p = W + gn * row_bytes + (blk << 4);
-                            const uint8_t packed = p[int4_off];
-                            const int nib = (nf4_odd ? (packed >> 4) : (packed & 0x0Fu)) - 8;
-                            const float sc = scales[gn * num_groups + g_idx];
-                            wv = static_cast<float>(nib) * sc;
-                        }
-                    }
-                    sB[lane][nr] = wv;
-                }
-                __syncthreads();
-
-                const uint32_t mr0 = ty << 2;
-                const uint32_t nr0 = tx << 2;
-#ifdef __CUDACC__
-#pragma unroll 8
-#endif
-                for (uint32_t kk = 0; kk < Tk; ++kk) {
-                    const float a0 = sA[kk][mr0 + 0u];
-                    const float a1 = sA[kk][mr0 + 1u];
-                    const float a2 = sA[kk][mr0 + 2u];
-                    const float a3 = sA[kk][mr0 + 3u];
-                    const float b0 = sB[kk][nr0 + 0u];
-                    const float b1 = sB[kk][nr0 + 1u];
-                    const float b2 = sB[kk][nr0 + 2u];
-                    const float b3 = sB[kk][nr0 + 3u];
-                    acc[0][0] = fmaf(a0, b0, acc[0][0]);
-                    acc[0][1] = fmaf(a0, b1, acc[0][1]);
-                    acc[0][2] = fmaf(a0, b2, acc[0][2]);
-                    acc[0][3] = fmaf(a0, b3, acc[0][3]);
-                    acc[1][0] = fmaf(a1, b0, acc[1][0]);
-                    acc[1][1] = fmaf(a1, b1, acc[1][1]);
-                    acc[1][2] = fmaf(a1, b2, acc[1][2]);
-                    acc[1][3] = fmaf(a1, b3, acc[1][3]);
-                    acc[2][0] = fmaf(a2, b0, acc[2][0]);
-                    acc[2][1] = fmaf(a2, b1, acc[2][1]);
-                    acc[2][2] = fmaf(a2, b2, acc[2][2]);
-                    acc[2][3] = fmaf(a2, b3, acc[2][3]);
-                    acc[3][0] = fmaf(a3, b0, acc[3][0]);
-                    acc[3][1] = fmaf(a3, b1, acc[3][1]);
-                    acc[3][2] = fmaf(a3, b2, acc[3][2]);
-                    acc[3][3] = fmaf(a3, b3, acc[3][3]);
-                }
-                __syncthreads();
-
-                if constexpr (QuantMode == HE_QUANT_W4A16_INT4) {
-                    if (--g_rem == 0ULL) {
-                        g_rem = blks_per_grp;
-                        ++g_idx;
-                    }
-                }
-            }
-
-            const uint64_t gn0 = n_base + (tx << 2);
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-            for (uint32_t r = 0; r < 4u; ++r) {
-                const uint64_t gm = m_base + (ty << 2) + r;
-                if (gm >= M) continue;
-                if (o_f32_vec4 && gn0 + 4ULL <= N) {
-                    *reinterpret_cast<float4 *>(static_cast<float *>(Out) + gm * N + gn0) =
-                        {acc[r][0], acc[r][1], acc[r][2], acc[r][3]};
-                } else {
-#ifdef __CUDACC__
-#pragma unroll
-#endif
-                    for (uint32_t c = 0; c < 4u; ++c) {
-                        if (gn0 + c < N) {
-                            store_f32_as_scalar(Out, out_dtype, gm * N + gn0 + c, acc[r][c]);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    qmatmul_f32_tiled_gemm_impl<QuantMode, 64u, false>(
+        M, N, K, group_size, a_dtype, out_dtype, A, W, scales, Out);
 }
 
 // Tensor Core FP16/BF16 64x64x32 quantized GEMM for a_dtype == F16/BF16, M >= 16, K % 32 == 0.
