@@ -15,7 +15,6 @@ namespace heme.cuda
 
 priv linear struct ReplicatedDeviceNorm {
     priv handle: u64
-    priv norm_kind: heme.NormKind
     priv shape: Vec<u64>
     priv numel: u64
     priv dim: u64
@@ -46,75 +45,35 @@ priv fn replicated_norm_open(
     }
     let dim = shape[shape.len() - 1]
     let numel = heme.elements(shape)?
-    if !scale.shape().eq([dim]) { fail heme.Error.IncompatibleShapes }
-    match kind {
-        .LayerNorm => {
-            if bias is .Some(b) && !b.shape().eq([dim]) { fail heme.Error.IncompatibleShapes }
-        }
-        .RmsNorm => {
-            if bias.is_some() { fail heme.Error.InvalidHyperparameter }
-        }
-    }
+    check_norm_params(kind, dim, scale, bias)?
 
     let g = heme.Graph.new()
     let x_node = g.input(heme.Tensor.zeros(shape)?)
-    let scale_node: heme.Node = g.scalar(0.0)
-    let bias_node: Option<heme.Node> = .None
-    let y_raw: heme.Node = match kind {
-        .LayerNorm => {
-            let ln = heme.LayerNorm.new(mut g, dim, epsilon)?
-            g.assign(ln.scale, scale.clone())?
-            if bias is .Some(b) { g.assign(ln.bias, b.clone())? }
-            scale_node = ln.scale
-            bias_node = .Some(ln.bias)
-            ln.forward(mut g, x_node)?
-        }
-        .RmsNorm => {
-            let rn = heme.RMSNorm.new(mut g, dim, epsilon)?
-            g.assign(rn.scale, scale.clone())?
-            scale_node = rn.scale
-            rn.forward(mut g, x_node)?
-        }
-    }
-    let y_sink = tp_make_sink_copy(mut g, y_raw)?
-    let dy_node = g.input(heme.Tensor.zeros(shape)?)
-    let vjp = g.vjp(y_raw, dy_node)?
-    let dx_node = ensure_sink(mut g, vjp.get(x_node)?)?
-    let dscale_node = ensure_sink(mut g, vjp.get(scale_node)?)?
-    let dbias_node: Option<heme.Node> = if bias_node is .Some(bn) {
-        .Some(ensure_sink(mut g, vjp.get(bn)?)?)
-    } else {
-        .None
-    }
-
-    let plan = compile_plan(g, options)?
-    let handle = open_native(path, device, plan.count)?
-    errdefer Native.close(handle)
-    apply_options(handle, options)?
-    configure(handle, g, plan)?
-
+    let (y, wrt, n_wrt) = append_norm(mut g, x_node, kind, dim, epsilon, scale, bias)?
+    let op = open_sharded_replicas(
+        mut g, y, shape, wrt[..n_wrt], [], path, [device], .None, options,
+    )?
     ReplicatedDeviceNorm {
-        handle,
-        norm_kind: kind,
+        handle: op.handles[0],
         shape: shape.to_vec(),
         numel,
         dim,
-        fwd_prefix: plan_lookup(plan, y_sink)?.prefix,
-        plan_count: plan.count,
-        x_slot: slot(plan, x_node),
-        scale_slot: slot(plan, scale_node),
-        bias_slot: if bias_node is .Some(bn) { .Some(slot(plan, bn)) } else { .None },
-        y_slot: slot(plan, y_sink),
-        dy_slot: slot(plan, dy_node),
-        dx_slot: slot(plan, dx_node),
-        dscale_slot: slot(plan, dscale_node),
-        dbias_slot: if dbias_node is .Some(dbn) { .Some(slot(plan, dbn)) } else { .None },
+        fwd_prefix: op.fwd_prefix,
+        plan_count: op.plan.count,
+        x_slot: op.in_slots[0],
+        scale_slot: op.in_slots[1],
+        bias_slot: if n_wrt == 3 { .Some(op.in_slots[2]) } else { .None },
+        y_slot: op.y_slot,
+        dy_slot: op.dy_slot,
+        dx_slot: op.grad_slots[0],
+        dscale_slot: op.grad_slots[1],
+        dbias_slot: if n_wrt == 3 { .Some(op.grad_slots[2]) } else { .None },
     }
 }
 
 priv fn replicated_norm_close(move rn: ReplicatedDeviceNorm) needs { Native } {
     let ReplicatedDeviceNorm { handle, .. } = rn
-    if handle != 0 { Native.close(handle) }
+    Native.close(handle)
 }
 
 priv fn replicated_norm_forward(
@@ -123,7 +82,7 @@ priv fn replicated_norm_forward(
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
     check_status(Native.write(rn.handle, rn.x_slot, x.data()))?
     check_status(Native.forward(rn.handle, rn.fwd_prefix))?
-    read_slot_tensor_with_elems(rn.handle, rn.y_slot, rn.shape, rn.numel)?
+    read_slot_tensor(rn.handle, rn.y_slot, rn.shape)?
 }
 
 priv fn replicated_norm_forward_into(
@@ -137,61 +96,23 @@ priv fn replicated_norm_forward_into(
     tp_broadcast_from_slot_d2d(rn.handle, rn.y_slot, dst_handles, dst_slot, rn.numel)?
 }
 
-priv fn replicated_norm_backward_from_slot(
+// Runs the norm's backward pass for the gradient already staged in `dy_slot`.
+priv fn replicated_norm_backward(
     rn: ReplicatedDeviceNorm,
-    src_handle: u64,
-    src_slot: u64,
 ) -> (heme.Tensor, heme.Tensor, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
-    copy_slot_d2d_or_fallback(rn.handle, rn.dy_slot, src_handle, src_slot, rn.numel)?
     check_status(Native.forward(rn.handle, rn.plan_count))?
-    let dx = read_slot_tensor_with_elems(rn.handle, rn.dx_slot, rn.shape, rn.numel)?
-    let dscale = read_slot_tensor_with_elems(rn.handle, rn.dscale_slot, [rn.dim], rn.dim)?
-    let dbias: Option<heme.Tensor> = if rn.dbias_slot is .Some(dbs) {
-        .Some(read_slot_tensor_with_elems(rn.handle, dbs, [rn.dim], rn.dim)?)
-    } else {
-        .None
-    }
-    (move dx, move dscale, move dbias)
-}
-
-priv fn replicated_norm_backward_host(
-    rn: ReplicatedDeviceNorm,
-    dy: heme.Tensor,
-) -> (heme.Tensor, heme.Tensor, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
-    check_status(Native.write(rn.handle, rn.dy_slot, dy.data()))?
-    check_status(Native.forward(rn.handle, rn.plan_count))?
-    let dx = read_slot_tensor_with_elems(rn.handle, rn.dx_slot, rn.shape, rn.numel)?
-    let dscale = read_slot_tensor_with_elems(rn.handle, rn.dscale_slot, [rn.dim], rn.dim)?
-    let dbias: Option<heme.Tensor> = if rn.dbias_slot is .Some(dbs) {
-        .Some(read_slot_tensor_with_elems(rn.handle, dbs, [rn.dim], rn.dim)?)
-    } else {
-        .None
-    }
-    (move dx, move dscale, move dbias)
+    read_norm_grads(rn.handle, rn.shape, rn.dx_slot, rn.dscale_slot, rn.dbias_slot)?
 }
 
 priv fn replicated_norm_set_params(
     rn: ReplicatedDeviceNorm,
     scale: [f32],
-    bias: Option<[f32]>,
+    bias: Option<Vec<f32>>,
 ) needs { Native } fails { Error } {
     check_status(Native.write(rn.handle, rn.scale_slot, scale))?
     if rn.bias_slot is .Some(bs) && bias is .Some(b) {
         check_status(Native.write(rn.handle, bs, b))?
     }
-}
-
-priv fn replicated_norm_read_scale(
-    rn: ReplicatedDeviceNorm,
-) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    read_slot_tensor(rn.handle, rn.scale_slot, [rn.dim])?
-}
-
-priv fn replicated_norm_read_bias(
-    rn: ReplicatedDeviceNorm,
-) -> Option<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    let .Some(bs) = rn.bias_slot else { return .None }
-    .Some(read_slot_tensor(rn.handle, bs, [rn.dim])?)
 }
 
 priv linear enum TpPreNorm {
@@ -265,20 +186,46 @@ priv fn tp_prenorm_read_params(
     match pn {
         .None => (.None, .None)
         .SequenceParallel(sp) => (.Some(sp.read_scale()?), sp.read_bias()?)
-        .Replicated(rn) => (.Some(replicated_norm_read_scale(rn)?), replicated_norm_read_bias(rn)?)
+        .Replicated(rn) => (
+            .Some(read_slot_tensor(rn.handle, rn.scale_slot, [rn.dim])?),
+            read_opt_slot_tensor(rn.handle, rn.bias_slot, [rn.dim])?,
+        )
     }
 }
 
 priv fn tp_prenorm_set_params(
     pn: TpPreNorm,
     scale: [f32],
-    bias: Option<[f32]>,
+    bias: Option<Vec<f32>>,
 ) needs { Native } fails { Error } {
     match pn {
         .None => {}
         .SequenceParallel(sp) => sp_set_params(sp, scale, bias)?
         .Replicated(rn) => replicated_norm_set_params(rn, scale, bias)?
     }
+}
+
+// Sums the ranks' partial input gradients of a block and takes them back through its pre-norm.
+// Returns the gradient of the block's input and of the norm's scale and bias.
+priv fn tp_prenorm_backward_from(
+    pn: TpPreNorm,
+    handles: [u64],
+    pg_opt: Option<ProcessGroup>,
+    dx_partial_slot: u64,
+    shape: [u64],
+) -> (heme.Tensor, Option<heme.Tensor>, Option<heme.Tensor>) needs { Native } fails { Error, heme.Error } {
+    if pn is .SequenceParallel(sp) {
+        let (dx, dscale, dbias) = sp_backward_from_device_slots(sp, handles, dx_partial_slot)?
+        return (move dx, .Some(move dscale), move dbias)
+    }
+    let elems = heme.elements(shape)?
+    tp_allreduce_slot(handles, pg_opt, dx_partial_slot, elems, .Sum)?
+    if pn is .Replicated(rn) {
+        copy_slot_d2d_or_fallback(rn.handle, rn.dy_slot, handles[0], dx_partial_slot, rn.numel)?
+        let (dx, dscale, dbias) = replicated_norm_backward(rn)?
+        return (move dx, .Some(move dscale), move dbias)
+    }
+    (read_slot_tensor(handles[0], dx_partial_slot, shape)?, .None, .None)
 }
 
 // --- TensorParallelAttention (QKV Column-Parallel + O Row-Parallel with GQA & RoPE) ---
@@ -395,14 +342,12 @@ priv fn tp_attn_open_core(
     norm_bias: Option<heme.Tensor>,
     path: str,
     devices: [i32],
-    world: u64,
-    ranked_self: Option<u64>,
+    span: RankSpan,
     move pg_opt: Option<ProcessGroup>,
     options: SessionOptions,
 ) -> TensorParallelAttention needs { Native } fails { Error, heme.Error } {
-    errdefer {
-        if move pg_opt is .Some(group) { ProcessGroup.close(move group) }
-    }
+    errdefer close_group(move pg_opt)
+    let world = span.world
     tp_attn_validate_config(config, world)?
 
     let dim = config.dim
@@ -421,7 +366,7 @@ priv fn tp_attn_open_core(
         fail heme.Error.IncompatibleShapes
     }
     if bo is .Some(b) && !b.shape().eq([dim]) { fail heme.Error.IncompatibleShapes }
-    if ranked_self.is_some() && config.norm.is_some() && config.use_sequence_parallel {
+    if span.ranked_self.is_some() && config.norm.is_some() && config.use_sequence_parallel {
         fail heme.Error.InvalidHyperparameter
     }
 
@@ -431,10 +376,9 @@ priv fn tp_attn_open_core(
     )?
     errdefer tp_prenorm_close(move pre_norm)
 
-    let wq_shards = wq.chunk(1, world)?
-    let wk_shards = wk.chunk(1, world)?
-    let wv_shards = wv.chunk(1, world)?
-    let wo_shards = wo.chunk(0, world)?
+    let shards: [Vec<heme.Tensor>; 4] = [
+        wq.chunk(1, world)?, wk.chunk(1, world)?, wv.chunk(1, world)?, wo.chunk(0, world)?,
+    ]
 
     // Build per-rank QKV -> RoPE -> GQA repeat_interleave -> SDPA -> O row-parallel graph.
     let g = heme.Graph.new()
@@ -484,38 +428,12 @@ priv fn tp_attn_open_core(
     let ctx_3d = g.reshape(
         g.permute(ctx_4d, [0, 2, 1, 3])?, [config.batch, config.seq_len, local_q_dim],
     )?
-    let y_partial_raw = g.matmul(ctx_3d, wo_node)?
-    let y_partial_sink = tp_make_sink_copy(mut g, y_partial_raw)?
-
-    let dy_node = g.input(heme.Tensor.zeros([config.batch, config.seq_len, dim])?)
-    let vjp = g.vjp(y_partial_raw, dy_node)?
-    let dx_partial = ensure_sink(mut g, vjp.get(x_node)?)?
-    let dwq_node = ensure_sink(mut g, vjp.get(wq_node)?)?
-    let dwk_node = ensure_sink(mut g, vjp.get(wk_node)?)?
-    let dwv_node = ensure_sink(mut g, vjp.get(wv_node)?)?
-    let dwo_node = ensure_sink(mut g, vjp.get(wo_node)?)?
-
-    let plan = compile_plan(g, options)?
-    let handles = open_replicas(g, plan, path, devices, options)?
+    let y_partial = g.matmul(ctx_3d, wo_node)?
+    let ShardedReplicas { handles, plan, fwd_prefix, y_slot, dy_slot, in_slots, grad_slots, .. } = open_sharded_replicas(
+        mut g, y_partial, [config.batch, config.seq_len, dim],
+        [x_node, wq_node, wk_node, wv_node, wo_node], shards, path, devices, span.ranked_self, options,
+    )?
     errdefer close_handles(handles)
-
-    let wq_slot = slot(plan, wq_node)
-    let wk_slot = slot(plan, wk_node)
-    let wv_slot = slot(plan, wv_node)
-    let wo_slot = slot(plan, wo_node)
-    if ranked_self is .Some(my_rank) {
-        check_status(Native.write(handles[0], wq_slot, wq_shards[my_rank].data()))?
-        check_status(Native.write(handles[0], wk_slot, wk_shards[my_rank].data()))?
-        check_status(Native.write(handles[0], wv_slot, wv_shards[my_rank].data()))?
-        check_status(Native.write(handles[0], wo_slot, wo_shards[my_rank].data()))?
-    } else {
-        for r in 0..world {
-            check_status(Native.write(handles[r], wq_slot, wq_shards[r].data()))?
-            check_status(Native.write(handles[r], wk_slot, wk_shards[r].data()))?
-            check_status(Native.write(handles[r], wv_slot, wv_shards[r].data()))?
-            check_status(Native.write(handles[r], wo_slot, wo_shards[r].data()))?
-        }
-    }
 
     let bo_host: Option<Vec<f32>> = if bo is .Some(b) { .Some(b.data().to_vec()) } else { .None }
     let out_elems = heme.elements([config.batch, config.seq_len, dim])?
@@ -526,7 +444,7 @@ priv fn tp_attn_open_core(
         pre_norm,
         devices: devices.to_vec(),
         world,
-        ranked_self,
+        ranked_self: span.ranked_self,
         cfg: config,
         head_dim,
         local_q_heads,
@@ -535,20 +453,20 @@ priv fn tp_attn_open_core(
         local_kv_dim,
         out_elems,
         bo_host,
-        fwd_prefix: plan_lookup(plan, y_partial_sink)?.prefix,
+        fwd_prefix,
         plan_count: plan.count,
-        x_slot: slot(plan, x_node),
-        wq_slot,
-        wk_slot,
-        wv_slot,
-        wo_slot,
-        y_partial_slot: slot(plan, y_partial_sink),
-        dy_slot: slot(plan, dy_node),
-        dx_partial_slot: slot(plan, dx_partial),
-        dwq_slot: slot(plan, dwq_node),
-        dwk_slot: slot(plan, dwk_node),
-        dwv_slot: slot(plan, dwv_node),
-        dwo_slot: slot(plan, dwo_node),
+        x_slot: in_slots[0],
+        wq_slot: in_slots[1],
+        wk_slot: in_slots[2],
+        wv_slot: in_slots[3],
+        wo_slot: in_slots[4],
+        y_partial_slot: y_slot,
+        dy_slot,
+        dx_partial_slot: grad_slots[0],
+        dwq_slot: grad_slots[1],
+        dwk_slot: grad_slots[2],
+        dwv_slot: grad_slots[3],
+        dwo_slot: grad_slots[4],
     }
 }
 
@@ -569,7 +487,7 @@ pub fn TensorParallelAttention.open(
     validate_devices(devices)?
     tp_attn_open_core(
         config, wq, wk, wv, wo, bo, norm_scale, norm_bias,
-        path, devices, devices.len(), .None, .None, options,
+        path, devices, local_span(devices), .None, options,
     )?
 }
 
@@ -586,13 +504,12 @@ pub fn TensorParallelAttention.open_with_pg(
     move pg: ProcessGroup,
     options: SessionOptions,
 ) -> TensorParallelAttention needs { Native } fails { Error, heme.Error } {
-    let path = pg.backend_path().clone()
-    let devices: Vec<i32> = if !pg.is_local() { [pg.device()] } else { pg.devices().to_vec() }
-    let world = pg.world_size().to_u64()
-    let ranked_self: Option<u64> = if !pg.is_local() { .Some(pg.rank().to_u64()) } else { .None }
+    let path = pg.backend_path()
+    let devices = pg.devices().to_vec()
+    let span = group_span(pg)
     tp_attn_open_core(
         config, wq, wk, wv, wo, bo, norm_scale, norm_bias,
-        path, devices, world, ranked_self, .Some(move pg), options,
+        path, devices, span, .Some(move pg), options,
     )?
 }
 
@@ -601,7 +518,7 @@ pub fn TensorParallelAttention.close(move layer: TensorParallelAttention) needs 
     let TensorParallelAttention { pg, handles, pre_norm, .. } = layer
     tp_prenorm_close(move pre_norm)
     close_handles(handles)
-    if move pg is .Some(group) { ProcessGroup.close(move group) }
+    close_group(move pg)
 }
 
 /// Returns the tensor-parallel world size (`W`).
@@ -628,35 +545,22 @@ priv fn tp_attn_finalize_output(
     x: heme.Tensor,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
     let out = read_slot_vec(layer.handles[0], layer.y_partial_slot, layer.out_elems)?
-    let dim = layer.cfg.dim
-    if layer.bo_host is .Some(bo) {
-        let rows = layer.cfg.batch * layer.cfg.seq_len
-        for r in 0..rows {
-            let base = r * dim
-            for c in 0..dim { out[base + c] += bo[c] }
-        }
-    }
-    if layer.cfg.residual {
-        let xd = x.data()
-        for i in 0..out.len() { out[i] += xd[i] }
-    }
-    heme.Tensor.from_vec([layer.cfg.batch, layer.cfg.seq_len, dim], move out)?
+    if layer.bo_host is .Some(bo) { add_to_rows(mut out.view_of_mut(), bo) }
+    if layer.cfg.residual { add_to_rows(mut out.view_of_mut(), x.data()) }
+    heme.Tensor.from_vec([layer.cfg.batch, layer.cfg.seq_len, layer.cfg.dim], move out)?
 }
 
 priv fn tp_attn_forward_core(
     layer: TensorParallelAttention,
     x: heme.Tensor,
-) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    run_fwd: ([u64], u64) -> () fails E,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error, E } {
     if !x.shape().eq([layer.cfg.batch, layer.cfg.seq_len, layer.cfg.dim]) {
         fail heme.Error.IncompatibleShapes
     }
     tp_prenorm_forward_into(layer.pre_norm, x, layer.handles, layer.x_slot)?
-    for h in layer.handles {
-        check_status(Native.forward(h, layer.fwd_prefix))?
-    }
-    let slots: [u64; 1] = [layer.y_partial_slot]
-    let elems: [u64; 1] = [layer.out_elems]
-    tp_allreduce_slots(layer.handles, layer.pg, slots, elems, .Sum)?
+    run_fwd(layer.handles, layer.fwd_prefix)?
+    tp_allreduce_slot(layer.handles, layer.pg, layer.y_partial_slot, layer.out_elems, .Sum)?
     tp_attn_finalize_output(layer, x)?
 }
 
@@ -665,7 +569,7 @@ pub fn TensorParallelAttention.forward(
     mut layer: TensorParallelAttention,
     x: heme.Tensor,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    tp_attn_forward_core(layer, x)?
+    tp_attn_forward_core(layer, x) { handles, prefix => run_handles_forward(handles, prefix)? }?
 }
 
 /// Runs distributed tensor-parallel attention forward concurrently across local ranks via `std.tasks.Tasks`.
@@ -673,118 +577,44 @@ pub fn TensorParallelAttention.forward_parallel(
     mut layer: TensorParallelAttention,
     x: heme.Tensor,
 ) -> heme.Tensor needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    if !x.shape().eq([layer.cfg.batch, layer.cfg.seq_len, layer.cfg.dim]) {
-        fail heme.Error.IncompatibleShapes
-    }
-    tp_prenorm_forward_into(layer.pre_norm, x, layer.handles, layer.x_slot)?
-    tp_run_handles_forward_par(layer.handles, layer.fwd_prefix)?
-    let slots: [u64; 1] = [layer.y_partial_slot]
-    let elems: [u64; 1] = [layer.out_elems]
-    tp_allreduce_slots(layer.handles, layer.pg, slots, elems, .Sum)?
-    tp_attn_finalize_output(layer, x)?
+    tp_attn_forward_core(layer, x) { handles, prefix => tp_run_handles_forward_par(handles, prefix)? }?
 }
 
+// The parts of `(Wq, Wk, Wv, Wo)`, or of their gradients, on each rank.
+priv fn tp_attn_parts(layer: TensorParallelAttention, slots: [u64]) -> [ShardPart; 4] {
+    let dim = layer.cfg.dim
+    [
+        matrix_part(slots[0], dim, layer.local_q_dim, 1),
+        matrix_part(slots[1], dim, layer.local_kv_dim, 1),
+        matrix_part(slots[2], dim, layer.local_kv_dim, 1),
+        matrix_part(slots[3], layer.local_q_dim, dim, 0),
+    ]
+}
+
+// Gradients of one block. `parts` holds what `read_parts` read from its sharded weights.
+priv struct TpBlockGrads {
+    priv dx: heme.Tensor
+    priv parts: Vec<Vec<f32>>
+    priv d_norm_scale: Option<heme.Tensor>
+    priv d_norm_bias: Option<heme.Tensor>
+}
+
+// Backward pass that reuses the inputs staged by the last forward pass.
 priv fn tp_attn_backward_from_cached(
     layer: TensorParallelAttention,
     dy: heme.Tensor,
-    run_par: bool,
-) -> (
-    heme.Tensor,
-    Vec<Vec<f32>>,
-    Vec<Vec<f32>>,
-    Vec<Vec<f32>>,
-    Vec<Vec<f32>>,
-    Option<Vec<f32>>,
-    Option<heme.Tensor>,
-    Option<heme.Tensor>,
-) needs { Native } fails { Error, heme.Error } {
-    let _ = run_par
-    let n_local = layer.handles.len()
+    parts: [ShardPart],
+    run_fwd: ([u64], u64) -> () fails E,
+) -> TpBlockGrads needs { Native } fails { Error, heme.Error, E } {
     broadcast_to_handles(layer.handles, layer.dy_slot, dy.data())?
-    for h in layer.handles {
-        check_status(Native.forward(h, layer.plan_count))?
-    }
-    tp_attn_collect_bwd_results(layer, dy, n_local)?
-}
-
-priv fn tp_attn_collect_bwd_results(
-    layer: TensorParallelAttention,
-    dy: heme.Tensor,
-    n_local: u64,
-) -> (
-    heme.Tensor,
-    Vec<Vec<f32>>,
-    Vec<Vec<f32>>,
-    Vec<Vec<f32>>,
-    Vec<Vec<f32>>,
-    Option<Vec<f32>>,
-    Option<heme.Tensor>,
-    Option<heme.Tensor>,
-) needs { Native } fails { Error, heme.Error } {
-    let dim = layer.cfg.dim
-    let q_elems = dim * layer.local_q_dim
-    let kv_elems = dim * layer.local_kv_dim
-    let o_elems = layer.local_q_dim * dim
-
-    let dwq_s: Vec<Vec<f32>> = Vec.with_capacity(n_local)
-    let dwk_s: Vec<Vec<f32>> = Vec.with_capacity(n_local)
-    let dwv_s: Vec<Vec<f32>> = Vec.with_capacity(n_local)
-    let dwo_s: Vec<Vec<f32>> = Vec.with_capacity(n_local)
-    for h in layer.handles {
-        dwq_s.push(read_slot_vec(h, layer.dwq_slot, q_elems)?)
-        dwk_s.push(read_slot_vec(h, layer.dwk_slot, kv_elems)?)
-        dwv_s.push(read_slot_vec(h, layer.dwv_slot, kv_elems)?)
-        dwo_s.push(read_slot_vec(h, layer.dwo_slot, o_elems)?)
-    }
-
-    let dbo: Option<Vec<f32>> = if layer.bo_host.is_some() {
-        let rows = layer.cfg.batch * layer.cfg.seq_len
-        let acc = Vec.filled(dim, 0.0f64)
-        let dyd = dy.data()
-        for r in 0..rows {
-            let base = r * dim
-            for c in 0..dim { acc[c] += dyd[base + c].to_f64() }
-        }
-        .Some(Vec.from_fn(dim) { c => acc[c].to_f32() })
-    } else {
-        .None
-    }
-
-    let d_norm_scale: Option<heme.Tensor> = .None
-    let d_norm_bias: Option<heme.Tensor> = .None
-    let dx_branch: heme.Tensor = match layer.pre_norm {
-        .None => {
-            let dx_slots: [u64; 1] = [layer.dx_partial_slot]
-            let dx_elems: [u64; 1] = [layer.out_elems]
-            tp_allreduce_slots(layer.handles, layer.pg, dx_slots, dx_elems, .Sum)?
-            read_slot_tensor_with_elems(
-                layer.handles[0], layer.dx_partial_slot,
-                [layer.cfg.batch, layer.cfg.seq_len, dim], layer.out_elems,
-            )?
-        }
-        .SequenceParallel(sp) => {
-            let (dx_n, dsc, dnb) = sp_backward_from_device_slots(
-                sp, layer.handles, layer.dx_partial_slot,
-            )?
-            d_norm_scale = .Some(move dsc)
-            d_norm_bias = move dnb
-            move dx_n
-        }
-        .Replicated(rn) => {
-            let dx_slots: [u64; 1] = [layer.dx_partial_slot]
-            let dx_elems: [u64; 1] = [layer.out_elems]
-            tp_allreduce_slots(layer.handles, layer.pg, dx_slots, dx_elems, .Sum)?
-            let (dx_n, dsc, dnb) = replicated_norm_backward_from_slot(
-                rn, layer.handles[0], layer.dx_partial_slot,
-            )?
-            d_norm_scale = .Some(move dsc)
-            d_norm_bias = move dnb
-            move dx_n
-        }
-    }
-
+    run_fwd(layer.handles, layer.plan_count)?
+    let values = read_parts(layer.handles, parts)?
+    let (dx_branch, d_norm_scale, d_norm_bias) = tp_prenorm_backward_from(
+        layer.pre_norm, layer.handles, layer.pg, layer.dx_partial_slot,
+        [layer.cfg.batch, layer.cfg.seq_len, layer.cfg.dim],
+    )?
     let dx = if layer.cfg.residual { dx_branch.add(dy)? } else { move dx_branch }
-    (move dx, move dwq_s, move dwk_s, move dwv_s, move dwo_s, move dbo, move d_norm_scale, move d_norm_bias)
+    TpBlockGrads { dx, parts: values, d_norm_scale, d_norm_bias }
 }
 
 /// Runs forward + backward on `TensorParallelAttention`, returning exact full-shape gradients
@@ -796,58 +626,49 @@ pub fn TensorParallelAttention.backward(
 ) -> TpAttentionGradients needs { Native } fails { Error, heme.Error } {
     let expected: [u64; 3] = [layer.cfg.batch, layer.cfg.seq_len, layer.cfg.dim]
     if !x.shape().eq(expected) || !dy.shape().eq(expected) { fail heme.Error.IncompatibleShapes }
-    let _ = tp_attn_forward_core(layer, x)?
-    let (dx, dwq_s, dwk_s, dwv_s, dwo_s, dbo_v, d_norm_scale, d_norm_bias) =
-        tp_attn_backward_from_cached(layer, dy, false)?
-
+    let _ = layer.forward(x)?
+    let shards = tp_attn_parts(layer, [layer.dwq_slot, layer.dwk_slot, layer.dwv_slot, layer.dwo_slot])
+    let TpBlockGrads { dx, parts, d_norm_scale, d_norm_bias } =
+        tp_attn_backward_from_cached(layer, dy, shards) { handles, prefix => run_handles_forward(handles, prefix)? }?
     let dim = layer.cfg.dim
-    let q_sh: [u64; 2] = [dim, layer.local_q_dim]
-    let kv_sh: [u64; 2] = [dim, layer.local_kv_dim]
-    let o_sh: [u64; 2] = [layer.local_q_dim, dim]
-    let dwq_t: Vec<heme.Tensor> = [heme.Tensor.from_vec(q_sh, v.clone())? for v in dwq_s]
-    let dwk_t: Vec<heme.Tensor> = [heme.Tensor.from_vec(kv_sh, v.clone())? for v in dwk_s]
-    let dwv_t: Vec<heme.Tensor> = [heme.Tensor.from_vec(kv_sh, v.clone())? for v in dwv_s]
-    let dwo_t: Vec<heme.Tensor> = [heme.Tensor.from_vec(o_sh, v.clone())? for v in dwo_s]
-
-    let dwq = if layer.ranked_self.is_some() { dwq_t[0].clone() } else { heme.Tensor.concat(dwq_t, 1)? }
-    let dwk = if layer.ranked_self.is_some() { dwk_t[0].clone() } else { heme.Tensor.concat(dwk_t, 1)? }
-    let dwv = if layer.ranked_self.is_some() { dwv_t[0].clone() } else { heme.Tensor.concat(dwv_t, 1)? }
-    let dwo = if layer.ranked_self.is_some() { dwo_t[0].clone() } else { heme.Tensor.concat(dwo_t, 0)? }
-    let dbo: Option<heme.Tensor> = if dbo_v is .Some(b) {
-        .Some(heme.Tensor.from_vec([dim], b.clone())?)
+    let dbo: Option<heme.Tensor> = if layer.bo_host.is_some() {
+        .Some(heme.Tensor.from_vec([dim], column_sums(dy.data(), dim))?)
     } else {
         .None
     }
-    TpAttentionGradients { dx, dwq, dwk, dwv, dwo, dbo, d_norm_scale, d_norm_bias }
+    TpAttentionGradients {
+        dx,
+        dwq: join_part(layer.ranked_self, shards, mut parts.view_of_mut(), 0)?,
+        dwk: join_part(layer.ranked_self, shards, mut parts.view_of_mut(), 1)?,
+        dwv: join_part(layer.ranked_self, shards, mut parts.view_of_mut(), 2)?,
+        dwo: join_part(layer.ranked_self, shards, mut parts.view_of_mut(), 3)?,
+        dbo,
+        d_norm_scale,
+        d_norm_bias,
+    }
 }
 
 /// Gathers sharded Q, K, V, O weights across all local devices (or local rank shards in multi-node mode).
 pub fn TensorParallelAttention.reconstruct_weights(
     layer: TensorParallelAttention,
 ) -> TpAttentionWeights needs { Native } fails { Error, heme.Error } {
-    let dim = layer.cfg.dim
-    let n_local = layer.handles.len()
-    let wq_s: Vec<heme.Tensor> = Vec.with_capacity(n_local)
-    let wk_s: Vec<heme.Tensor> = Vec.with_capacity(n_local)
-    let wv_s: Vec<heme.Tensor> = Vec.with_capacity(n_local)
-    let wo_s: Vec<heme.Tensor> = Vec.with_capacity(n_local)
-    for h in layer.handles {
-        wq_s.push(read_slot_tensor(h, layer.wq_slot, [dim, layer.local_q_dim])?)
-        wk_s.push(read_slot_tensor(h, layer.wk_slot, [dim, layer.local_kv_dim])?)
-        wv_s.push(read_slot_tensor(h, layer.wv_slot, [dim, layer.local_kv_dim])?)
-        wo_s.push(read_slot_tensor(h, layer.wo_slot, [layer.local_q_dim, dim])?)
-    }
-    let wq = if layer.ranked_self.is_some() { wq_s[0].clone() } else { heme.Tensor.concat(wq_s, 1)? }
-    let wk = if layer.ranked_self.is_some() { wk_s[0].clone() } else { heme.Tensor.concat(wk_s, 1)? }
-    let wv = if layer.ranked_self.is_some() { wv_s[0].clone() } else { heme.Tensor.concat(wv_s, 1)? }
-    let wo = if layer.ranked_self.is_some() { wo_s[0].clone() } else { heme.Tensor.concat(wo_s, 0)? }
+    let shards = tp_attn_parts(layer, [layer.wq_slot, layer.wk_slot, layer.wv_slot, layer.wo_slot])
+    let parts = read_part_tensors(layer.handles, shards)?
     let bo: Option<heme.Tensor> = if layer.bo_host is .Some(b) {
-        .Some(heme.Tensor.from_vec([dim], b.clone())?)
+        .Some(heme.Tensor.from_vec([layer.cfg.dim], b.clone())?)
     } else {
         .None
     }
     let (norm_scale, norm_bias) = tp_prenorm_read_params(layer.pre_norm)?
-    TpAttentionWeights { wq, wk, wv, wo, bo, norm_scale, norm_bias }
+    TpAttentionWeights {
+        wq: join_shards(layer.ranked_self, parts[0], 1)?,
+        wk: join_shards(layer.ranked_self, parts[1], 1)?,
+        wv: join_shards(layer.ranked_self, parts[2], 1)?,
+        wo: join_shards(layer.ranked_self, parts[3], 0)?,
+        bo,
+        norm_scale,
+        norm_bias,
+    }
 }
 
 // --- VocabParallelEmbedding ---
@@ -880,20 +701,32 @@ pub linear struct VocabParallelEmbedding {
     priv dw_slot: u64
 }
 
+// Tells a rank which token ids `[start, end)` it owns.
+priv fn write_vocab_range(
+    handle: u64,
+    start_slot: u64,
+    end_slot: u64,
+    rank: u64,
+    local_vocab: u64,
+) needs { Native } fails { Error } {
+    let start: [f32; 1] = [(rank * local_vocab).to_f32()]
+    let end: [f32; 1] = [((rank + 1) * local_vocab).to_f32()]
+    check_status(Native.write(handle, start_slot, start))?
+    check_status(Native.write(handle, end_slot, end))?
+}
+
 priv fn vocab_emb_open_core(
     batch: u64,
     seq_len: u64,
     weight: heme.Tensor,
     path: str,
     devices: [i32],
-    world: u64,
-    ranked_self: Option<u64>,
+    span: RankSpan,
     move pg_opt: Option<ProcessGroup>,
     options: SessionOptions,
 ) -> VocabParallelEmbedding needs { Native } fails { Error, heme.Error } {
-    errdefer {
-        if move pg_opt is .Some(group) { ProcessGroup.close(move group) }
-    }
+    errdefer close_group(move pg_opt)
+    let world = span.world
     if batch == 0 || seq_len == 0 || weight.rank() != 2 { fail heme.Error.IncompatibleShapes }
     let vocab_size = weight.shape()[0]
     let dim = weight.shape()[1]
@@ -902,7 +735,7 @@ priv fn vocab_emb_open_core(
     }
     let local_vocab = vocab_size / world
     let num_tokens = batch * seq_len
-    let w_shards = weight.chunk(0, world)?
+    let shards: [Vec<heme.Tensor>; 1] = [weight.chunk(0, world)?]
 
     let g = heme.Graph.new()
     let ids_node = g.input(heme.Tensor.zeros([num_tokens])?)
@@ -917,34 +750,15 @@ priv fn vocab_emb_open_core(
     let safe_idx = g.clamp(shifted, 0.0, (local_vocab - 1).to_f32())?
     let raw_emb = g.index_select(w_node, safe_idx, 0)?
     let mask_col = g.reshape(in_range, [num_tokens, 1])?
-    let y_partial_raw = g.mul(raw_emb, mask_col)?
-    let y_partial_sink = tp_make_sink_copy(mut g, y_partial_raw)?
-
-    let dy_node = g.input(heme.Tensor.zeros([num_tokens, dim])?)
-    let vjp = g.vjp(y_partial_raw, dy_node)?
-    let dw_node = ensure_sink(mut g, vjp.get(w_node)?)?
-
-    let plan = compile_plan(g, options)?
-    let handles = open_replicas(g, plan, path, devices, options)?
+    let y_partial = g.mul(raw_emb, mask_col)?
+    let ShardedReplicas { handles, plan, fwd_prefix, y_slot, dy_slot, in_slots, grad_slots, .. } = open_sharded_replicas(
+        mut g, y_partial, [num_tokens, dim], [w_node], [], path, devices, span.ranked_self, options,
+    )?
     errdefer close_handles(handles)
-
-    let v_start_slot = slot(plan, v_start_node)
-    let v_end_slot = slot(plan, v_end_node)
-    let w_slot = slot(plan, w_node)
-    if ranked_self is .Some(my_rank) {
-        let lo_val: [f32; 1] = [(my_rank * local_vocab).to_f32()]
-        let hi_val: [f32; 1] = [((my_rank + 1) * local_vocab).to_f32()]
-        check_status(Native.write(handles[0], v_start_slot, lo_val))?
-        check_status(Native.write(handles[0], v_end_slot, hi_val))?
-        check_status(Native.write(handles[0], w_slot, w_shards[my_rank].data()))?
-    } else {
-        for r in 0..world {
-            let lo_val: [f32; 1] = [(r * local_vocab).to_f32()]
-            let hi_val: [f32; 1] = [((r + 1) * local_vocab).to_f32()]
-            check_status(Native.write(handles[r], v_start_slot, lo_val))?
-            check_status(Native.write(handles[r], v_end_slot, hi_val))?
-            check_status(Native.write(handles[r], w_slot, w_shards[r].data()))?
-        }
+    for i in 0..handles.len() {
+        let rank = span.ranked_self ?? i
+        write_vocab_range(handles[i], slot(plan, v_start_node), slot(plan, v_end_node), rank, local_vocab)?
+        write_rank_shards(handles[i], in_slots, shards, rank)?
     }
 
     VocabParallelEmbedding {
@@ -952,7 +766,7 @@ priv fn vocab_emb_open_core(
         handles,
         devices: devices.to_vec(),
         world,
-        ranked_self,
+        ranked_self: span.ranked_self,
         batch,
         seq_len,
         num_tokens,
@@ -960,13 +774,13 @@ priv fn vocab_emb_open_core(
         local_vocab,
         dim,
         out_elems: num_tokens * dim,
-        fwd_prefix: plan_lookup(plan, y_partial_sink)?.prefix,
+        fwd_prefix,
         plan_count: plan.count,
         ids_slot: slot(plan, ids_node),
-        w_slot,
-        y_partial_slot: slot(plan, y_partial_sink),
-        dy_slot: slot(plan, dy_node),
-        dw_slot: slot(plan, dw_node),
+        w_slot: in_slots[0],
+        y_partial_slot: y_slot,
+        dy_slot,
+        dw_slot: grad_slots[0],
     }
 }
 
@@ -980,7 +794,7 @@ pub fn VocabParallelEmbedding.open(
     options: SessionOptions,
 ) -> VocabParallelEmbedding needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
-    vocab_emb_open_core(batch, seq_len, weight, path, devices, devices.len(), .None, .None, options)?
+    vocab_emb_open_core(batch, seq_len, weight, path, devices, local_span(devices), .None, options)?
 }
 
 /// Opens a `VocabParallelEmbedding` backed by a local or ranked multi-node `ProcessGroup`.
@@ -991,18 +805,17 @@ pub fn VocabParallelEmbedding.open_with_pg(
     move pg: ProcessGroup,
     options: SessionOptions,
 ) -> VocabParallelEmbedding needs { Native } fails { Error, heme.Error } {
-    let path = pg.backend_path().clone()
-    let devices: Vec<i32> = if !pg.is_local() { [pg.device()] } else { pg.devices().to_vec() }
-    let world = pg.world_size().to_u64()
-    let ranked_self: Option<u64> = if !pg.is_local() { .Some(pg.rank().to_u64()) } else { .None }
-    vocab_emb_open_core(batch, seq_len, weight, path, devices, world, ranked_self, .Some(move pg), options)?
+    let path = pg.backend_path()
+    let devices = pg.devices().to_vec()
+    let span = group_span(pg)
+    vocab_emb_open_core(batch, seq_len, weight, path, devices, span, .Some(move pg), options)?
 }
 
 /// Consumes `emb` and releases all device handles and any owned `ProcessGroup`.
 pub fn VocabParallelEmbedding.close(move emb: VocabParallelEmbedding) needs { Native } {
     let VocabParallelEmbedding { pg, handles, .. } = emb
     close_handles(handles)
-    if move pg is .Some(group) { ProcessGroup.close(move group) }
+    close_group(move pg)
 }
 
 /// Returns the tensor-parallel world size (`W`).
@@ -1031,18 +844,13 @@ priv fn tp_validate_token_ids(
 priv fn vocab_emb_forward_core(
     emb: VocabParallelEmbedding,
     token_ids: [u64],
-) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
+    run_fwd: ([u64], u64) -> () fails E,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error, E } {
     let ids_f32 = tp_validate_token_ids(token_ids, emb.num_tokens, emb.vocab_size)?
     broadcast_to_handles(emb.handles, emb.ids_slot, ids_f32)?
-    for h in emb.handles {
-        check_status(Native.forward(h, emb.fwd_prefix))?
-    }
-    let slots: [u64; 1] = [emb.y_partial_slot]
-    let elems: [u64; 1] = [emb.out_elems]
-    tp_allreduce_slots(emb.handles, emb.pg, slots, elems, .Sum)?
-    read_slot_tensor_with_elems(
-        emb.handles[0], emb.y_partial_slot, [emb.batch, emb.seq_len, emb.dim], emb.out_elems,
-    )?
+    run_fwd(emb.handles, emb.fwd_prefix)?
+    tp_allreduce_slot(emb.handles, emb.pg, emb.y_partial_slot, emb.out_elems, .Sum)?
+    read_slot_tensor(emb.handles[0], emb.y_partial_slot, [emb.batch, emb.seq_len, emb.dim])?
 }
 
 /// Looks up `[batch * seq_len]` token IDs across sharded vocab ranks and returns `[batch, seq_len, dim]`.
@@ -1050,24 +858,20 @@ pub fn VocabParallelEmbedding.forward(
     mut emb: VocabParallelEmbedding,
     token_ids: [u64],
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    vocab_emb_forward_core(emb, token_ids)?
+    vocab_emb_forward_core(emb, token_ids) { handles, prefix => run_handles_forward(handles, prefix)? }?
 }
 
 priv fn vocab_emb_backward_shards(
     emb: VocabParallelEmbedding,
     dy: heme.Tensor,
-) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+    run_fwd: ([u64], u64) -> () fails E,
+) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error, E } {
     if !dy.shape().eq([emb.batch, emb.seq_len, emb.dim]) { fail heme.Error.IncompatibleShapes }
     broadcast_to_handles(emb.handles, emb.dy_slot, dy.data())?
-    for h in emb.handles {
-        check_status(Native.forward(h, emb.plan_count))?
+    run_fwd(emb.handles, emb.plan_count)?
+    Vec.from_fn(emb.handles.len()) { r =>
+        read_slot_vec(emb.handles[r], emb.dw_slot, emb.local_vocab * emb.dim)?
     }
-    let w_elems = emb.local_vocab * emb.dim
-    let out: Vec<Vec<f32>> = Vec.with_capacity(emb.handles.len())
-    for h in emb.handles {
-        out.push(read_slot_vec(h, emb.dw_slot, w_elems)?)
-    }
-    out
 }
 
 /// Runs embedding forward + backward for `token_ids` and `dy: [batch, seq_len, dim]`, returning
@@ -1077,27 +881,19 @@ pub fn VocabParallelEmbedding.backward(
     token_ids: [u64],
     dy: heme.Tensor,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let _ = vocab_emb_forward_core(emb, token_ids)?
-    let shards = vocab_emb_backward_shards(emb, dy)?
+    let _ = emb.forward(token_ids)?
+    let shards = vocab_emb_backward_shards(emb, dy) { handles, prefix => run_handles_forward(handles, prefix)? }?
     let tensors: Vec<heme.Tensor> = [
-        heme.Tensor.from_vec([emb.local_vocab, emb.dim], v.clone())? for v in shards
+        heme.Tensor.from_vec([emb.local_vocab, emb.dim], move v)? for v in move shards
     ]
-    if emb.ranked_self.is_some() { return tensors[0].clone() }
-    heme.Tensor.concat(tensors, 0)?
+    join_shards(emb.ranked_self, tensors, 0)?
 }
 
 /// Gathers sharded embedding weights into `[vocab_size, dim]` (or local `[V/W, D]` shard in multi-node mode).
 pub fn VocabParallelEmbedding.reconstruct_weight(
     emb: VocabParallelEmbedding,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    if emb.ranked_self.is_some() {
-        return read_slot_tensor(emb.handles[0], emb.w_slot, [emb.local_vocab, emb.dim])?
-    }
-    let shards: Vec<heme.Tensor> = Vec.with_capacity(emb.handles.len())
-    for h in emb.handles {
-        shards.push(read_slot_tensor(h, emb.w_slot, [emb.local_vocab, emb.dim])?)
-    }
-    heme.Tensor.concat(shards, 0)?
+    gather_param(emb.handles, emb.ranked_self, emb.w_slot, [emb.local_vocab, emb.dim], 0)?
 }
 
 // --- VocabParallelLmHead & vocab_parallel_cross_entropy ---
@@ -1259,14 +1055,12 @@ priv fn vocab_lm_head_open_core(
     bias: Option<heme.Tensor>,
     path: str,
     devices: [i32],
-    world: u64,
-    ranked_self: Option<u64>,
+    span: RankSpan,
     move pg_opt: Option<ProcessGroup>,
     options: SessionOptions,
 ) -> VocabParallelLmHead needs { Native } fails { Error, heme.Error } {
-    errdefer {
-        if move pg_opt is .Some(group) { ProcessGroup.close(move group) }
-    }
+    errdefer close_group(move pg_opt)
+    let world = span.world
     if batch == 0 || seq_len == 0 || weight.rank() != 2 { fail heme.Error.IncompatibleShapes }
     let dim = weight.shape()[0]
     let vocab_size = weight.shape()[1]
@@ -1277,25 +1071,24 @@ priv fn vocab_lm_head_open_core(
 
     let num_tokens = batch * seq_len
     let local_vocab = vocab_size / world
-    let w_shards = weight.chunk(1, world)?
-    let b_shards: Vec<heme.Tensor> = if bias is .Some(b) { b.chunk(0, world)? } else { [] }
     let has_bias = bias.is_some()
+    let n_params: u64 = if has_bias { 2 } else { 1 }
+    let shards: [Vec<heme.Tensor>; 2] = [
+        weight.chunk(1, world)?, if bias is .Some(b) { b.chunk(0, world)? } else { [] },
+    ]
 
     let g = heme.Graph.new()
     let x_node = g.input(heme.Tensor.zeros([num_tokens, dim])?)
     let w_node = g.parameter(heme.Tensor.zeros([dim, local_vocab])?)
-    let b_node: Option<heme.Node> = if has_bias {
-        .Some(g.parameter(heme.Tensor.zeros([local_vocab])?))
-    } else {
-        .None
-    }
+    let wrt: [heme.Node; 3] = [x_node, w_node, w_node]
+    if has_bias { wrt[2] = g.parameter(heme.Tensor.zeros([local_vocab])?) }
     let v_start_node = g.input(heme.Tensor.scalar(0.0))
     let v_end_node = g.input(heme.Tensor.scalar(local_vocab.to_f32()))
     let targets_node = g.input(heme.Tensor.zeros([num_tokens])?)
 
     // Phase 1: local logits z_r [N, V/W] and local row max m_local [N, 1].
     let mm = g.matmul(x_node, w_node)?
-    let z_raw = if b_node is .Some(bn) { g.add(mm, bn)? } else { mm }
+    let z_raw = if has_bias { g.add(mm, wrt[2])? } else { mm }
     let z_sink = tp_make_sink_copy(mut g, z_raw)?
     let m_local_sink = tp_make_sink_copy(mut g, g.max_axis(z_raw, 1)?)?
 
@@ -1329,43 +1122,16 @@ priv fn vocab_lm_head_open_core(
 
     // Phase 4: VJP through z_raw w.r.t. dy_logits_in -> dx_partial, dw, db.
     let dy_logits_in = g.input(heme.Tensor.zeros([num_tokens, local_vocab])?)
-    let vjp = g.vjp(z_raw, dy_logits_in)?
-    let dx_partial = ensure_sink(mut g, vjp.get(x_node)?)?
-    let dw_node = ensure_sink(mut g, vjp.get(w_node)?)?
-    let db_node: Option<heme.Node> = if b_node is .Some(bn) {
-        .Some(ensure_sink(mut g, vjp.get(bn)?)?)
-    } else {
-        .None
-    }
+    let grad_nodes = vjp_sinks(mut g, z_raw, dy_logits_in, wrt[..1 + n_params])?
 
     let plan = compile_plan(g, options)?
     let handles = open_replicas(g, plan, path, devices, options)?
     errdefer close_handles(handles)
-
-    let v_start_slot = slot(plan, v_start_node)
-    let v_end_slot = slot(plan, v_end_node)
-    let w_slot = slot(plan, w_node)
-    let b_slot: Option<u64> = if b_node is .Some(bn) { .Some(slot(plan, bn)) } else { .None }
-    if ranked_self is .Some(my_rank) {
-        let lo_val: [f32; 1] = [(my_rank * local_vocab).to_f32()]
-        let hi_val: [f32; 1] = [((my_rank + 1) * local_vocab).to_f32()]
-        check_status(Native.write(handles[0], v_start_slot, lo_val))?
-        check_status(Native.write(handles[0], v_end_slot, hi_val))?
-        check_status(Native.write(handles[0], w_slot, w_shards[my_rank].data()))?
-        if b_slot is .Some(bs) {
-            check_status(Native.write(handles[0], bs, b_shards[my_rank].data()))?
-        }
-    } else {
-        for r in 0..world {
-            let lo_val: [f32; 1] = [(r * local_vocab).to_f32()]
-            let hi_val: [f32; 1] = [((r + 1) * local_vocab).to_f32()]
-            check_status(Native.write(handles[r], v_start_slot, lo_val))?
-            check_status(Native.write(handles[r], v_end_slot, hi_val))?
-            check_status(Native.write(handles[r], w_slot, w_shards[r].data()))?
-            if b_slot is .Some(bs) {
-                check_status(Native.write(handles[r], bs, b_shards[r].data()))?
-            }
-        }
+    let in_slots: [u64; 3] = [slot(plan, wrt[0]), slot(plan, wrt[1]), slot(plan, wrt[2])]
+    for i in 0..handles.len() {
+        let rank = span.ranked_self ?? i
+        write_vocab_range(handles[i], slot(plan, v_start_node), slot(plan, v_end_node), rank, local_vocab)?
+        write_rank_shards(handles[i], in_slots[1..], shards[..n_params], rank)?
     }
 
     VocabParallelLmHead {
@@ -1373,7 +1139,7 @@ priv fn vocab_lm_head_open_core(
         handles,
         devices: devices.to_vec(),
         world,
-        ranked_self,
+        ranked_self: span.ranked_self,
         batch,
         seq_len,
         num_tokens,
@@ -1385,9 +1151,9 @@ priv fn vocab_lm_head_open_core(
         ce_stats_prefix: plan_lookup(plan, tgt_shifted_local_sink)?.prefix,
         loss_grad_prefix: plan_lookup(plan, d_logits_sink)?.prefix,
         plan_count: plan.count,
-        x_slot: slot(plan, x_node),
-        w_slot,
-        b_slot,
+        x_slot: in_slots[0],
+        w_slot: in_slots[1],
+        b_slot: if has_bias { .Some(in_slots[2]) } else { .None },
         targets_slot: slot(plan, targets_node),
         z_slot: slot(plan, z_sink),
         m_local_slot: slot(plan, m_local_sink),
@@ -1399,9 +1165,9 @@ priv fn vocab_lm_head_open_core(
         loss_slot: slot(plan, loss_sink),
         d_logits_slot: slot(plan, d_logits_sink),
         dy_logits_in_slot: slot(plan, dy_logits_in),
-        dx_partial_slot: slot(plan, dx_partial),
-        dw_slot: slot(plan, dw_node),
-        db_slot: if db_node is .Some(dbn) { .Some(slot(plan, dbn)) } else { .None },
+        dx_partial_slot: slot(plan, grad_nodes[0]),
+        dw_slot: slot(plan, grad_nodes[1]),
+        db_slot: if has_bias { .Some(slot(plan, grad_nodes[2])) } else { .None },
     }
 }
 
@@ -1417,7 +1183,7 @@ pub fn VocabParallelLmHead.open(
 ) -> VocabParallelLmHead needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
     vocab_lm_head_open_core(
-        batch, seq_len, weight, bias, path, devices, devices.len(), .None, .None, options,
+        batch, seq_len, weight, bias, path, devices, local_span(devices), .None, options,
     )?
 }
 
@@ -1430,12 +1196,11 @@ pub fn VocabParallelLmHead.open_with_pg(
     move pg: ProcessGroup,
     options: SessionOptions,
 ) -> VocabParallelLmHead needs { Native } fails { Error, heme.Error } {
-    let path = pg.backend_path().clone()
-    let devices: Vec<i32> = if !pg.is_local() { [pg.device()] } else { pg.devices().to_vec() }
-    let world = pg.world_size().to_u64()
-    let ranked_self: Option<u64> = if !pg.is_local() { .Some(pg.rank().to_u64()) } else { .None }
+    let path = pg.backend_path()
+    let devices = pg.devices().to_vec()
+    let span = group_span(pg)
     vocab_lm_head_open_core(
-        batch, seq_len, weight, bias, path, devices, world, ranked_self, .Some(move pg), options,
+        batch, seq_len, weight, bias, path, devices, span, .Some(move pg), options,
     )?
 }
 
@@ -1443,7 +1208,7 @@ pub fn VocabParallelLmHead.open_with_pg(
 pub fn VocabParallelLmHead.close(move head: VocabParallelLmHead) needs { Native } {
     let VocabParallelLmHead { pg, handles, .. } = head
     close_handles(handles)
-    if move pg is .Some(group) { ProcessGroup.close(move group) }
+    close_group(move pg)
 }
 
 /// Returns the tensor-parallel world size (`W`).
@@ -1459,17 +1224,17 @@ priv fn vocab_lm_forward_sharded_core(
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
     if !x.shape().eq([head.batch, head.seq_len, head.dim]) { fail heme.Error.IncompatibleShapes }
     broadcast_to_handles(head.handles, head.x_slot, x.data())?
-    for h in head.handles {
-        check_status(Native.forward(h, head.logits_prefix))?
-    }
-    let shard_elems = head.num_tokens * head.local_vocab
-    let out: Vec<heme.Tensor> = Vec.with_capacity(head.handles.len())
-    for h in head.handles {
-        out.push(read_slot_tensor_with_elems(
-            h, head.z_slot, [head.batch, head.seq_len, head.local_vocab], shard_elems,
-        )?)
-    }
-    out
+    run_handles_forward(head.handles, head.logits_prefix)?
+    read_shards(head.handles, head.z_slot, [head.batch, head.seq_len, head.local_vocab])?
+}
+
+// The parts of `(W, b)`, or of their gradients, on each rank.
+priv fn vocab_lm_parts(head: VocabParallelLmHead, w_slot: u64, b_slot: Option<u64>) -> Vec<ShardPart> {
+    let parts: Vec<ShardPart> = [
+        matrix_part(w_slot, head.dim, head.local_vocab, 1),
+    ]
+    if b_slot is .Some(bs) { parts.push(bias_part(bs, head.local_vocab)) }
+    parts
 }
 
 /// Computes sharded `[batch, seq_len, vocab_size / W]` logits on each local rank without gathering.
@@ -1495,27 +1260,22 @@ priv fn vocab_lm_ce_loss_and_bwd_shards(
     head: VocabParallelLmHead,
     x: heme.Tensor,
     targets: [u64],
-) -> (f32, heme.Tensor, Vec<Vec<f32>>, Vec<Vec<f32>>) needs { Native } fails { Error, heme.Error } {
+    parts: [ShardPart],
+) -> (f32, heme.Tensor, Vec<Vec<f32>>) needs { Native } fails { Error, heme.Error } {
     if !x.shape().eq([head.batch, head.seq_len, head.dim]) { fail heme.Error.IncompatibleShapes }
     let tgt_f32 = tp_validate_token_ids(targets, head.num_tokens, head.vocab_size)?
     broadcast_to_handles(head.handles, head.x_slot, x.data())?
     broadcast_to_handles(head.handles, head.targets_slot, tgt_f32)?
 
     // Phase 1: local logits z_r & local row max m_local -> AllReduce(Max) -> m_global_in.
-    for h in head.handles {
-        check_status(Native.forward(h, head.logits_prefix))?
-    }
-    let m_slots: [u64; 1] = [head.m_local_slot]
-    let m_elems: [u64; 1] = [head.num_tokens]
-    tp_allreduce_slots(head.handles, head.pg, m_slots, m_elems, .Max)?
+    run_handles_forward(head.handles, head.logits_prefix)?
+    tp_allreduce_slot(head.handles, head.pg, head.m_local_slot, head.num_tokens, .Max)?
     for h in head.handles {
         copy_slot_d2d_or_fallback(h, head.m_global_in_slot, h, head.m_local_slot, head.num_tokens)?
     }
 
     // Phase 2: shifted exp, sum_exp_local, tgt_shifted_local -> AllReduce(Sum).
-    for h in head.handles {
-        check_status(Native.forward(h, head.ce_stats_prefix))?
-    }
+    run_handles_forward(head.handles, head.ce_stats_prefix)?
     let s_slots: [u64; 2] = [head.sum_exp_local_slot, head.tgt_shifted_local_slot]
     let s_elems: [u64; 2] = [head.num_tokens, head.num_tokens]
     tp_allreduce_slots(head.handles, head.pg, s_slots, s_elems, .Sum)?
@@ -1529,13 +1289,8 @@ priv fn vocab_lm_ce_loss_and_bwd_shards(
     }
 
     // Phase 3: exact parallel loss & sharded d_logits_r on device.
-    for h in head.handles {
-        check_status(Native.forward(h, head.loss_grad_prefix))?
-    }
-    let loss_buf: [f32; 1] = [0.0]
-    check_status(Native.read(head.handles[0], head.loss_slot, mut loss_buf))?
-    let loss = loss_buf[0]
-    if !loss.is_finite() { fail Error.NonFinite }
+    run_handles_forward(head.handles, head.loss_grad_prefix)?
+    let loss = read_finite_loss(head.handles[0], head.loss_slot)?
 
     // Phase 4: D2D stage d_logits_r -> dy_logits_in -> local VJP -> AllReduce(Sum) on dx_partial.
     let dlog_elems = head.num_tokens * head.local_vocab
@@ -1543,25 +1298,9 @@ priv fn vocab_lm_ce_loss_and_bwd_shards(
         copy_slot_d2d_or_fallback(h, head.dy_logits_in_slot, h, head.d_logits_slot, dlog_elems)?
         check_status(Native.forward(h, head.plan_count))?
     }
-    let dx_slots: [u64; 1] = [head.dx_partial_slot]
-    let dx_elems: [u64; 1] = [head.num_tokens * head.dim]
-    tp_allreduce_slots(head.handles, head.pg, dx_slots, dx_elems, .Sum)?
-
-    let dx = read_slot_tensor_with_elems(
-        head.handles[0], head.dx_partial_slot, [head.batch, head.seq_len, head.dim],
-        head.num_tokens * head.dim,
-    )?
-    let n_local = head.handles.len()
-    let dw_shards: Vec<Vec<f32>> = Vec.with_capacity(n_local)
-    let db_shards: Vec<Vec<f32>> = Vec.with_capacity(n_local)
-    let dw_elems = head.dim * head.local_vocab
-    for h in head.handles {
-        dw_shards.push(read_slot_vec(h, head.dw_slot, dw_elems)?)
-        if head.db_slot is .Some(dbs) {
-            db_shards.push(read_slot_vec(h, dbs, head.local_vocab)?)
-        }
-    }
-    (loss, move dx, move dw_shards, move db_shards)
+    tp_allreduce_slot(head.handles, head.pg, head.dx_partial_slot, head.num_tokens * head.dim, .Sum)?
+    let dx = read_slot_tensor(head.handles[0], head.dx_partial_slot, [head.batch, head.seq_len, head.dim])?
+    (loss, move dx, read_parts(head.handles, parts)?)
 }
 
 /// Executes exact Megatron device-side vocab-parallel cross-entropy forward + backward without
@@ -1571,16 +1310,11 @@ pub fn VocabParallelLmHead.cross_entropy_loss_and_grad(
     x: heme.Tensor,
     targets: [u64],
 ) -> VocabLmHeadResult needs { Native } fails { Error, heme.Error } {
-    let (loss, dx, dw_shards, db_shards) = vocab_lm_ce_loss_and_bwd_shards(head, x, targets)?
-    let dw_t: Vec<heme.Tensor> = [
-        heme.Tensor.from_vec([head.dim, head.local_vocab], v.clone())? for v in dw_shards
-    ]
-    let dw = if head.ranked_self.is_some() { dw_t[0].clone() } else { heme.Tensor.concat(dw_t, 1)? }
+    let shards = vocab_lm_parts(head, head.dw_slot, head.db_slot)
+    let (loss, dx, parts) = vocab_lm_ce_loss_and_bwd_shards(head, x, targets, shards)?
+    let dw = join_part(head.ranked_self, shards, mut parts.view_of_mut(), 0)?
     let db: Option<heme.Tensor> = if head.has_bias {
-        let db_t: Vec<heme.Tensor> = [
-            heme.Tensor.from_vec([head.local_vocab], v.clone())? for v in db_shards
-        ]
-        if head.ranked_self.is_some() { .Some(db_t[0].clone()) } else { .Some(heme.Tensor.concat(db_t, 0)?) }
+        .Some(join_part(head.ranked_self, shards, mut parts.view_of_mut(), 1)?)
     } else {
         .None
     }
@@ -1591,14 +1325,7 @@ pub fn VocabParallelLmHead.cross_entropy_loss_and_grad(
 pub fn VocabParallelLmHead.reconstruct_weight(
     head: VocabParallelLmHead,
 ) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    if head.ranked_self.is_some() {
-        return read_slot_tensor(head.handles[0], head.w_slot, [head.dim, head.local_vocab])?
-    }
-    let shards: Vec<heme.Tensor> = Vec.with_capacity(head.handles.len())
-    for h in head.handles {
-        shards.push(read_slot_tensor(h, head.w_slot, [head.dim, head.local_vocab])?)
-    }
-    heme.Tensor.concat(shards, 1)?
+    gather_param(head.handles, head.ranked_self, head.w_slot, [head.dim, head.local_vocab], 1)?
 }
 
 /// Gathers sharded LM-head biases into `[vocab_size]` when present.
@@ -1606,14 +1333,7 @@ pub fn VocabParallelLmHead.reconstruct_bias(
     head: VocabParallelLmHead,
 ) -> Option<heme.Tensor> needs { Native } fails { Error, heme.Error } {
     let .Some(bs) = head.b_slot else { return .None }
-    if head.ranked_self.is_some() {
-        return .Some(read_slot_tensor(head.handles[0], bs, [head.local_vocab])?)
-    }
-    let shards: Vec<heme.Tensor> = Vec.with_capacity(head.handles.len())
-    for h in head.handles {
-        shards.push(read_slot_tensor(h, bs, [head.local_vocab])?)
-    }
-    .Some(heme.Tensor.concat(shards, 0)?)
+    .Some(gather_param(head.handles, head.ranked_self, bs, [head.local_vocab], 0)?)
 }
 
 // --- Internal Tensor-Parallel FFN Block (MLP or SwiGLU) for Multi-Layer Transformer ---
@@ -1628,26 +1348,13 @@ pub enum TpFfnKind {
 }
 
 priv linear struct TpFfnBlock {
-    priv handles: Vec<u64>
+    // Parameters: `W1` (or the gate), the SwiGLU `W_up`, `W2`.
+    priv op: ShardedReplicas
     priv pre_norm: TpPreNorm
     priv batch: u64
     priv seq_len: u64
     priv dim: u64
     priv local_hidden: u64
-    priv out_elems: u64
-    priv is_swiglu: bool
-    priv fwd_prefix: u64
-    priv plan_count: u64
-    priv x_slot: u64
-    priv w1_slot: u64
-    priv w_up_slot: Option<u64>
-    priv w2_slot: u64
-    priv y_partial_slot: u64
-    priv dy_slot: u64
-    priv dx_partial_slot: u64
-    priv dw1_slot: u64
-    priv dw_up_slot: Option<u64>
-    priv dw2_slot: u64
 }
 
 priv fn tp_ffn_block_open(
@@ -1689,19 +1396,18 @@ priv fn tp_ffn_block_open(
     )?
     errdefer tp_prenorm_close(move pre_norm)
 
-    let w1_shards = w1.chunk(1, world)?
-    let w_up_shards: Vec<heme.Tensor> = if w_up is .Some(wu) { wu.chunk(1, world)? } else { [] }
-    let w2_shards = w2.chunk(0, world)?
+    let shards: Vec<Vec<heme.Tensor>> = Vec.with_capacity(3)
+    shards.push(w1.chunk(1, world)?)
+    if w_up is .Some(wu) { shards.push(wu.chunk(1, world)?) }
+    shards.push(w2.chunk(0, world)?)
 
     let g = heme.Graph.new()
     let x_node = g.input(heme.Tensor.zeros([rows, dim])?)
     let w1_node = g.parameter(heme.Tensor.zeros([dim, local_hidden])?)
-    let w_up_node: Option<heme.Node> = if is_swiglu {
-        .Some(g.parameter(heme.Tensor.zeros([dim, local_hidden])?))
-    } else {
-        .None
-    }
+    let wrt: [heme.Node; 4] = [x_node, w1_node, w1_node, w1_node]
+    if is_swiglu { wrt[2] = g.parameter(heme.Tensor.zeros([dim, local_hidden])?) }
     let w2_node = g.parameter(heme.Tensor.zeros([local_hidden, dim])?)
+    wrt[shards.len()] = w2_node
 
     let h_act: heme.Node = match ffn_kind {
         .Mlp(act) => {
@@ -1709,161 +1415,64 @@ priv fn tp_ffn_block_open(
             act.forward(mut g, z1)?
         }
         .SwiGlu => {
-            let .Some(wun) = w_up_node else { fail heme.Error.InvalidHyperparameter }
             let gate = g.silu(g.matmul(x_node, w1_node)?)?
-            let up = g.matmul(x_node, wun)?
+            let up = g.matmul(x_node, wrt[2])?
             g.mul(gate, up)?
         }
     }
-    let y_partial_raw = g.matmul(h_act, w2_node)?
-    let y_partial_sink = tp_make_sink_copy(mut g, y_partial_raw)?
-
-    let dy_node = g.input(heme.Tensor.zeros([rows, dim])?)
-    let vjp = g.vjp(y_partial_raw, dy_node)?
-    let dx_partial = ensure_sink(mut g, vjp.get(x_node)?)?
-    let dw1_node = ensure_sink(mut g, vjp.get(w1_node)?)?
-    let dw_up_node: Option<heme.Node> = if w_up_node is .Some(wun) {
-        .Some(ensure_sink(mut g, vjp.get(wun)?)?)
-    } else {
-        .None
-    }
-    let dw2_node = ensure_sink(mut g, vjp.get(w2_node)?)?
-
-    let plan = compile_plan(g, options)?
-    let handles = open_replicas(g, plan, path, devices, options)?
-    errdefer close_handles(handles)
-
-    let w1_slot = slot(plan, w1_node)
-    let w_up_slot: Option<u64> = if w_up_node is .Some(wun) { .Some(slot(plan, wun)) } else { .None }
-    let w2_slot = slot(plan, w2_node)
-    for r in 0..world {
-        check_status(Native.write(handles[r], w1_slot, w1_shards[r].data()))?
-        if w_up_slot is .Some(wus) {
-            check_status(Native.write(handles[r], wus, w_up_shards[r].data()))?
-        }
-        check_status(Native.write(handles[r], w2_slot, w2_shards[r].data()))?
-    }
-
-    TpFfnBlock {
-        handles,
-        pre_norm,
-        batch,
-        seq_len,
-        dim,
-        local_hidden,
-        out_elems: rows * dim,
-        is_swiglu,
-        fwd_prefix: plan_lookup(plan, y_partial_sink)?.prefix,
-        plan_count: plan.count,
-        x_slot: slot(plan, x_node),
-        w1_slot,
-        w_up_slot,
-        w2_slot,
-        y_partial_slot: slot(plan, y_partial_sink),
-        dy_slot: slot(plan, dy_node),
-        dx_partial_slot: slot(plan, dx_partial),
-        dw1_slot: slot(plan, dw1_node),
-        dw_up_slot: if dw_up_node is .Some(dwun) { .Some(slot(plan, dwun)) } else { .None },
-        dw2_slot: slot(plan, dw2_node),
-    }
+    let y_partial = g.matmul(h_act, w2_node)?
+    let op = open_sharded_replicas(
+        mut g, y_partial, [rows, dim], wrt[..1 + shards.len()], shards, path, devices, .None, options,
+    )?
+    TpFfnBlock { op, pre_norm, batch, seq_len, dim, local_hidden }
 }
 
 priv fn tp_ffn_block_close(move ffn: TpFfnBlock) needs { Native } {
-    let TpFfnBlock { handles, pre_norm, .. } = ffn
+    let TpFfnBlock { op, pre_norm, .. } = ffn
     tp_prenorm_close(move pre_norm)
-    close_handles(handles)
-}
-
-priv fn tp_ffn_block_forward_finish(
-    ffn: TpFfnBlock,
-    pg_opt: Option<ProcessGroup>,
-    x: heme.Tensor,
-) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    let slots: [u64; 1] = [ffn.y_partial_slot]
-    let elems: [u64; 1] = [ffn.out_elems]
-    tp_allreduce_slots(ffn.handles, pg_opt, slots, elems, .Sum)?
-    let out = read_slot_vec(ffn.handles[0], ffn.y_partial_slot, ffn.out_elems)?
-    let xd = x.data()
-    for i in 0..out.len() { out[i] += xd[i] }
-    heme.Tensor.from_vec([ffn.batch, ffn.seq_len, ffn.dim], move out)?
+    close_handles(op.handles)
 }
 
 priv fn tp_ffn_block_forward(
     ffn: TpFfnBlock,
     pg_opt: Option<ProcessGroup>,
     x: heme.Tensor,
-) -> heme.Tensor needs { Native } fails { Error, heme.Error } {
-    tp_prenorm_forward_into(ffn.pre_norm, x, ffn.handles, ffn.x_slot)?
-    for h in ffn.handles { check_status(Native.forward(h, ffn.fwd_prefix))? }
-    tp_ffn_block_forward_finish(ffn, pg_opt, x)?
+    run_fwd: ([u64], u64) -> () fails E,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error, E } {
+    let handles = ffn.op.handles.view_of()
+    tp_prenorm_forward_into(ffn.pre_norm, x, handles, ffn.op.in_slots[0])?
+    run_fwd(handles, ffn.op.fwd_prefix)?
+    let out_elems = x.numel()
+    tp_allreduce_slot(handles, pg_opt, ffn.op.y_slot, out_elems, .Sum)?
+    let out = read_slot_vec(handles[0], ffn.op.y_slot, out_elems)?
+    add_to_rows(mut out.view_of_mut(), x.data())
+    heme.Tensor.from_vec([ffn.batch, ffn.seq_len, ffn.dim], move out)?
 }
 
-priv fn tp_ffn_block_forward_par(
-    ffn: TpFfnBlock,
-    pg_opt: Option<ProcessGroup>,
-    x: heme.Tensor,
-) -> heme.Tensor needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    tp_prenorm_forward_into(ffn.pre_norm, x, ffn.handles, ffn.x_slot)?
-    tp_run_handles_forward_par(ffn.handles, ffn.fwd_prefix)?
-    tp_ffn_block_forward_finish(ffn, pg_opt, x)?
+// The parts of the block's weights, or of their gradients, on each rank: one for each of `slots`.
+priv fn tp_ffn_parts(ffn: TpFfnBlock, slots: [u64]) -> [ShardPart; 3] {
+    let last = slots.len() - 1
+    let down = matrix_part(slots[last], ffn.local_hidden, ffn.dim, 0)
+    let parts: [ShardPart; 3] = [down, down, down]
+    for k in 0..last { parts[k] = matrix_part(slots[k], ffn.dim, ffn.local_hidden, 1) }
+    parts
 }
 
-priv fn tp_ffn_block_backward_collect(
+priv fn tp_ffn_block_backward(
     ffn: TpFfnBlock,
     pg_opt: Option<ProcessGroup>,
     dy: heme.Tensor,
-) -> (
-    heme.Tensor,
-    Vec<Vec<f32>>,
-    Vec<Vec<f32>>,
-    Vec<Vec<f32>>,
-    Option<heme.Tensor>,
-    Option<heme.Tensor>,
-) needs { Native } fails { Error, heme.Error } {
-    let world = ffn.handles.len()
-    let w1_elems = ffn.dim * ffn.local_hidden
-    let w2_elems = ffn.local_hidden * ffn.dim
-    let dw1_s: Vec<Vec<f32>> = Vec.with_capacity(world)
-    let dw_up_s: Vec<Vec<f32>> = Vec.with_capacity(world)
-    let dw2_s: Vec<Vec<f32>> = Vec.with_capacity(world)
-    for h in ffn.handles {
-        dw1_s.push(read_slot_vec(h, ffn.dw1_slot, w1_elems)?)
-        if ffn.dw_up_slot is .Some(dwus) {
-            dw_up_s.push(read_slot_vec(h, dwus, w1_elems)?)
-        }
-        dw2_s.push(read_slot_vec(h, ffn.dw2_slot, w2_elems)?)
-    }
-    let d_norm_scale: Option<heme.Tensor> = .None
-    let d_norm_bias: Option<heme.Tensor> = .None
-    let dx_branch: heme.Tensor = match ffn.pre_norm {
-        .None => {
-            let slots: [u64; 1] = [ffn.dx_partial_slot]
-            let elems: [u64; 1] = [ffn.out_elems]
-            tp_allreduce_slots(ffn.handles, pg_opt, slots, elems, .Sum)?
-            read_slot_tensor_with_elems(
-                ffn.handles[0], ffn.dx_partial_slot, [ffn.batch, ffn.seq_len, ffn.dim], ffn.out_elems,
-            )?
-        }
-        .SequenceParallel(sp) => {
-            let (dx_n, dsc, dnb) = sp_backward_from_device_slots(sp, ffn.handles, ffn.dx_partial_slot)?
-            d_norm_scale = .Some(move dsc)
-            d_norm_bias = move dnb
-            move dx_n
-        }
-        .Replicated(rn) => {
-            let slots: [u64; 1] = [ffn.dx_partial_slot]
-            let elems: [u64; 1] = [ffn.out_elems]
-            tp_allreduce_slots(ffn.handles, pg_opt, slots, elems, .Sum)?
-            let (dx_n, dsc, dnb) = replicated_norm_backward_from_slot(
-                rn, ffn.handles[0], ffn.dx_partial_slot,
-            )?
-            d_norm_scale = .Some(move dsc)
-            d_norm_bias = move dnb
-            move dx_n
-        }
-    }
-    let dx = dx_branch.add(dy)?
-    (move dx, move dw1_s, move dw_up_s, move dw2_s, move d_norm_scale, move d_norm_bias)
+    run_fwd: ([u64], u64) -> () fails E,
+) -> TpBlockGrads needs { Native } fails { Error, heme.Error, E } {
+    let handles = ffn.op.handles.view_of()
+    broadcast_to_handles(handles, ffn.op.dy_slot, dy.data())?
+    run_fwd(handles, ffn.op.plan.count)?
+    let n = ffn.op.n_inputs - 1
+    let parts = read_parts(handles, tp_ffn_parts(ffn, ffn.op.grad_slots[1..n + 1])[..n])?
+    let (dx_branch, d_norm_scale, d_norm_bias) = tp_prenorm_backward_from(
+        ffn.pre_norm, handles, pg_opt, ffn.op.grad_slots[0], [ffn.batch, ffn.seq_len, ffn.dim],
+    )?
+    TpBlockGrads { dx: dx_branch.add(dy)?, parts, d_norm_scale, d_norm_bias }
 }
 
 priv linear struct TpTransformerLayer {
@@ -1983,9 +1592,7 @@ priv fn tp_transformer_open_core(
     move pg_opt: Option<ProcessGroup>,
     options: SessionOptions,
 ) -> TensorParallelTransformerSession needs { Native } fails { Error, heme.Error } {
-    errdefer {
-        if move pg_opt is .Some(group) { ProcessGroup.close(move group) }
-    }
+    errdefer close_group(move pg_opt)
     validate_dist_train_config(train_config)?
     let world = devices.len()
     if config.num_layers == 0 || init.layers.len() != config.num_layers {
@@ -2025,18 +1632,14 @@ priv fn tp_transformer_open_core(
             attn_cfg,
             li.wq, li.wk, li.wv, li.wo, .None,
             .Some(li.attn_norm_scale.clone()),
-            if li.attn_norm_bias is .Some(b) { .Some(b.clone()) } else { .None },
+            li.attn_norm_bias,
             path, devices, options,
         )?
         errdefer TensorParallelAttention.close(move attn)
         let ffn = tp_ffn_block_open(
             config.batch, config.seq_len, config.dim, config.ffn_hidden_dim,
             config.ffn_kind, config.norm, config.norm_epsilon, config.use_sequence_parallel,
-            li.ffn_w1,
-            if li.ffn_w_up is .Some(wu) { .Some(wu.clone()) } else { .None },
-            li.ffn_w2,
-            li.ffn_norm_scale.clone(),
-            if li.ffn_norm_bias is .Some(b) { .Some(b.clone()) } else { .None },
+            li.ffn_w1, li.ffn_w_up, li.ffn_w2, li.ffn_norm_scale, li.ffn_norm_bias,
             path, devices, options,
         )?
         layers.push(TpTransformerLayer { attn, ffn })
@@ -2046,7 +1649,7 @@ priv fn tp_transformer_open_core(
         config.batch, config.seq_len, config.dim, .Some(config.norm), config.norm_epsilon,
         config.use_sequence_parallel,
         .Some(init.final_norm_scale.clone()),
-        if init.final_norm_bias is .Some(b) { .Some(b.clone()) } else { .None },
+        init.final_norm_bias,
         path, devices, options,
     )?
     errdefer tp_prenorm_close(move final_norm)
@@ -2061,31 +1664,17 @@ priv fn tp_transformer_open_core(
     //   embed_r -> for l in 0..L: [wq_r, wk_r, wv_r, wo_r, ffn_w1_r, (ffn_w_up_r), ffn_w2_r] -> lm_head_r
     //   plus for r == 0: for l in 0..L: [attn_sc, (attn_bi), ffn_sc, (ffn_bi)] -> [final_sc, (final_bi)]
     let has_norm_bias = config.norm is .LayerNorm
-    let is_swiglu = config.ffn_kind is .SwiGlu
-    let emb_shards = init.token_embedding.chunk(0, world)?
-    let head_shards = init.lm_head.chunk(1, world)?
-
-    let layer_wq_shards: Vec<Vec<heme.Tensor>> = Vec.with_capacity(config.num_layers)
-    let layer_wk_shards: Vec<Vec<heme.Tensor>> = Vec.with_capacity(config.num_layers)
-    let layer_wv_shards: Vec<Vec<heme.Tensor>> = Vec.with_capacity(config.num_layers)
-    let layer_wo_shards: Vec<Vec<heme.Tensor>> = Vec.with_capacity(config.num_layers)
-    let layer_w1_shards: Vec<Vec<heme.Tensor>> = Vec.with_capacity(config.num_layers)
-    let layer_wu_shards: Vec<Vec<heme.Tensor>> = Vec.with_capacity(config.num_layers)
-    let layer_w2_shards: Vec<Vec<heme.Tensor>> = Vec.with_capacity(config.num_layers)
-    for l in 0..config.num_layers {
-        let li = init.layers[l]
-        layer_wq_shards.push(li.wq.chunk(1, world)?)
-        layer_wk_shards.push(li.wk.chunk(1, world)?)
-        layer_wv_shards.push(li.wv.chunk(1, world)?)
-        layer_wo_shards.push(li.wo.chunk(0, world)?)
-        layer_w1_shards.push(li.ffn_w1.chunk(1, world)?)
-        if li.ffn_w_up is .Some(wu) {
-            layer_wu_shards.push(wu.chunk(1, world)?)
-        } else {
-            layer_wu_shards.push([])
-        }
-        layer_w2_shards.push(li.ffn_w2.chunk(0, world)?)
+    let shards: Vec<Vec<heme.Tensor>> = [init.token_embedding.chunk(0, world)?]
+    for li in init.layers {
+        shards.push(li.wq.chunk(1, world)?)
+        shards.push(li.wk.chunk(1, world)?)
+        shards.push(li.wv.chunk(1, world)?)
+        shards.push(li.wo.chunk(0, world)?)
+        shards.push(li.ffn_w1.chunk(1, world)?)
+        if li.ffn_w_up is .Some(wu) { shards.push(wu.chunk(1, world)?) }
+        shards.push(li.ffn_w2.chunk(0, world)?)
     }
+    shards.push(init.lm_head.chunk(1, world)?)
 
     let local_cfg = sharded_local_config(train_config)
     let opts: Vec<SurrogateOpt> = Vec.with_capacity(world)
@@ -2093,67 +1682,15 @@ priv fn tp_transformer_open_core(
     let param_elems: Vec<u64> = []
 
     for r in 0..world {
-        let rp: Vec<heme.Tensor> = []
-        rp.push(emb_shards[r].clone())
-        param_elems.push(emb_shards[r].numel())
-        for l in 0..config.num_layers {
-            rp.push(layer_wq_shards[l][r].clone())
-            param_elems.push(layer_wq_shards[l][r].numel())
-            rp.push(layer_wk_shards[l][r].clone())
-            param_elems.push(layer_wk_shards[l][r].numel())
-            rp.push(layer_wv_shards[l][r].clone())
-            param_elems.push(layer_wv_shards[l][r].numel())
-            rp.push(layer_wo_shards[l][r].clone())
-            param_elems.push(layer_wo_shards[l][r].numel())
-            rp.push(layer_w1_shards[l][r].clone())
-            param_elems.push(layer_w1_shards[l][r].numel())
-            if is_swiglu {
-                rp.push(layer_wu_shards[l][r].clone())
-                param_elems.push(layer_wu_shards[l][r].numel())
-            }
-            rp.push(layer_w2_shards[l][r].clone())
-            param_elems.push(layer_w2_shards[l][r].numel())
-        }
-        rp.push(head_shards[r].clone())
-        param_elems.push(head_shards[r].numel())
+        let rp: Vec<heme.Tensor> = [part[r].clone() for part in shards]
         if r == 0 {
-            for l in 0..config.num_layers {
-                let li = init.layers[l]
-                rp.push(li.attn_norm_scale.clone())
-                param_elems.push(config.dim)
-                if has_norm_bias {
-                    let nb = if li.attn_norm_bias is .Some(b) {
-                        b.clone()
-                    } else {
-                        heme.Tensor.zeros([config.dim])?
-                    }
-                    rp.push(move nb)
-                    param_elems.push(config.dim)
-                }
-                rp.push(li.ffn_norm_scale.clone())
-                param_elems.push(config.dim)
-                if has_norm_bias {
-                    let nb = if li.ffn_norm_bias is .Some(b) {
-                        b.clone()
-                    } else {
-                        heme.Tensor.zeros([config.dim])?
-                    }
-                    rp.push(move nb)
-                    param_elems.push(config.dim)
-                }
+            for li in init.layers {
+                push_norm_params(mut rp, li.attn_norm_scale, li.attn_norm_bias, has_norm_bias)?
+                push_norm_params(mut rp, li.ffn_norm_scale, li.ffn_norm_bias, has_norm_bias)?
             }
-            rp.push(init.final_norm_scale.clone())
-            param_elems.push(config.dim)
-            if has_norm_bias {
-                let nb = if init.final_norm_bias is .Some(b) {
-                    b.clone()
-                } else {
-                    heme.Tensor.zeros([config.dim])?
-                }
-                rp.push(move nb)
-                param_elems.push(config.dim)
-            }
+            push_norm_params(mut rp, init.final_norm_scale, init.final_norm_bias, has_norm_bias)?
         }
+        for p in rp { param_elems.push(p.numel()) }
         opts.push(open_surrogate_optimizer(rp, optimizer, local_cfg, path, devices[r], options)?)
     }
 
@@ -2197,7 +1734,7 @@ pub fn TensorParallelTransformerSession.open_with_pg(
         ProcessGroup.close(move pg)
         fail heme.Error.InvalidHyperparameter
     }
-    let path = pg.backend_path().clone()
+    let path = pg.backend_path()
     let devices = pg.devices().to_vec()
     tp_transformer_open_core(config, init, optimizer, train_config, path, devices, .Some(move pg), options)?
 }
@@ -2212,7 +1749,7 @@ pub fn TensorParallelTransformerSession.close(move s: TensorParallelTransformerS
     tp_prenorm_close(move final_norm)
     tp_transformer_layers_close(move layers)
     VocabParallelEmbedding.close(move embed)
-    if move pg is .Some(group) { ProcessGroup.close(move group) }
+    close_group(move pg)
 }
 
 /// Returns the tensor-parallel world size (`W`).
@@ -2256,10 +1793,25 @@ priv fn tp_final_norm_backward(
             (move dx, .Some(move dsc), move dnb)
         }
         .Replicated(rn) => {
-            let (dx, dsc, dnb) = replicated_norm_backward_host(rn, dy)?
+            check_status(Native.write(rn.handle, rn.dy_slot, dy.data()))?
+            let (dx, dsc, dnb) = replicated_norm_backward(rn)?
             (move dx, .Some(move dsc), move dnb)
         }
     }
+}
+
+// Runs the embedding, every layer and the final norm.
+priv fn tp_transformer_encode(
+    s: TensorParallelTransformerSession,
+    token_ids: [u64],
+    run_fwd: ([u64], u64) -> () fails E,
+) -> heme.Tensor needs { Native } fails { Error, heme.Error, E } {
+    let h = vocab_emb_forward_core(s.embed, token_ids, run_fwd)?
+    for layer in s.layers {
+        h = tp_attn_forward_core(layer.attn, h, run_fwd)?
+        h = tp_ffn_block_forward(layer.ffn, s.pg, h, run_fwd)?
+    }
+    tp_final_norm_forward(s.final_norm, h)?
 }
 
 /// Runs forward through all layers and returns per-rank sharded logits `[B, S, V / W]` without gathering.
@@ -2267,12 +1819,7 @@ pub fn TensorParallelTransformerSession.forward_sharded_logits(
     mut s: TensorParallelTransformerSession,
     token_ids: [u64],
 ) -> Vec<heme.Tensor> needs { Native } fails { Error, heme.Error } {
-    let h = vocab_emb_forward_core(s.embed, token_ids)?
-    for l in 0..s.layers.len() {
-        h = tp_attn_forward_core(s.layers[l].attn, h)?
-        h = tp_ffn_block_forward(s.layers[l].ffn, s.pg, h)?
-    }
-    let normed = tp_final_norm_forward(s.final_norm, h)?
+    let normed = tp_transformer_encode(s, token_ids) { handles, prefix => run_handles_forward(handles, prefix)? }?
     vocab_lm_forward_sharded_core(s.lm_head, normed)?
 }
 
@@ -2285,164 +1832,115 @@ pub fn TensorParallelTransformerSession.forward_logits(
     heme.Tensor.concat(shards, 2)?
 }
 
-priv struct TpLayerGradsCache {
-    priv dwq: Vec<Vec<f32>>
-    priv dwk: Vec<Vec<f32>>
-    priv dwv: Vec<Vec<f32>>
-    priv dwo: Vec<Vec<f32>>
-    priv d_attn_sc: Option<Vec<f32>>
-    priv d_attn_bi: Option<Vec<f32>>
-    priv dw1: Vec<Vec<f32>>
-    priv dw_up: Vec<Vec<f32>>
-    priv dw2: Vec<Vec<f32>>
-    priv d_ffn_sc: Option<Vec<f32>>
-    priv d_ffn_bi: Option<Vec<f32>>
+priv struct TpLayerGrads {
+    priv attn: Vec<Vec<f32>>
+    priv ffn: Vec<Vec<f32>>
+    // Scale and optional bias of the attention norm, then of the FFN norm.
+    priv norms: Vec<heme.Tensor>
 }
 
-priv fn tp_transformer_finish_step(
+priv fn push_some(mut out: Vec<heme.Tensor>, move grads: [Option<heme.Tensor>; 2]) {
+    for g in move grads {
+        if move g is .Some(t) { out.push(move t) }
+    }
+}
+
+// Copies the updated norm parameters from the optimizer, starting at its parameter `idx`.
+priv fn pull_norm(
+    opt: SurrogateOpt,
+    mut idx: u64,
+    pn: TpPreNorm,
+    dim: u64,
+    has_bias: bool,
+) needs { Native } fails { Error } {
+    let (scale, bias) = read_norm_params(opt, mut idx, dim, has_bias)?
+    tp_prenorm_set_params(pn, scale, bias)?
+}
+
+priv fn tp_transformer_train_core(
     mut s: TensorParallelTransformerSession,
-    loss: f32,
-    emb_grads: [Vec<f32>],
-    layer_grads: [TpLayerGradsCache],
-    head_grads: [Vec<f32>],
-    final_sc_grad: Option<Vec<f32>>,
-    final_bi_grad: Option<Vec<f32>>,
+    token_ids: [u64],
+    targets: [u64],
+    run_fwd: ([u64], u64) -> () fails E,
     step_opts: (mut [SurrogateOpt]) -> () fails E,
 ) -> f32 needs { Native } fails { Error, heme.Error, E } {
     let world = s.devices.len()
     let n_layers = s.layers.len()
-    let is_swiglu = s.cfg.ffn_kind is .SwiGlu
-    let has_norm_bias = s.cfg.norm is .LayerNorm
 
+    // 1. Forward through embedding -> L layers -> final norm -> parallel cross-entropy LM head.
+    let normed = tp_transformer_encode(s, token_ids, run_fwd)?
+    let (loss, dy_normed, head_grads) = vocab_lm_ce_loss_and_bwd_shards(
+        s.lm_head, normed, targets, vocab_lm_parts(s.lm_head, s.lm_head.dw_slot, .None),
+    )?
+
+    // 2. Backward through final norm -> L layers (reverse order) -> VocabParallelEmbedding.
+    let (cur_dy, final_scale, final_bias) = tp_final_norm_backward(s.final_norm, dy_normed)?
+    let final_norms: Vec<heme.Tensor> = []
+    push_some(mut final_norms, [move final_scale, move final_bias])
+    // Last layer first.
+    let layer_grads: Vec<TpLayerGrads> = Vec.with_capacity(n_layers)
+    for rev in 0..n_layers {
+        let layer = s.layers[n_layers - 1 - rev]
+        let ffn = tp_ffn_block_backward(layer.ffn, s.pg, cur_dy, run_fwd)?
+        let a = layer.attn
+        let attn = tp_attn_backward_from_cached(
+            a, ffn.dx, tp_attn_parts(a, [a.dwq_slot, a.dwk_slot, a.dwv_slot, a.dwo_slot]), run_fwd,
+        )?
+        let norms: Vec<heme.Tensor> = []
+        push_some(mut norms, [move attn.d_norm_scale, move attn.d_norm_bias])
+        push_some(mut norms, [move ffn.d_norm_scale, move ffn.d_norm_bias])
+        cur_dy = move attn.dx
+        layer_grads.push(TpLayerGrads { attn: move attn.parts, ffn: move ffn.parts, norms })
+    }
+    let emb_grads = vocab_emb_backward_shards(s.embed, cur_dy, run_fwd)?
+
+    // 3. List the gradients in the parameter order of each rank's optimizer, and step.
     let flat_grads: Vec<Vec<f32>> = []
     for r in 0..world {
         flat_grads.push(emb_grads[r].clone())
         for l in 0..n_layers {
-            let lg = layer_grads[l]
-            flat_grads.push(lg.dwq[r].clone())
-            flat_grads.push(lg.dwk[r].clone())
-            flat_grads.push(lg.dwv[r].clone())
-            flat_grads.push(lg.dwo[r].clone())
-            flat_grads.push(lg.dw1[r].clone())
-            if is_swiglu { flat_grads.push(lg.dw_up[r].clone()) }
-            flat_grads.push(lg.dw2[r].clone())
+            let lg = layer_grads[n_layers - 1 - l]
+            for v in parts_of_rank(lg.attn, r, world) { flat_grads.push(v.clone()) }
+            for v in parts_of_rank(lg.ffn, r, world) { flat_grads.push(v.clone()) }
         }
         flat_grads.push(head_grads[r].clone())
         if r == 0 {
             for l in 0..n_layers {
-                let lg = layer_grads[l]
-                if lg.d_attn_sc is .Some(v) { flat_grads.push(v.clone()) }
-                if has_norm_bias && lg.d_attn_bi is .Some(v) { flat_grads.push(v.clone()) }
-                if lg.d_ffn_sc is .Some(v) { flat_grads.push(v.clone()) }
-                if has_norm_bias && lg.d_ffn_bi is .Some(v) { flat_grads.push(v.clone()) }
+                for t in layer_grads[n_layers - 1 - l].norms { flat_grads.push(t.data().to_vec()) }
             }
-            if final_sc_grad is .Some(v) { flat_grads.push(v.clone()) }
-            if has_norm_bias && final_bi_grad is .Some(v) { flat_grads.push(v.clone()) }
+            for t in final_norms { flat_grads.push(t.data().to_vec()) }
         }
     }
     check_grads_finite(flat_grads)?
-
-    let HostAccumResult { should_step, next_acc, step_grads } =
-        host_accum_prepare(s.accum, move flat_grads)?
-    if !should_step {
-        host_accum_commit_pending(mut s.accum, move next_acc)
+    if !accumulate_and_step(mut s.accum, mut s.opts.view_of_mut(), move flat_grads, step_opts)? {
         return loss
     }
 
-    let cursor: u64 = 0
-    for r in 0..world {
-        let opt = s.opts[r]
-        for pi in 0..opt.grad_slots.len() {
-            check_status(Native.write(opt.handle, opt.grad_slots[pi], step_grads[cursor]))?
-            cursor += 1
-        }
-    }
-    step_opts(mut s.opts.view_of_mut())?
-    host_accum_reset(mut s.accum)
-
     // Sync updated sharded parameters directly from each rank's SurrogateOpt back to layer handles.
     let dim = s.cfg.dim
+    let has_norm_bias = s.cfg.norm is .LayerNorm
     for r in 0..world {
         let opt = s.opts[r]
         let idx: u64 = 0
-        copy_slot_d2d_or_fallback(
-            s.embed.handles[r], s.embed.w_slot, opt.handle, opt.param_slots[idx],
-            s.embed.local_vocab * dim,
-        )?
-        idx += 1
-        for l in 0..n_layers {
-            let attn = s.layers[l].attn
+        pull_param(opt, mut idx, s.embed.handles[r], s.embed.w_slot, s.embed.local_vocab * dim)?
+        for layer in s.layers {
+            let attn = layer.attn
             let ah = attn.handles[r]
-            copy_slot_d2d_or_fallback(ah, attn.wq_slot, opt.handle, opt.param_slots[idx], dim * attn.local_q_dim)?
-            idx += 1
-            copy_slot_d2d_or_fallback(ah, attn.wk_slot, opt.handle, opt.param_slots[idx], dim * attn.local_kv_dim)?
-            idx += 1
-            copy_slot_d2d_or_fallback(ah, attn.wv_slot, opt.handle, opt.param_slots[idx], dim * attn.local_kv_dim)?
-            idx += 1
-            copy_slot_d2d_or_fallback(ah, attn.wo_slot, opt.handle, opt.param_slots[idx], attn.local_q_dim * dim)?
-            idx += 1
-
-            let ffn = s.layers[l].ffn
-            let fh = ffn.handles[r]
-            copy_slot_d2d_or_fallback(fh, ffn.w1_slot, opt.handle, opt.param_slots[idx], dim * ffn.local_hidden)?
-            idx += 1
-            if ffn.w_up_slot is .Some(wus) {
-                copy_slot_d2d_or_fallback(fh, wus, opt.handle, opt.param_slots[idx], dim * ffn.local_hidden)?
-                idx += 1
+            pull_param(opt, mut idx, ah, attn.wq_slot, dim * attn.local_q_dim)?
+            pull_param(opt, mut idx, ah, attn.wk_slot, dim * attn.local_kv_dim)?
+            pull_param(opt, mut idx, ah, attn.wv_slot, dim * attn.local_kv_dim)?
+            pull_param(opt, mut idx, ah, attn.wo_slot, attn.local_q_dim * dim)?
+            for w_slot in layer.ffn.op.in_slots[1..layer.ffn.op.n_inputs] {
+                pull_param(opt, mut idx, layer.ffn.op.handles[r], w_slot, dim * layer.ffn.local_hidden)?
             }
-            copy_slot_d2d_or_fallback(fh, ffn.w2_slot, opt.handle, opt.param_slots[idx], ffn.local_hidden * dim)?
-            idx += 1
         }
-        copy_slot_d2d_or_fallback(
-            s.lm_head.handles[r], s.lm_head.w_slot, opt.handle, opt.param_slots[idx],
-            dim * s.lm_head.local_vocab,
-        )?
-        idx += 1
+        pull_param(opt, mut idx, s.lm_head.handles[r], s.lm_head.w_slot, dim * s.lm_head.local_vocab)?
         if r == 0 {
-            for l in 0..n_layers {
-                let a_sc = read_slot_vec(opt.handle, opt.param_slots[idx], dim)?
-                idx += 1
-                let a_bi: Option<Vec<f32>> = if has_norm_bias {
-                    let v = read_slot_vec(opt.handle, opt.param_slots[idx], dim)?
-                    idx += 1
-                    .Some(move v)
-                } else {
-                    .None
-                }
-                if a_bi is .Some(b) {
-                    tp_prenorm_set_params(s.layers[l].attn.pre_norm, a_sc, .Some(b.view_of()))?
-                } else {
-                    tp_prenorm_set_params(s.layers[l].attn.pre_norm, a_sc, .None)?
-                }
-
-                let f_sc = read_slot_vec(opt.handle, opt.param_slots[idx], dim)?
-                idx += 1
-                let f_bi: Option<Vec<f32>> = if has_norm_bias {
-                    let v = read_slot_vec(opt.handle, opt.param_slots[idx], dim)?
-                    idx += 1
-                    .Some(move v)
-                } else {
-                    .None
-                }
-                if f_bi is .Some(b) {
-                    tp_prenorm_set_params(s.layers[l].ffn.pre_norm, f_sc, .Some(b.view_of()))?
-                } else {
-                    tp_prenorm_set_params(s.layers[l].ffn.pre_norm, f_sc, .None)?
-                }
+            for layer in s.layers {
+                pull_norm(opt, mut idx, layer.attn.pre_norm, dim, has_norm_bias)?
+                pull_norm(opt, mut idx, layer.ffn.pre_norm, dim, has_norm_bias)?
             }
-            let fn_sc = read_slot_vec(opt.handle, opt.param_slots[idx], dim)?
-            idx += 1
-            let fn_bi: Option<Vec<f32>> = if has_norm_bias {
-                let v = read_slot_vec(opt.handle, opt.param_slots[idx], dim)?
-                .Some(move v)
-            } else {
-                .None
-            }
-            if fn_bi is .Some(b) {
-                tp_prenorm_set_params(s.final_norm, fn_sc, .Some(b.view_of()))?
-            } else {
-                tp_prenorm_set_params(s.final_norm, fn_sc, .None)?
-            }
+            pull_norm(opt, mut idx, s.final_norm, dim, has_norm_bias)?
         }
     }
     loss
@@ -2456,72 +1954,11 @@ pub fn TensorParallelTransformerSession.train_step(
     token_ids: [u64],
     targets: [u64],
 ) -> f32 needs { Native } fails { Error, heme.Error } {
-    let n_layers = s.layers.len()
-    // 1. Forward through embedding -> L layers -> final norm -> parallel cross-entropy LM head.
-    let h = vocab_emb_forward_core(s.embed, token_ids)?
-    for l in 0..n_layers {
-        h = tp_attn_forward_core(s.layers[l].attn, h)?
-        h = tp_ffn_block_forward(s.layers[l].ffn, s.pg, h)?
-    }
-    let normed = tp_final_norm_forward(s.final_norm, h)?
-    let (loss, dy_normed, head_dw_shards, _head_db) =
-        vocab_lm_ce_loss_and_bwd_shards(s.lm_head, normed, targets)?
-
-    // 2. Backward through final norm -> L layers (reverse order) -> VocabParallelEmbedding.
-    let (cur_dy, final_sc_t, final_bi_t) = tp_final_norm_backward(s.final_norm, dy_normed)?
-    let final_sc_v: Option<Vec<f32>> = if final_sc_t is .Some(t) { .Some(t.data().to_vec()) } else { .None }
-    let final_bi_v: Option<Vec<f32>> = if final_bi_t is .Some(t) { .Some(t.data().to_vec()) } else { .None }
-
-    let rev_layer_grads: Vec<TpLayerGradsCache> = Vec.with_capacity(n_layers)
-    for rev in 0..n_layers {
-        let l = n_layers - 1 - rev
-        let ffn = s.layers[l].ffn
-        broadcast_to_handles(ffn.handles, ffn.dy_slot, cur_dy.data())?
-        for fh in ffn.handles { check_status(Native.forward(fh, ffn.plan_count))? }
-        let (dy_after_ffn, dw1, dw_up, dw2, d_ffn_sc_t, d_ffn_bi_t) =
-            tp_ffn_block_backward_collect(ffn, s.pg, cur_dy)?
-
-        let (dy_after_attn, dwq, dwk, dwv, dwo, _dbo, d_attn_sc_t, d_attn_bi_t) =
-            tp_attn_backward_from_cached(s.layers[l].attn, dy_after_ffn, false)?
-        cur_dy = move dy_after_attn
-        rev_layer_grads.push(TpLayerGradsCache {
-            dwq,
-            dwk,
-            dwv,
-            dwo,
-            d_attn_sc: if d_attn_sc_t is .Some(t) { .Some(t.data().to_vec()) } else { .None },
-            d_attn_bi: if d_attn_bi_t is .Some(t) { .Some(t.data().to_vec()) } else { .None },
-            dw1,
-            dw_up,
-            dw2,
-            d_ffn_sc: if d_ffn_sc_t is .Some(t) { .Some(t.data().to_vec()) } else { .None },
-            d_ffn_bi: if d_ffn_bi_t is .Some(t) { .Some(t.data().to_vec()) } else { .None },
-        })
-    }
-
-    // Reverse `rev_layer_grads` back into 0..L order.
-    let layer_grads: Vec<TpLayerGradsCache> = Vec.with_capacity(n_layers)
-    for l in 0..n_layers {
-        let src = rev_layer_grads[n_layers - 1 - l]
-        layer_grads.push(TpLayerGradsCache {
-            dwq: [v.clone() for v in src.dwq],
-            dwk: [v.clone() for v in src.dwk],
-            dwv: [v.clone() for v in src.dwv],
-            dwo: [v.clone() for v in src.dwo],
-            d_attn_sc: if src.d_attn_sc is .Some(v) { .Some(v.clone()) } else { .None },
-            d_attn_bi: if src.d_attn_bi is .Some(v) { .Some(v.clone()) } else { .None },
-            dw1: [v.clone() for v in src.dw1],
-            dw_up: [v.clone() for v in src.dw_up],
-            dw2: [v.clone() for v in src.dw2],
-            d_ffn_sc: if src.d_ffn_sc is .Some(v) { .Some(v.clone()) } else { .None },
-            d_ffn_bi: if src.d_ffn_bi is .Some(v) { .Some(v.clone()) } else { .None },
-        })
-    }
-
-    let emb_grads = vocab_emb_backward_shards(s.embed, cur_dy)?
-    tp_transformer_finish_step(
-        mut s, loss, emb_grads, layer_grads, head_dw_shards, final_sc_v, final_bi_v,
-    ) { mut opts => step_multi_opt_seq(mut opts)? }?
+    tp_transformer_train_core(
+        mut s, token_ids, targets,
+        { handles, prefix => run_handles_forward(handles, prefix)? },
+        { mut opts => step_multi_opt_seq(mut opts)? },
+    )?
 }
 
 /// Runs one full multi-layer Megatron Tensor-Parallel Transformer LM training step with concurrent
@@ -2531,93 +1968,11 @@ pub fn TensorParallelTransformerSession.train_step_parallel(
     token_ids: [u64],
     targets: [u64],
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    let n_layers = s.layers.len()
-    let ids_f32 = tp_validate_token_ids(token_ids, s.embed.num_tokens, s.embed.vocab_size)?
-    broadcast_to_handles(s.embed.handles, s.embed.ids_slot, ids_f32)?
-    tp_run_handles_forward_par(s.embed.handles, s.embed.fwd_prefix)?
-    let emb_slots: [u64; 1] = [s.embed.y_partial_slot]
-    let emb_elems: [u64; 1] = [s.embed.out_elems]
-    tp_allreduce_slots(s.embed.handles, s.embed.pg, emb_slots, emb_elems, .Sum)?
-    let h = read_slot_tensor_with_elems(
-        s.embed.handles[0], s.embed.y_partial_slot,
-        [s.cfg.batch, s.cfg.seq_len, s.cfg.dim], s.embed.out_elems,
+    tp_transformer_train_core(
+        mut s, token_ids, targets,
+        { handles, prefix => tp_run_handles_forward_par(handles, prefix)? },
+        { mut opts => step_multi_opt_par(mut opts)? },
     )?
-
-    for l in 0..n_layers {
-        let attn = s.layers[l].attn
-        tp_prenorm_forward_into(attn.pre_norm, h, attn.handles, attn.x_slot)?
-        tp_run_handles_forward_par(attn.handles, attn.fwd_prefix)?
-        let aslots: [u64; 1] = [attn.y_partial_slot]
-        let aelems: [u64; 1] = [attn.out_elems]
-        tp_allreduce_slots(attn.handles, attn.pg, aslots, aelems, .Sum)?
-        h = tp_attn_finalize_output(attn, h)?
-        h = tp_ffn_block_forward_par(s.layers[l].ffn, s.pg, h)?
-    }
-    let normed = tp_final_norm_forward(s.final_norm, h)?
-    let (loss, dy_normed, head_dw_shards, _head_db) =
-        vocab_lm_ce_loss_and_bwd_shards(s.lm_head, normed, targets)?
-
-    let (cur_dy, final_sc_t, final_bi_t) = tp_final_norm_backward(s.final_norm, dy_normed)?
-    let final_sc_v: Option<Vec<f32>> = if final_sc_t is .Some(t) { .Some(t.data().to_vec()) } else { .None }
-    let final_bi_v: Option<Vec<f32>> = if final_bi_t is .Some(t) { .Some(t.data().to_vec()) } else { .None }
-
-    let rev_layer_grads: Vec<TpLayerGradsCache> = Vec.with_capacity(n_layers)
-    for rev in 0..n_layers {
-        let l = n_layers - 1 - rev
-        let ffn = s.layers[l].ffn
-        broadcast_to_handles(ffn.handles, ffn.dy_slot, cur_dy.data())?
-        tp_run_handles_forward_par(ffn.handles, ffn.plan_count)?
-        let (dy_after_ffn, dw1, dw_up, dw2, d_ffn_sc_t, d_ffn_bi_t) =
-            tp_ffn_block_backward_collect(ffn, s.pg, cur_dy)?
-
-        let attn = s.layers[l].attn
-        broadcast_to_handles(attn.handles, attn.dy_slot, dy_after_ffn.data())?
-        tp_run_handles_forward_par(attn.handles, attn.plan_count)?
-        let (dy_after_attn, dwq, dwk, dwv, dwo, _dbo, d_attn_sc_t, d_attn_bi_t) =
-            tp_attn_collect_bwd_results(attn, dy_after_ffn, attn.handles.len())?
-        cur_dy = move dy_after_attn
-        rev_layer_grads.push(TpLayerGradsCache {
-            dwq,
-            dwk,
-            dwv,
-            dwo,
-            d_attn_sc: if d_attn_sc_t is .Some(t) { .Some(t.data().to_vec()) } else { .None },
-            d_attn_bi: if d_attn_bi_t is .Some(t) { .Some(t.data().to_vec()) } else { .None },
-            dw1,
-            dw_up,
-            dw2,
-            d_ffn_sc: if d_ffn_sc_t is .Some(t) { .Some(t.data().to_vec()) } else { .None },
-            d_ffn_bi: if d_ffn_bi_t is .Some(t) { .Some(t.data().to_vec()) } else { .None },
-        })
-    }
-
-    let layer_grads: Vec<TpLayerGradsCache> = Vec.with_capacity(n_layers)
-    for l in 0..n_layers {
-        let src = rev_layer_grads[n_layers - 1 - l]
-        layer_grads.push(TpLayerGradsCache {
-            dwq: [v.clone() for v in src.dwq],
-            dwk: [v.clone() for v in src.dwk],
-            dwv: [v.clone() for v in src.dwv],
-            dwo: [v.clone() for v in src.dwo],
-            d_attn_sc: if src.d_attn_sc is .Some(v) { .Some(v.clone()) } else { .None },
-            d_attn_bi: if src.d_attn_bi is .Some(v) { .Some(v.clone()) } else { .None },
-            dw1: [v.clone() for v in src.dw1],
-            dw_up: [v.clone() for v in src.dw_up],
-            dw2: [v.clone() for v in src.dw2],
-            d_ffn_sc: if src.d_ffn_sc is .Some(v) { .Some(v.clone()) } else { .None },
-            d_ffn_bi: if src.d_ffn_bi is .Some(v) { .Some(v.clone()) } else { .None },
-        })
-    }
-
-    broadcast_to_handles(s.embed.handles, s.embed.dy_slot, cur_dy.data())?
-    tp_run_handles_forward_par(s.embed.handles, s.embed.plan_count)?
-    let emb_grads: Vec<Vec<f32>> = [
-        read_slot_vec(eh, s.embed.dw_slot, s.embed.local_vocab * s.embed.dim)?
-        for eh in s.embed.handles
-    ]
-    tp_transformer_finish_step(
-        mut s, loss, emb_grads, layer_grads, head_dw_shards, final_sc_v, final_bi_v,
-    ) { mut opts => step_multi_opt_par(mut opts)? }?
 }
 
 /// Updates the learning rate on every rank's sharded optimizer.
@@ -2638,31 +1993,24 @@ pub fn TensorParallelTransformerSession.reconstruct_weights(
     let .Some(final_norm_scale) = fn_sc_opt else { fail Error.InvalidPlan }
 
     let layer_weights: Vec<TpTransformerLayerWeights> = Vec.with_capacity(s.layers.len())
-    let dim = s.cfg.dim
-    for l in 0..s.layers.len() {
-        let aw = s.layers[l].attn.reconstruct_weights()?
+    for layer in s.layers {
+        let aw = layer.attn.reconstruct_weights()?
         let .Some(attn_norm_scale) = aw.norm_scale else { fail Error.InvalidPlan }
-        let ffn = s.layers[l].ffn
+        let ffn = layer.ffn
         let (ffn_sc_opt, ffn_norm_bias) = tp_prenorm_read_params(ffn.pre_norm)?
         let .Some(ffn_norm_scale) = ffn_sc_opt else { fail Error.InvalidPlan }
 
-        let w1_s: Vec<heme.Tensor> = Vec.with_capacity(ffn.handles.len())
-        let wu_s: Vec<heme.Tensor> = Vec.with_capacity(ffn.handles.len())
-        let w2_s: Vec<heme.Tensor> = Vec.with_capacity(ffn.handles.len())
-        for fh in ffn.handles {
-            w1_s.push(read_slot_tensor(fh, ffn.w1_slot, [dim, ffn.local_hidden])?)
-            if ffn.w_up_slot is .Some(wus) {
-                wu_s.push(read_slot_tensor(fh, wus, [dim, ffn.local_hidden])?)
-            }
-            w2_s.push(read_slot_tensor(fh, ffn.w2_slot, [ffn.local_hidden, dim])?)
-        }
-        let ffn_w1 = heme.Tensor.concat(w1_s, 1)?
-        let ffn_w_up: Option<heme.Tensor> = if ffn.is_swiglu {
-            .Some(heme.Tensor.concat(wu_s, 1)?)
+        let n = ffn.op.n_inputs - 1
+        let parts = read_part_tensors(
+            ffn.op.handles, tp_ffn_parts(ffn, ffn.op.in_slots[1..n + 1])[..n],
+        )?
+        let ffn_w1 = heme.Tensor.concat(parts[0], 1)?
+        let ffn_w_up: Option<heme.Tensor> = if n == 3 {
+            .Some(heme.Tensor.concat(parts[1], 1)?)
         } else {
             .None
         }
-        let ffn_w2 = heme.Tensor.concat(w2_s, 0)?
+        let ffn_w2 = heme.Tensor.concat(parts[n - 1], 0)?
         layer_weights.push(TpTransformerLayerWeights {
             attn_norm_scale,
             attn_norm_bias: aw.norm_bias,

@@ -39,82 +39,48 @@ pub linear struct Zero1DistributedSession {
     priv pg: Option<ProcessGroup>
 }
 
-priv fn z1_is_ranked(s: Zero1DistributedSession) -> bool {
-    if s.pg is .Some(pg) { !pg.is_local_group } else { false }
+// --- Optimizer shards and the step that ZeRO-1 and ZeRO-2 share ---
+
+/// Which rank owns each parameter, the optimizers of the ranks this process runs, and the
+/// buffers that move gradients in and updated parameters out.
+priv struct ZeroShards {
+    priv opts: Vec<SurrogateOpt>
+    priv param_owner: Vec<u64>
+    priv param_opt_slot: Vec<u64>
+    priv grad_opt_slot: Vec<u64>
+    priv param_shard_offset: Vec<u64>
+    priv owned_counts: Vec<u64>
+    priv owned_byte_counts: Vec<u64>
+    priv comm_buf: FlatCollectiveBuf
+    priv packer: FlatParamPacker
+    priv accum: HostAccum
 }
 
-priv fn z1_ranked_self(s: Zero1DistributedSession) -> Option<u64> {
-    if s.pg is .Some(pg) && !pg.is_local_group {
-        .Some(pg.rank_id.to_u64())
-    } else {
-        .None
-    }
-}
-
-priv fn z1_comm_handle(s: Zero1DistributedSession) -> u64 {
-    if s.pg is .Some(pg) && !pg.is_local_group { pg.comm_handle } else { 0 }
-}
-
-priv fn zero1_open_core(
-    mut g: heme.Graph,
-    loss: heme.Node,
+/// Splits the parameters over all ranks by size (longest first, ~1/W bytes each) and opens the
+/// optimizers of the ranks that run in this process.
+priv fn zero_open_shards(
+    init_params: [heme.Tensor],
+    param_elems: [u64],
     optimizer: heme.Optimizer,
     config: heme.TrainConfig,
     path: str,
     devices: [i32],
-    world: u64,
-    ranked_self: Option<u64>,
-    comm_handle: u64,
-    bucket_bytes: u64,
+    span: RankSpan,
     options: SessionOptions,
-    move pg_opt: Option<ProcessGroup>,
-) -> Zero1DistributedSession needs { Native } fails { Error, heme.Error } {
-    errdefer {
-        if move pg_opt is .Some(pg) { ProcessGroup.close(move pg) }
-    }
-    validate_dist_train_config(config)?
-    let gradients = dist_backward(mut g, loss)?
-    let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
-        collect_grad_targets(mut g, gradients, true)?
-    let loss_sink = ensure_sink(mut g, loss)?
-    let param_elems = [t.numel() for t in init_params]
-    let plan = compile_plan(g, options)?
-    let handles = open_replicas(g, plan, path, devices, options)?
-    plan.ops = []
+) -> ZeroShards needs { Native } fails { Error, heme.Error } {
     let opts: Vec<SurrogateOpt> = Vec.with_capacity(devices.len())
-    errdefer {
-        close_surrogate_opts(opts)
-        close_handles(handles)
-    }
-
-    let loss_slot = slot(plan, loss_sink)
-    let param_slots = [slot(plan, n) for n in param_nodes]
-    let grad_slots = [slot(plan, n) for n in grad_nodes]
-    let aux_src_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    let aux_tgt_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    let aux_elems: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    for u in aux_updates {
-        let sb = plan_lookup(plan, u.source)?
-        let tb = plan_lookup(plan, u.target)?
-        aux_src_slots.push(sb.slot)
-        aux_tgt_slots.push(tb.slot)
-        aux_elems.push(sb.numel)
-    }
-    let aux_buckets = partition_slot_buckets_elems(aux_src_slots, aux_elems, bucket_bytes)
-    let rng_slots = [slot(plan, n) for n in rng_counters]
-
-    // Balanced size-aware LPT parameter partitioning across `world` ranks (~1/W bytes per rank).
-    let n_params = param_nodes.len()
-    let param_owner = dist_lpt_assign_owners(param_elems, world)
+    errdefer close_surrogate_opts(opts)
+    let n_params = param_elems.len()
+    let param_owner = dist_lpt_assign_owners(param_elems, span.world)
     let param_opt_slot = Vec.filled(n_params, 0u64)
     let grad_opt_slot = Vec.filled(n_params, 0u64)
     let param_shard_offset = Vec.filled(n_params, 0u64)
-    let owned_counts = Vec.filled(world, 0u64)
-    let owned_param_byte_counts = Vec.filled(world, 0u64)
+    let owned_counts = Vec.filled(span.world, 0u64)
+    let owned_byte_counts = Vec.filled(span.world, 0u64)
     let max_shard_elems: u64 = 1
     let local_cfg = sharded_local_config(config)
 
-    for r in 0..world {
+    for r in 0..span.world {
         let shard_indices: Vec<u64> = []
         let shard_tensors: Vec<heme.Tensor> = []
         let rank_off: u64 = 0
@@ -128,17 +94,15 @@ priv fn zero1_open_core(
         }
         if rank_off > max_shard_elems { max_shard_elems = rank_off }
         owned_counts[r] = shard_indices.len()
-        owned_param_byte_counts[r] = rank_off * 4
+        owned_byte_counts[r] = rank_off * 4
 
-        let build_opt = if ranked_self is .Some(my_r) { r == my_r } else { true }
-        if !build_opt { continue }
-        let dev_ord = if ranked_self.is_some() { devices[0] } else { devices[r] }
+        let .Some(device) = span_device(span, devices, r) else { continue }
         if shard_tensors.is_empty() {
             opts.push(empty_surrogate_opt())
             continue
         }
         let surr = open_surrogate_optimizer(
-            shard_tensors, optimizer, local_cfg, path, dev_ord, options,
+            shard_tensors, optimizer, local_cfg, path, device, options,
         )?
         for local_i in 0..shard_indices.len() {
             let pi = shard_indices[local_i]
@@ -148,23 +112,345 @@ priv fn zero1_open_core(
         opts.push(move surr)
     }
 
-    let comm_buf = if ranked_self.is_some() {
-        open_flat_collective_buf_ranked(path, devices[0], world, comm_handle, max_shard_elems)?
-    } else {
-        open_flat_collective_buf(path, devices, max_shard_elems)?
-    }
+    let comm_buf = open_span_collective_buf(path, devices, span, max_shard_elems)?
     errdefer close_flat_collective_buf(comm_buf)
     let packer = open_flat_param_packer(path, devices, param_elems)?
-
-    let accum_elems: Vec<u64> = if ranked_self is .Some(my_r) {
-        let owned_e: Vec<u64> = []
-        for pi in 0..param_elems.len() {
-            if param_owner[pi] == my_r { owned_e.push(param_elems[pi]) }
-        }
-        owned_e
+    let accum_elems: Vec<u64> = if span.ranked_self is .Some(my_r) {
+        [param_elems[pi] for pi in 0..n_params if param_owner[pi] == my_r]
     } else {
-        param_elems.clone()
+        param_elems.to_vec()
     }
+    ZeroShards {
+        opts,
+        param_owner,
+        param_opt_slot,
+        grad_opt_slot,
+        param_shard_offset,
+        owned_counts,
+        owned_byte_counts,
+        comm_buf,
+        packer,
+        accum: host_accum_new(config, accum_elems),
+    }
+}
+
+/// Writes a parameter's new value to the optimizer that owns it, when this process runs it.
+priv fn zero_write_owned_param(
+    opts: [SurrogateOpt],
+    param_nodes: [heme.Node],
+    param_owner: [u64],
+    param_opt_slot: [u64],
+    ranked_self: Option<u64>,
+    node: heme.Node,
+    value: heme.Tensor,
+) needs { Native } fails { Error } {
+    for pi in 0..param_nodes.len() {
+        if param_nodes[pi] == node {
+            let local = if ranked_self is .Some(my_r) {
+                if param_owner[pi] != my_r { return }
+                0
+            } else {
+                param_owner[pi]
+            }
+            if opts[local].handle != 0 {
+                check_status(Native.write(opts[local].handle, param_opt_slot[pi], value.data()))?
+            }
+            return
+        }
+    }
+}
+
+/// What one step reads from a ZeRO session. Losses, gradients and new aux values are in
+/// `src_handles`; parameters, aux buffers and RNG counters live in `dst_handles`. ZeRO-1 uses
+/// the same handles for both.
+priv struct ZeroStep {
+    priv src_handles: [u64]
+    priv grad_slots: [u64]
+    priv aux_src_slots: [u64]
+    priv dst_handles: [u64]
+    priv param_slots: [u64]
+    priv aux_tgt_slots: [u64]
+    priv aux_elems: [u64]
+    priv aux_buckets: [Vec<u64>]
+    priv rng_slots: [u64]
+    priv param_elems: [u64]
+    priv param_owner: [u64]
+    priv param_opt_slot: [u64]
+    priv grad_opt_slot: [u64]
+    priv param_shard_offset: [u64]
+    priv comm_buf: view FlatCollectiveBuf
+    priv packer: view FlatParamPacker
+    // Set only when the group spans several processes.
+    priv pg: Option<view ProcessGroup>
+}
+
+priv fn zero_reduce_aux_and_rng(
+    z: ZeroStep,
+) -> ReplicaAuxRng needs { Native } fails { Error, heme.Error } {
+    let comm_h = if z.pg is .Some(pg) { pg.comm_handle } else { 0 }
+    ReplicaAuxRng {
+        aux_bufs: reduce_aux_checked(
+            comm_h, z.src_handles, z.aux_src_slots, z.aux_elems, z.aux_buckets,
+        )?,
+        aux_target_slots: z.aux_tgt_slots.to_vec(),
+        rng_slots: z.rng_slots.to_vec(),
+        next_rngs: read_next_rngs(z.dst_handles, z.rng_slots)?,
+    }
+}
+
+priv fn zero_commit_aux_rng_device(
+    z: ZeroStep,
+    aux_rng: ReplicaAuxRng,
+) needs { Native } fails { Error } {
+    commit_aux_d2d(z.dst_handles, z.aux_tgt_slots, z.src_handles, z.aux_src_slots, z.aux_elems)?
+    write_next_rngs(z.dst_handles, aux_rng.rng_slots, aux_rng.next_rngs)?
+}
+
+/// Reduces gradients straight into the owning optimizers on the device; `false` when the backend
+/// cannot.
+priv fn zero_reduce_grads_device(
+    z: ZeroStep,
+    opts: [SurrogateOpt],
+    ranked_self: Option<u64>,
+) -> bool needs { Native } fails { Error } {
+    reduce_scatter_sharded_grads_device(
+        z.comm_buf, z.packer, z.src_handles, z.grad_slots, opts, z.param_elems,
+        z.param_owner, z.grad_opt_slot, z.param_shard_offset, ranked_self,
+    )?
+}
+
+priv fn zero_allgather_device(
+    z: ZeroStep,
+    opts: [SurrogateOpt],
+    ranked_self: Option<u64>,
+) -> bool needs { Native } fails { Error } {
+    allgather_sharded_params_device(
+        z.comm_buf, z.packer, opts, z.dst_handles, z.param_slots, z.param_elems,
+        z.param_owner, z.param_opt_slot, z.param_shard_offset, ranked_self,
+    )?
+}
+
+/// Accumulates, clips and writes host-reduced gradients to their owners; `.None` when this
+/// micro-step only accumulates.
+priv fn zero_stage_grads(
+    z: ZeroStep,
+    opts: [SurrogateOpt],
+    mut accum: HostAccum,
+    move grads: Vec<Vec<f32>>,
+) -> Option<ReplicaAuxRng> needs { Native } fails { Error, heme.Error } {
+    let aux_rng = zero_reduce_aux_and_rng(z)?
+    let HostAccumResult { should_step, next_acc, step_grads } = host_accum_prepare(accum, move grads)?
+    if !should_step {
+        host_accum_commit_pending(mut accum, move next_acc)
+        commit_replica_aux_and_rng(z.dst_handles, aux_rng)?
+        return .None
+    }
+    for pi in 0..z.param_elems.len() {
+        let owner = z.param_owner[pi]
+        check_status(Native.write(opts[owner].handle, z.grad_opt_slot[pi], step_grads[pi]))?
+    }
+    .Some(move aux_rng)
+}
+
+/// Host ReduceScatter(Mean) for one rank of a multi-node group; returns this rank's flat shard.
+priv fn zero_reduce_grads_ranked_host(
+    z: ZeroStep,
+) -> Vec<Vec<f32>> needs { Native } fails { Error, heme.Error } {
+    let flat = Vec.filled(z.comm_buf.full_elems, 0.0f32)
+    read_grads_by_owner(
+        z.src_handles[0], z.grad_slots, z.param_elems, z.param_owner, z.param_shard_offset,
+        z.comm_buf.shard_elems, mut flat.view_of_mut(),
+    )?
+    flat_reduce_scatter(z.comm_buf, [move flat], .Mean)?
+}
+
+priv fn zero_ranked_step(
+    z: ZeroStep,
+    pg: ProcessGroup,
+    opts: [SurrogateOpt],
+    mut accum: HostAccum,
+) needs { Native } fails { Error, heme.Error } {
+    let my_r = pg.rank_id.to_u64()
+    let aux_rng = zero_reduce_aux_and_rng(z)?
+
+    if !accum.enabled && !(accum.clip is .Norm { .. }) {
+        if !zero_reduce_grads_device(z, opts, .Some(my_r))? {
+            let shards = zero_reduce_grads_ranked_host(z)?
+            let my_sh = shards[0].view_of()
+            let local_nf = false
+            for pi in 0..z.param_elems.len() {
+                if z.param_owner[pi] == my_r {
+                    let off = z.param_shard_offset[pi]
+                    let slice = my_sh[off..off + z.param_elems[pi]]
+                    for v in slice { if !v.is_finite() { local_nf = true } }
+                }
+            }
+            let any_nf = pg_allreduce_scalar(pg, if local_nf { 1.0 } else { 0.0 }, .Max)?
+            if any_nf > 0.0 { fail Error.NonFinite }
+            for pi in 0..z.param_elems.len() {
+                if z.param_owner[pi] == my_r {
+                    let off = z.param_shard_offset[pi]
+                    check_status(Native.write(
+                        opts[0].handle, z.grad_opt_slot[pi], my_sh[off..off + z.param_elems[pi]],
+                    ))?
+                }
+            }
+        }
+        step_ranked_opt_atomic(opts[0], pg)?
+    } else {
+        // Ranked path with global L2 GradClip.Norm (and optional accum_steps > 1):
+        // ReduceScatter gradients, accumulate across `accum_steps`, compute distributed global
+        // squared L2 norm via scalar AllReduce(Sum), step atomically with rollback, and AllGather.
+        let shards = zero_reduce_grads_ranked_host(z)?
+        let my_sh = shards[0].view_of()
+        let owned_grads: Vec<Vec<f32>> = []
+        let owned_pis: Vec<u64> = []
+        for pi in 0..z.param_elems.len() {
+            if z.param_owner[pi] == my_r {
+                let off = z.param_shard_offset[pi]
+                owned_grads.push(my_sh[off..off + z.param_elems[pi]].to_vec())
+                owned_pis.push(pi)
+            }
+        }
+        let HostAccumResult { should_step, next_acc, step_grads } =
+            host_accum_prepare_ranked(accum, pg, move owned_grads)?
+        if !should_step {
+            host_accum_commit_pending(mut accum, move next_acc)
+            zero_commit_aux_rng_device(z, aux_rng)?
+            return
+        }
+        for i in 0..owned_pis.len() {
+            check_status(Native.write(opts[0].handle, z.grad_opt_slot[owned_pis[i]], step_grads[i]))?
+        }
+        step_ranked_opt_atomic(opts[0], pg)?
+        host_accum_reset(mut accum)
+    }
+
+    if !zero_allgather_device(z, opts, .Some(my_r))? {
+        let gathered = allgather_ranked_params(
+            z.comm_buf, opts[0], z.param_elems, z.param_owner, z.param_opt_slot,
+            z.param_shard_offset, my_r,
+        )?
+        broadcast_sharded_params(
+            z.dst_handles, z.param_slots, z.param_elems, z.param_owner, z.param_shard_offset,
+            z.comm_buf.shard_elems, gathered,
+        )?
+    }
+    zero_commit_aux_rng_device(z, aux_rng)?
+}
+
+/// Everything after the losses: reduce gradients into the owning optimizers, step them, and
+/// publish the updated parameters. The callbacks run the parts that may use several threads;
+/// a multi-node rank has one device and needs none of them.
+priv fn zero_step(
+    z: ZeroStep,
+    mut opts: [SurrogateOpt],
+    mut accum: HostAccum,
+    mean_loss: f32,
+    reduce: (ZeroStep) -> Vec<Vec<f32>> fails E,
+    step_opts: (mut [SurrogateOpt]) -> () fails E,
+    broadcast: (ZeroStep, [f32]) -> () fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
+    if z.pg is .Some(pg) {
+        zero_ranked_step(z, pg, opts, mut accum)?
+        return mean_loss
+    }
+    let staged: Option<ReplicaAuxRng> = .None
+    if !accum.enabled && !(accum.clip is .Norm { .. }) {
+        let aux_rng = zero_reduce_aux_and_rng(z)?
+        if zero_reduce_grads_device(z, opts, .None)? { staged = .Some(move aux_rng) }
+    }
+    if staged.is_none() {
+        let grads = reduce(z)?
+        staged = zero_stage_grads(z, opts, mut accum, move grads)?
+    }
+    let .Some(aux_rng) = staged else { return mean_loss }
+    step_opts(mut opts)?
+    host_accum_reset(mut accum)
+    if zero_allgather_device(z, opts, .None)? {
+        zero_commit_aux_rng_device(z, aux_rng)?
+        return mean_loss
+    }
+    let gathered = allgather_sharded_params(
+        z.comm_buf, opts, z.param_elems, z.param_owner, z.param_opt_slot, z.param_shard_offset,
+    )?
+    broadcast(z, gathered)?
+    commit_replica_aux_and_rng(z.dst_handles, aux_rng)?
+    mean_loss
+}
+
+priv fn zero_step_seq(
+    z: ZeroStep,
+    mut opts: [SurrogateOpt],
+    mut accum: HostAccum,
+    mean_loss: f32,
+) -> f32 needs { Native } fails { Error, heme.Error } {
+    zero_step(
+        z, mut opts, mut accum, mean_loss,
+        { w => reduce_scatter_sharded_grads(
+            w.comm_buf, w.src_handles, w.grad_slots, w.param_elems, w.param_owner, w.param_shard_offset,
+        )? },
+        { mut o => step_multi_opt_seq(mut o)? },
+        { w, gathered => broadcast_sharded_params(
+            w.dst_handles, w.param_slots, w.param_elems, w.param_owner, w.param_shard_offset,
+            w.comm_buf.shard_elems, gathered,
+        )? },
+    )?
+}
+
+priv fn zero_step_par(
+    z: ZeroStep,
+    mut opts: [SurrogateOpt],
+    mut accum: HostAccum,
+    mean_loss: f32,
+) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
+    zero_step(
+        z, mut opts, mut accum, mean_loss,
+        { w => reduce_scatter_sharded_grads_par(
+            w.comm_buf, w.src_handles, w.grad_slots, w.param_elems, w.param_owner, w.param_shard_offset,
+        )? },
+        { mut o => step_multi_opt_par(mut o)? },
+        { w, gathered => par_broadcast_sharded_params(
+            w.dst_handles, w.param_slots, w.param_elems, w.param_owner, w.param_shard_offset,
+            w.comm_buf.shard_elems, gathered,
+        )? },
+    )?
+}
+
+priv fn zero1_open_core(
+    mut g: heme.Graph,
+    loss: heme.Node,
+    optimizer: heme.Optimizer,
+    config: heme.TrainConfig,
+    path: str,
+    devices: [i32],
+    span: RankSpan,
+    bucket_bytes: u64,
+    options: SessionOptions,
+    move pg_opt: Option<ProcessGroup>,
+) -> Zero1DistributedSession needs { Native } fails { Error, heme.Error } {
+    errdefer close_group(move pg_opt)
+    validate_dist_train_config(config)?
+    let gradients = dist_backward(mut g, loss)?
+    let GradTargets { param_nodes, grad_nodes, init_params, aux_updates, rng_counters } =
+        collect_grad_targets(mut g, gradients, true)?
+    let loss_sink = ensure_sink(mut g, loss)?
+    let param_elems = [t.numel() for t in init_params]
+    let plan = compile_plan(g, options)?
+    let handles = open_replicas(g, plan, path, devices, options)?
+    plan.ops = []
+    errdefer close_handles(handles)
+
+    let loss_slot = slot(plan, loss_sink)
+    let param_slots = [slot(plan, n) for n in param_nodes]
+    let grad_slots = [slot(plan, n) for n in grad_nodes]
+    let AuxSlots { src: aux_src_slots, tgt: aux_tgt_slots, elems: aux_elems, buckets: aux_buckets } =
+        plan_aux_slots(plan, aux_updates, bucket_bytes)?
+    let rng_slots = [slot(plan, n) for n in rng_counters]
+    let ZeroShards {
+        opts, param_owner, param_opt_slot, grad_opt_slot, param_shard_offset, owned_counts,
+        owned_byte_counts: owned_param_byte_counts, comm_buf, packer, accum,
+    } = zero_open_shards(init_params, param_elems, optimizer, config, path, devices, span, options)?
 
     Zero1DistributedSession {
         handles,
@@ -182,7 +468,7 @@ priv fn zero1_open_core(
         aux_buckets,
         rng_slots,
         mode_node: g.mode_node(),
-        accum: host_accum_new(config, accum_elems),
+        accum,
         ready: Vec.filled(devices.len(), 0u64),
         opts,
         param_owner,
@@ -209,7 +495,7 @@ pub fn Zero1DistributedSession.open(
 ) -> Zero1DistributedSession needs { Native } fails { Error, heme.Error } {
     validate_devices(devices)?
     zero1_open_core(
-        mut g, loss, optimizer, config, path, devices, devices.len(), .None, 0,
+        mut g, loss, optimizer, config, path, devices, local_span(devices),
         PG_DEFAULT_BUCKET_BYTES, options, .None,
     )?
 }
@@ -226,13 +512,10 @@ pub fn Zero1DistributedSession.open_with_pg(
 ) -> Zero1DistributedSession needs { Native } fails { Error, heme.Error } {
     let path = pg.backend_path()
     let devices = pg.devices().to_vec()
-    let world = pg.world.to_u64()
-    let ranked_self: Option<u64> = if pg.is_local_group { .None } else { .Some(pg.rank_id.to_u64()) }
-    let comm_h = if pg.is_local_group { 0 } else { pg.comm_handle }
+    let span = group_span(pg)
     let bucket_bytes = pg.bucket_bytes()
     zero1_open_core(
-        mut g, loss, optimizer, config, path, devices, world, ranked_self, comm_h,
-        bucket_bytes, options, .Some(move pg),
+        mut g, loss, optimizer, config, path, devices, span, bucket_bytes, options, .Some(move pg),
     )?
 }
 
@@ -244,7 +527,7 @@ pub fn Zero1DistributedSession.close(move s: Zero1DistributedSession) needs { Na
     close_flat_collective_buf(comm_buf)
     close_surrogate_opts(opts)
     close_handles(handles)
-    if move pg is .Some(group) { ProcessGroup.close(move group) }
+    close_group(move pg)
 }
 
 /// Returns the total number of participating ranks (`W`) in this ZeRO-1 session.
@@ -257,7 +540,7 @@ pub fn Zero1DistributedSession.rank(s: Zero1DistributedSession) -> i32 {
 }
 /// Returns `true` when backed by a ranked multi-node `ProcessGroup`.
 pub fn Zero1DistributedSession.is_multi_node(s: Zero1DistributedSession) -> bool {
-    z1_is_ranked(s)
+    ranked_group(s.pg).is_some()
 }
 /// Returns a borrowed slice of the device ordinals owned by this session in rank order.
 pub fn Zero1DistributedSession.devices(s: Zero1DistributedSession) -> [i32] from { s } {
@@ -296,19 +579,9 @@ pub fn Zero1DistributedSession.assign_local(
     let target_slot = assign_leaf_slot(s.plan, node, value.shape())?
     reset_ready(mut s.ready.view_of_mut())
     check_status(Native.write(s.handles[0], target_slot, value.data()))?
-    for pi in 0..s.param_nodes.len() {
-        if s.param_nodes[pi] == node {
-            let owner = s.param_owner[pi]
-            if z1_ranked_self(s) is .Some(my_r) {
-                if owner == my_r && s.opts[0].handle != 0 {
-                    check_status(Native.write(s.opts[0].handle, s.param_opt_slot[pi], value.data()))?
-                }
-            } else if s.opts[owner].handle != 0 {
-                check_status(Native.write(s.opts[owner].handle, s.param_opt_slot[pi], value.data()))?
-            }
-            break
-        }
-    }
+    zero_write_owned_param(
+        s.opts, s.param_nodes, s.param_owner, s.param_opt_slot, group_ranked_self(s.pg), node, value,
+    )?
 }
 
 /// Broadcasts `value` to leaf `node` across all replicas and updates its owning rank's optimizer slot.
@@ -320,19 +593,9 @@ pub fn Zero1DistributedSession.assign_all(
     let target_slot = assign_leaf_slot(s.plan, node, value.shape())?
     reset_ready(mut s.ready.view_of_mut())
     broadcast_to_handles(s.handles, target_slot, value.data())?
-    for pi in 0..s.param_nodes.len() {
-        if s.param_nodes[pi] == node {
-            let owner = s.param_owner[pi]
-            if z1_ranked_self(s) is .Some(my_r) {
-                if owner == my_r && s.opts[0].handle != 0 {
-                    check_status(Native.write(s.opts[0].handle, s.param_opt_slot[pi], value.data()))?
-                }
-            } else if s.opts[owner].handle != 0 {
-                check_status(Native.write(s.opts[owner].handle, s.param_opt_slot[pi], value.data()))?
-            }
-            break
-        }
-    }
+    zero_write_owned_param(
+        s.opts, s.param_nodes, s.param_owner, s.param_opt_slot, group_ranked_self(s.pg), node, value,
+    )?
 }
 
 /// Runs forward evaluation up to `output` on the local rank's handle (`handles[0]`).
@@ -347,241 +610,34 @@ pub fn Zero1DistributedSession.forward_local(
     read_slot_tensor_with_elems(s.handles[0], step.slot, plan_shape(s.plan, step), step.numel)?
 }
 
-priv fn zero1_reduce_aux_and_rng(
-    s: Zero1DistributedSession,
-) -> ReplicaAuxRng needs { Native } fails { Error, heme.Error } {
-    let comm_h = z1_comm_handle(s)
-    let aux_bufs: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_slots.len())
-    if !s.aux_src_slots.is_empty() {
-        let aux_work = bucketed_allreduce_prepartitioned_comm(
-            comm_h, s.handles, s.aux_src_slots, s.aux_elems, s.aux_buckets, .Mean,
-        )?
-        aux_work.wait()?
-        for i in 0..s.aux_src_slots.len() {
-            aux_bufs.push(read_slot_vec(s.handles[0], s.aux_src_slots[i], s.aux_elems[i])?)
-        }
-        check_grads_finite(aux_bufs)?
-    }
-
-    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
-    if !s.rng_slots.is_empty() {
-        for h in s.handles {
-            next_rngs.push(read_next_rng_values(h, s.rng_slots)?)
-        }
-    }
-    ReplicaAuxRng {
-        aux_bufs,
-        aux_target_slots: s.aux_tgt_slots.clone(),
-        rng_slots: s.rng_slots.clone(),
-        next_rngs,
-    }
-}
-
-priv fn zero1_commit_aux_rng_device(
-    s: Zero1DistributedSession,
-    aux_rng: ReplicaAuxRng,
-) needs { Native } fails { Error } {
-    if !s.aux_src_slots.is_empty() {
-        for r in 0..s.handles.len() {
-            for ai in 0..s.aux_src_slots.len() {
-                copy_slot_d2d_or_fallback(
-                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
-                    s.aux_elems[ai],
-                )?
-            }
-        }
-    }
-    if !aux_rng.rng_slots.is_empty() {
-        for r in 0..s.handles.len() {
-            write_rng_values(s.handles[r], aux_rng.rng_slots, aux_rng.next_rngs[r])?
-        }
-    }
-}
-
-priv fn zero1_stage_grads(
+priv fn zero1_finish_step(
     mut s: Zero1DistributedSession,
-    move grads: Vec<Vec<f32>>,
-) -> Option<ReplicaAuxRng> needs { Native } fails { Error, heme.Error } {
-    let aux_rng = zero1_reduce_aux_and_rng(s)?
-    let HostAccumResult { should_step, next_acc, step_grads } = host_accum_prepare(s.accum, move grads)?
-    if !should_step {
-        host_accum_commit_pending(mut s.accum, move next_acc)
-        commit_replica_aux_and_rng(s.handles, aux_rng)?
-        return .None
-    }
-    for pi in 0..s.param_slots.len() {
-        let owner = s.param_owner[pi]
-        check_status(Native.write(s.opts[owner].handle, s.grad_opt_slot[pi], step_grads[pi]))?
-    }
-    .Some(move aux_rng)
-}
-
-priv fn zero1_finish_step_seq(
-    mut s: Zero1DistributedSession,
-    aux_rng: ReplicaAuxRng,
-) needs { Native } fails { Error, heme.Error } {
-    host_accum_reset(mut s.accum)
-    let ranked_self = z1_ranked_self(s)
-    if allgather_sharded_params_device(
-        s.comm_buf, s.packer, s.opts, s.handles, s.param_slots, s.param_elems,
-        s.param_owner, s.param_opt_slot, s.param_shard_offset, ranked_self,
-    )? {
-        zero1_commit_aux_rng_device(s, aux_rng)?
-        return
-    }
-    let shard_len = s.comm_buf.shard_elems
-    let gathered = allgather_sharded_params(
-        s.comm_buf, s.opts, s.param_elems, s.param_owner, s.param_opt_slot, s.param_shard_offset,
+    local_loss: f32,
+    step: (ZeroStep, mut [SurrogateOpt], mut HostAccum, f32) -> f32 fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
+    let mean_loss = group_mean_loss(s.pg, local_loss)?
+    step(
+        ZeroStep {
+            src_handles: s.handles,
+            grad_slots: s.grad_slots,
+            aux_src_slots: s.aux_src_slots,
+            dst_handles: s.handles,
+            param_slots: s.param_slots,
+            aux_tgt_slots: s.aux_tgt_slots,
+            aux_elems: s.aux_elems,
+            aux_buckets: s.aux_buckets,
+            rng_slots: s.rng_slots,
+            param_elems: s.param_elems,
+            param_owner: s.param_owner,
+            param_opt_slot: s.param_opt_slot,
+            grad_opt_slot: s.grad_opt_slot,
+            param_shard_offset: s.param_shard_offset,
+            comm_buf: s.comm_buf,
+            packer: s.packer,
+            pg: ranked_group(s.pg),
+        },
+        mut s.opts.view_of_mut(), mut s.accum, mean_loss,
     )?
-    for pi in 0..s.param_slots.len() {
-        let base = s.param_owner[pi] * shard_len + s.param_shard_offset[pi]
-        let len = s.param_elems[pi]
-        broadcast_to_handles(s.handles, s.param_slots[pi], gathered.view_of()[base..base + len])?
-    }
-    commit_replica_aux_and_rng(s.handles, aux_rng)?
-}
-
-priv fn zero1_finish_step_par(
-    mut s: Zero1DistributedSession,
-    aux_rng: ReplicaAuxRng,
-) needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    host_accum_reset(mut s.accum)
-    let ranked_self = z1_ranked_self(s)
-    if allgather_sharded_params_device(
-        s.comm_buf, s.packer, s.opts, s.handles, s.param_slots, s.param_elems,
-        s.param_owner, s.param_opt_slot, s.param_shard_offset, ranked_self,
-    )? {
-        zero1_commit_aux_rng_device(s, aux_rng)?
-        return
-    }
-    let shard_len = s.comm_buf.shard_elems
-    let gathered = allgather_sharded_params(
-        s.comm_buf, s.opts, s.param_elems, s.param_owner, s.param_opt_slot, s.param_shard_offset,
-    )?
-    par_broadcast_sharded_params(
-        s.handles, s.param_slots, s.param_elems, s.param_owner, s.param_shard_offset,
-        shard_len, gathered,
-    )?
-    commit_replica_aux_and_rng(s.handles, aux_rng)?
-}
-
-priv fn zero1_ranked_allgather_params(
-    s: Zero1DistributedSession,
-    my_r: u64,
-) needs { Native } fails { Error, heme.Error } {
-    if !allgather_sharded_params_device(
-        s.comm_buf, s.packer, s.opts, s.handles, s.param_slots, s.param_elems,
-        s.param_owner, s.param_opt_slot, s.param_shard_offset, .Some(my_r),
-    )? {
-        let my_shard = Vec.filled(s.comm_buf.shard_elems, 0.0f32)
-        for pi in 0..s.param_elems.len() {
-            if s.param_owner[pi] == my_r {
-                let off = s.param_shard_offset[pi]
-                let len = s.param_elems[pi]
-                check_status(Native.read(
-                    s.opts[0].handle, s.param_opt_slot[pi],
-                    mut my_shard.slice_mut(off, off + len),
-                ))?
-            }
-        }
-        let gathered = flat_allgather(s.comm_buf, [move my_shard])?
-        for pi in 0..s.param_slots.len() {
-            let base = s.param_owner[pi] * s.comm_buf.shard_elems + s.param_shard_offset[pi]
-            let len = s.param_elems[pi]
-            check_status(Native.write(
-                s.handles[0], s.param_slots[pi], gathered.view_of()[base..base + len],
-            ))?
-        }
-    }
-}
-
-priv fn zero1_ranked_step_core(
-    mut s: Zero1DistributedSession,
-    mean_loss: f32,
-) -> f32 needs { Native } fails { Error, heme.Error } {
-    let .Some(pg) = s.pg else { fail Error.InvalidPlan }
-    let my_r = pg.rank_id.to_u64()
-    let aux_rng = zero1_reduce_aux_and_rng(s)?
-
-    if !s.accum.enabled && !(s.accum.clip is .Norm { .. }) {
-        let dev_ok = reduce_scatter_sharded_grads_device(
-            s.comm_buf, s.packer, s.handles, s.grad_slots, s.opts, s.param_elems,
-            s.param_owner, s.grad_opt_slot, s.param_shard_offset, .Some(my_r),
-        )?
-        if !dev_ok {
-            // Host fallback for ranked ReduceScatter.
-            let flat = Vec.filled(s.comm_buf.full_elems, 0.0f32)
-            for pi in 0..s.param_elems.len() {
-                let base = s.param_owner[pi] * s.comm_buf.shard_elems + s.param_shard_offset[pi]
-                let len = s.param_elems[pi]
-                check_status(Native.read(
-                    s.handles[0], s.grad_slots[pi], mut flat.slice_mut(base, base + len),
-                ))?
-            }
-            let shards = flat_reduce_scatter(s.comm_buf, [move flat], .Mean)?
-            let my_sh = shards[0].view_of()
-            let local_nf = false
-            for pi in 0..s.param_elems.len() {
-                if s.param_owner[pi] == my_r {
-                    let off = s.param_shard_offset[pi]
-                    let slice = my_sh[off..off + s.param_elems[pi]]
-                    for v in slice { if !v.is_finite() { local_nf = true } }
-                }
-            }
-            let any_nf = pg_allreduce_scalar(pg, if local_nf { 1.0 } else { 0.0 }, .Max)?
-            if any_nf > 0.0 { fail Error.NonFinite }
-            for pi in 0..s.param_elems.len() {
-                if s.param_owner[pi] == my_r {
-                    let off = s.param_shard_offset[pi]
-                    check_status(Native.write(
-                        s.opts[0].handle, s.grad_opt_slot[pi], my_sh[off..off + s.param_elems[pi]],
-                    ))?
-                }
-            }
-        }
-        step_ranked_opt_atomic(s.opts[0], pg)?
-        zero1_ranked_allgather_params(s, my_r)?
-        zero1_commit_aux_rng_device(s, aux_rng)?
-        return mean_loss
-    }
-
-    // Ranked path with global L2 GradClip.Norm (and optional accum_steps > 1):
-    // ReduceScatter gradients, accumulate across `accum_steps`, compute distributed global
-    // squared L2 norm via scalar AllReduce(Sum), step atomically with rollback, and AllGather.
-    let flat = Vec.filled(s.comm_buf.full_elems, 0.0f32)
-    for pi in 0..s.param_elems.len() {
-        let base = s.param_owner[pi] * s.comm_buf.shard_elems + s.param_shard_offset[pi]
-        let len = s.param_elems[pi]
-        check_status(Native.read(
-            s.handles[0], s.grad_slots[pi], mut flat.slice_mut(base, base + len),
-        ))?
-    }
-    let shards = flat_reduce_scatter(s.comm_buf, [move flat], .Mean)?
-    let my_sh = shards[0].view_of()
-    let owned_grads: Vec<Vec<f32>> = []
-    let owned_pis: Vec<u64> = []
-    for pi in 0..s.param_elems.len() {
-        if s.param_owner[pi] == my_r {
-            let off = s.param_shard_offset[pi]
-            owned_grads.push(my_sh[off..off + s.param_elems[pi]].to_vec())
-            owned_pis.push(pi)
-        }
-    }
-    let HostAccumResult { should_step, next_acc, step_grads } =
-        host_accum_prepare_ranked(s.accum, pg, move owned_grads)?
-    if !should_step {
-        host_accum_commit_pending(mut s.accum, move next_acc)
-        zero1_commit_aux_rng_device(s, aux_rng)?
-        return mean_loss
-    }
-    for i in 0..owned_pis.len() {
-        check_status(Native.write(s.opts[0].handle, s.grad_opt_slot[owned_pis[i]], step_grads[i]))?
-    }
-    step_ranked_opt_atomic(s.opts[0], pg)?
-    host_accum_reset(mut s.accum)
-    zero1_ranked_allgather_params(s, my_r)?
-    zero1_commit_aux_rng_device(s, aux_rng)?
-    mean_loss
 }
 
 /// Runs one ZeRO-1 sharded training step: forward+backward on all replicas, device-resident
@@ -593,30 +649,9 @@ pub fn Zero1DistributedSession.train_step(
 ) -> f32 needs { Native } fails { Error, heme.Error } {
     reset_ready(mut s.ready.view_of_mut())
     let local_loss = seq_forward_mean_loss(s.handles, s.plan.count, s.loss_slot)?
-    if s.pg is .Some(pg) && !pg.is_local_group {
-        let mean_loss = pg_allreduce_scalar(pg, local_loss, .Mean)?
-        if !mean_loss.is_finite() { fail Error.NonFinite }
-        return zero1_ranked_step_core(mut s, mean_loss)?
-    }
-    let mean_loss = local_loss
-    if !s.accum.enabled && !(s.accum.clip is .Norm { .. }) {
-        let aux_rng = zero1_reduce_aux_and_rng(s)?
-        if reduce_scatter_sharded_grads_device(
-            s.comm_buf, s.packer, s.handles, s.grad_slots, s.opts, s.param_elems,
-            s.param_owner, s.grad_opt_slot, s.param_shard_offset, .None,
-        )? {
-            step_multi_opt_seq(mut s.opts.view_of_mut())?
-            zero1_finish_step_seq(mut s, aux_rng)?
-            return mean_loss
-        }
-    }
-    let grads = reduce_scatter_sharded_grads(
-        s.comm_buf, s.handles, s.grad_slots, s.param_elems, s.param_owner, s.param_shard_offset,
-    )?
-    let .Some(aux_rng) = zero1_stage_grads(mut s, move grads)? else { return mean_loss }
-    step_multi_opt_seq(mut s.opts.view_of_mut())?
-    zero1_finish_step_seq(mut s, aux_rng)?
-    mean_loss
+    zero1_finish_step(mut s, local_loss) { z, mut opts, mut accum, l =>
+        zero_step_seq(z, mut opts, mut accum, l)?
+    }?
 }
 
 /// Runs one ZeRO-1 sharded training step executing replica forward+backward passes AND per-rank
@@ -626,30 +661,9 @@ pub fn Zero1DistributedSession.train_step_parallel(
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
     reset_ready(mut s.ready.view_of_mut())
     let local_loss = par_forward_mean_loss(s.handles, s.plan.count, s.loss_slot)?
-    if s.pg is .Some(pg) && !pg.is_local_group {
-        let mean_loss = pg_allreduce_scalar(pg, local_loss, .Mean)?
-        if !mean_loss.is_finite() { fail Error.NonFinite }
-        return zero1_ranked_step_core(mut s, mean_loss)?
-    }
-    let mean_loss = local_loss
-    if !s.accum.enabled && !(s.accum.clip is .Norm { .. }) {
-        let aux_rng = zero1_reduce_aux_and_rng(s)?
-        if reduce_scatter_sharded_grads_device(
-            s.comm_buf, s.packer, s.handles, s.grad_slots, s.opts, s.param_elems,
-            s.param_owner, s.grad_opt_slot, s.param_shard_offset, .None,
-        )? {
-            step_multi_opt_par(mut s.opts.view_of_mut())?
-            zero1_finish_step_par(mut s, aux_rng)?
-            return mean_loss
-        }
-    }
-    let grads = reduce_scatter_sharded_grads_par(
-        s.comm_buf, s.handles, s.grad_slots, s.param_elems, s.param_owner, s.param_shard_offset,
-    )?
-    let .Some(aux_rng) = zero1_stage_grads(mut s, move grads)? else { return mean_loss }
-    step_multi_opt_par(mut s.opts.view_of_mut())?
-    zero1_finish_step_par(mut s, aux_rng)?
-    mean_loss
+    zero1_finish_step(mut s, local_loss) { z, mut opts, mut accum, l =>
+        zero_step_par(z, mut opts, mut accum, l)?
+    }?
 }
 
 /// Updates the learning rate in place across all non-empty per-rank sharded optimizer sessions.

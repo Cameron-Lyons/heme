@@ -607,18 +607,6 @@ priv fn init_comm_on_anchor(
     comm_h
 }
 
-priv fn init_comm_for_device(
-    path: str,
-    device: i32,
-    world_size: i32,
-    rank: i32,
-    uid: CommId,
-) -> u64 needs { Native } fails { Error } {
-    let anchor = open_native(path, device, 1)?
-    defer Native.close(anchor)
-    init_comm_on_anchor(anchor, world_size, rank, uid)?
-}
-
 priv fn detect_blocking_p2p(path: str, device: i32) -> bool needs { Native } {
     if (try device_info(path, device)) is .Ok(info) {
         // CUDA NCCL and ROCm RCCL perform blocking stream-synchronized ncclCommInitRank and
@@ -664,6 +652,96 @@ priv fn init_local_comms_concurrent(
     comms
 }
 
+// A fresh communicator id, or `.None` when the backend has no native communicators.
+priv fn try_generate_comm_id(path: str) -> Option<CommId> needs { Native } fails { Error } {
+    try {
+        .Some(CommId.generate(path)?)
+    } catch {
+        Error.Unsupported | Error.Runtime(STATUS_UNSUPPORTED) => .None
+        _ => ?
+    }
+}
+
+// Opens the per-rank communicators one after the other. Returns none when the backend lacks them.
+// Never calls blocking NCCL/RCCL `comm_init_rank` on a single thread when `world >= 2`: it would
+// wait forever for peer ranks. Grouped `comm == 0` then handles local collectives, and
+// `ProcessGroup.local_parallel` initializes per-rank comms concurrently.
+priv fn init_local_comms(
+    anchors: [u64],
+    world: i32,
+    uid: CommId,
+    blocking_p2p: bool,
+) -> Vec<u64> needs { Native } fails { Error } {
+    if blocking_p2p && anchors.len() != 1 { return [] }
+    let comms: Vec<u64> = Vec.with_capacity(anchors.len())
+    errdefer destroy_comm_handles(comms)
+    for r in 0..anchors.len() {
+        let comm: Option<u64> = try {
+            .Some(init_comm_on_anchor(anchors[r], world, r.to_i32(), uid)?)
+        } catch {
+            Error.Unsupported | Error.Runtime(STATUS_UNSUPPORTED) => .None
+            _ => ?
+        }
+        if comm is .Some(ch) {
+            comms.push(ch)
+        } else {
+            destroy_comm_handles(comms)
+            return []
+        }
+    }
+    comms
+}
+
+// Opens the per-rank communicators concurrently when there is a thread for each of them.
+priv fn init_local_comms_par(
+    anchors: [u64],
+    world: i32,
+    uid: CommId,
+    blocking_p2p: bool,
+) -> Vec<u64> needs { Native, std.tasks.Tasks } fails { Error } {
+    if anchors.len() >= 2 && std.tasks.Tasks.width() >= anchors.len() {
+        init_local_comms_concurrent(anchors, world, uid)?
+    } else {
+        init_local_comms(anchors, world, uid, blocking_p2p)?
+    }
+}
+
+priv fn open_local_group(
+    path: str,
+    devices: [i32],
+    bucket_bytes: u64,
+    init_comms: ([u64], i32, CommId, bool) -> Vec<u64> fails E,
+) -> ProcessGroup needs { Native } fails { Error, heme.Error, E } {
+    validate_devices(devices)?
+    if bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
+    let world = devices.len().to_i32()
+    let barrier_handles = open_barrier_handles(path, devices)?
+    errdefer close_handles(barrier_handles)
+
+    let blocking_p2p = detect_blocking_p2p(path, devices[0])
+    let uid_opt = try_generate_comm_id(path)?
+    let local_comms: Vec<u64> = if uid_opt is .Some(uid) {
+        init_comms(barrier_handles, world, uid, blocking_p2p)?
+    } else {
+        []
+    }
+
+    ProcessGroup {
+        path: path.clone(),
+        is_local_group: true,
+        blocking_p2p,
+        rank_id: 0,
+        world,
+        device_ordinal: devices[0],
+        device_list: devices.to_vec(),
+        comm_handle: 0,
+        local_comms,
+        barrier_handles,
+        comm_uid: move uid_opt,
+        bucket_limit: bucket_bytes,
+    }
+}
+
 /// Creates a local in-process multi-device `ProcessGroup` across `devices` with the default
 /// 25 MiB AllReduce bucket threshold.
 /// On blocking NCCL/RCCL backends with `devices.len() >= 2`, avoids single-thread
@@ -683,61 +761,9 @@ pub fn ProcessGroup.local_with_bucket_bytes(
     devices: [i32],
     bucket_bytes: u64,
 ) -> ProcessGroup needs { Native } fails { Error, heme.Error } {
-    validate_devices(devices)?
-    if bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
-    let world = devices.len().to_i32()
-    let barrier_handles = open_barrier_handles(path, devices)?
-    errdefer close_handles(barrier_handles)
-
-    let blocking_p2p = detect_blocking_p2p(path, devices[0])
-    let local_comms: Vec<u64> = []
-    errdefer destroy_comm_handles(local_comms)
-
-    let uid_opt: Option<CommId> = try {
-        .Some(CommId.generate(path)?)
-    } catch {
-        Error.Unsupported | Error.Runtime(STATUS_UNSUPPORTED) => .None
-        _ => ?
-    }
-    // Never call blocking NCCL/RCCL `comm_init_rank` sequentially on a single thread when
-    // `world >= 2` (which deadlocks waiting for peer ranks); grouped `comm == 0` handles local
-    // NCCL collectives, and `ProcessGroup.local_parallel` initializes per-rank comms concurrently.
-    if uid_opt is .Some(uid) && (!blocking_p2p || devices.len() == 1) {
-        let ok = for r in 0..devices.len() {
-            let comm_res: Option<u64> = try {
-                .Some(init_comm_on_anchor(barrier_handles[r], world, r.to_i32(), uid)?)
-            } catch {
-                Error.Unsupported | Error.Runtime(STATUS_UNSUPPORTED) => .None
-                _ => ?
-            }
-            if comm_res is .Some(ch) {
-                local_comms.push(ch)
-            } else {
-                break false
-            }
-        } else {
-            true
-        }
-        if !ok {
-            destroy_comm_handles(local_comms)
-            local_comms.clear()
-        }
-    }
-
-    ProcessGroup {
-        path: path.clone(),
-        is_local_group: true,
-        blocking_p2p,
-        rank_id: 0,
-        world,
-        device_ordinal: devices[0],
-        device_list: devices.to_vec(),
-        comm_handle: 0,
-        local_comms,
-        barrier_handles,
-        comm_uid: move uid_opt,
-        bucket_limit: bucket_bytes,
-    }
+    open_local_group(path, devices, bucket_bytes) { anchors, world, uid, blocking =>
+        init_local_comms(anchors, world, uid, blocking)?
+    }?
 }
 
 /// Creates a local in-process multi-device `ProcessGroup` initializing per-rank communicators
@@ -757,62 +783,9 @@ pub fn ProcessGroup.local_with_bucket_bytes_parallel(
     devices: [i32],
     bucket_bytes: u64,
 ) -> ProcessGroup needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    validate_devices(devices)?
-    if bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
-    let world = devices.len().to_i32()
-    let barrier_handles = open_barrier_handles(path, devices)?
-    errdefer close_handles(barrier_handles)
-
-    let blocking_p2p = detect_blocking_p2p(path, devices[0])
-    let local_comms: Vec<u64> = []
-    errdefer destroy_comm_handles(local_comms)
-
-    let uid_opt: Option<CommId> = try {
-        .Some(CommId.generate(path)?)
-    } catch {
-        Error.Unsupported | Error.Runtime(STATUS_UNSUPPORTED) => .None
-        _ => ?
-    }
-    if uid_opt is .Some(uid) {
-        if devices.len() >= 2 && std.tasks.Tasks.width() >= devices.len() {
-            local_comms = init_local_comms_concurrent(barrier_handles, world, uid)?
-        } else if !blocking_p2p || devices.len() == 1 {
-            let ok = for r in 0..devices.len() {
-                let comm_res: Option<u64> = try {
-                    .Some(init_comm_on_anchor(barrier_handles[r], world, r.to_i32(), uid)?)
-                } catch {
-                    Error.Unsupported | Error.Runtime(STATUS_UNSUPPORTED) => .None
-                    _ => ?
-                }
-                if comm_res is .Some(ch) {
-                    local_comms.push(ch)
-                } else {
-                    break false
-                }
-            } else {
-                true
-            }
-            if !ok {
-                destroy_comm_handles(local_comms)
-                local_comms.clear()
-            }
-        }
-    }
-
-    ProcessGroup {
-        path: path.clone(),
-        is_local_group: true,
-        blocking_p2p,
-        rank_id: 0,
-        world,
-        device_ordinal: devices[0],
-        device_list: devices.to_vec(),
-        comm_handle: 0,
-        local_comms,
-        barrier_handles,
-        comm_uid: move uid_opt,
-        bucket_limit: bucket_bytes,
-    }
+    open_local_group(path, devices, bucket_bytes) { anchors, world, uid, blocking =>
+        init_local_comms_par(anchors, world, uid, blocking)?
+    }?
 }
 
 /// Initializes per-rank local P2P communicators concurrently across `std.tasks.Tasks` threads
@@ -828,37 +801,11 @@ pub fn ProcessGroup.init_local_comms_parallel(
     let uid: CommId = if pg.comm_uid is .Some(existing) {
         existing.clone()
     } else {
-        let gen: Option<CommId> = try {
-            .Some(CommId.generate(pg.path)?)
-        } catch {
-            Error.Unsupported | Error.Runtime(STATUS_UNSUPPORTED) => .None
-            _ => ?
-        }
-        let .Some(fresh) = gen else { return false }
+        let .Some(fresh) = try_generate_comm_id(pg.path)? else { return false }
         pg.comm_uid = .Some(fresh.clone())
         fresh
     }
-    if n >= 2 && std.tasks.Tasks.width() >= n {
-        pg.local_comms = init_local_comms_concurrent(pg.barrier_handles, pg.world, uid)?
-    } else {
-        let comms: Vec<u64> = Vec.with_capacity(n)
-        errdefer destroy_comm_handles(comms)
-        for r in 0..n {
-            let comm_res: Option<u64> = try {
-                .Some(init_comm_on_anchor(pg.barrier_handles[r], pg.world, r.to_i32(), uid)?)
-            } catch {
-                Error.Unsupported | Error.Runtime(STATUS_UNSUPPORTED) => .None
-                _ => ?
-            }
-            if comm_res is .Some(ch) {
-                comms.push(ch)
-            } else {
-                destroy_comm_handles(comms)
-                return false
-            }
-        }
-        pg.local_comms = move comms
-    }
+    pg.local_comms = init_local_comms_par(pg.barrier_handles, pg.world, uid, pg.blocking_p2p)?
     !pg.local_comms.is_empty()
 }
 
@@ -926,6 +873,10 @@ pub fn ProcessGroup.close(move pg: ProcessGroup) needs { Native } {
     close_handles(barrier_handles)
 }
 
+priv fn close_group(move pg_opt: Option<ProcessGroup>) needs { Native } {
+    if move pg_opt is .Some(pg) { ProcessGroup.close(move pg) }
+}
+
 /// Returns this process's rank within `pg` (`0` for local in-process groups).
 pub fn ProcessGroup.rank(pg: ProcessGroup) -> i32 { pg.rank_id }
 /// Returns the total number of participating ranks in `pg`.
@@ -990,19 +941,22 @@ pub fn ProcessGroup.barrier(pg: ProcessGroup) needs { Native } fails { Error } {
     work.wait()?
 }
 
-priv fn pg_slice_local_devices(pg: ProcessGroup, ranks: [i32]) -> Vec<i32> fails { Error, heme.Error } {
-    if !pg.is_local_group { fail Error.InvalidPlan }
-    if ranks.is_empty() { fail heme.Error.InvalidHyperparameter }
-    let sub_devs: Vec<i32> = Vec.with_capacity(ranks.len())
+// Rejects an empty group, a rank outside `0..world` and a repeated rank.
+priv fn check_group_ranks(world: i32, ranks: [i32]) fails { heme.Error } {
+    if ranks.is_empty() { fail .InvalidHyperparameter }
     for i in 0..ranks.len() {
         let r = ranks[i]
-        if r < 0 || r >= pg.world { fail heme.Error.OutOfBounds { axis: 0, index: r.to_u64() } }
+        if r < 0 || r >= world { fail .OutOfBounds { axis: 0, index: r.to_u64() } }
         for j in 0..i {
-            if ranks[j] == r { fail heme.Error.InvalidHyperparameter }
+            if ranks[j] == r { fail .InvalidHyperparameter }
         }
-        sub_devs.push(pg.device_list[r.to_u64()])
     }
-    sub_devs
+}
+
+priv fn pg_slice_local_devices(pg: ProcessGroup, ranks: [i32]) -> Vec<i32> fails { Error, heme.Error } {
+    if !pg.is_local_group { fail Error.InvalidPlan }
+    check_group_ranks(pg.world, ranks)?
+    Vec.from_fn(ranks.len()) { i => pg.device_list[ranks[i].to_u64()] }
 }
 
 /// Creates a local sub-`ProcessGroup` containing the ordered subset `ranks` (`0 <= r < world_size`)
@@ -1076,6 +1030,27 @@ priv fn pg_partition_colors(
     groups
 }
 
+priv fn close_split_groups(move groups: Vec<(i32, ProcessGroup)>) needs { Native } {
+    for item in move groups { ProcessGroup.close(move item.1) }
+}
+
+priv fn split_local_groups(
+    pg: ProcessGroup,
+    colors: [i32],
+    keys: [i32],
+    new_group: ([i32]) -> ProcessGroup fails E,
+) -> Vec<(i32, ProcessGroup)> needs { Native } fails { Error, heme.Error, E } {
+    if !pg.is_local_group { fail Error.InvalidPlan }
+    let parts = pg_partition_colors(pg.world, colors, keys)?
+    let out: Vec<(i32, ProcessGroup)> = Vec.with_capacity(parts.len())
+    errdefer close_split_groups(move out)
+    for part in parts {
+        let sub = new_group(part.1)?
+        out.push((part.0, move sub))
+    }
+    out
+}
+
 /// Splits a local `ProcessGroup` into disjoint sub-groups by non-negative `colors[r]`, ordering
 /// members within each color by `(keys[r], r)` (ranks with `colors[r] < 0` are omitted).
 pub fn ProcessGroup.split_local(
@@ -1083,17 +1058,7 @@ pub fn ProcessGroup.split_local(
     colors: [i32],
     keys: [i32],
 ) -> Vec<(i32, ProcessGroup)> needs { Native } fails { Error, heme.Error } {
-    if !pg.is_local_group { fail Error.InvalidPlan }
-    let parts = pg_partition_colors(pg.world, colors, keys)?
-    let out: Vec<(i32, ProcessGroup)> = Vec.with_capacity(parts.len())
-    errdefer {
-        for item in move out { ProcessGroup.close(move item.1) }
-    }
-    for part in parts {
-        let sub = pg.new_group(part.1)?
-        out.push((part.0, move sub))
-    }
-    out
+    split_local_groups(pg, colors, keys) { ranks => pg.new_group(ranks)? }?
 }
 
 /// Splits a local `ProcessGroup` into disjoint sub-groups concurrently across `std.tasks.Tasks`.
@@ -1102,17 +1067,7 @@ pub fn ProcessGroup.split_local_parallel(
     colors: [i32],
     keys: [i32],
 ) -> Vec<(i32, ProcessGroup)> needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    if !pg.is_local_group { fail Error.InvalidPlan }
-    let parts = pg_partition_colors(pg.world, colors, keys)?
-    let out: Vec<(i32, ProcessGroup)> = Vec.with_capacity(parts.len())
-    errdefer {
-        for item in move out { ProcessGroup.close(move item.1) }
-    }
-    for part in parts {
-        let sub = pg.new_group_parallel(part.1)?
-        out.push((part.0, move sub))
-    }
-    out
+    split_local_groups(pg, colors, keys) { ranks => pg.new_group_parallel(ranks)? }?
 }
 
 /// Creates a ranked multi-node sub-communicator for the ordered `member_ranks` subset of `pg`.
@@ -1124,15 +1079,10 @@ pub fn ProcessGroup.new_group_ranked(
     member_ranks: [i32],
     exchange_id_fn: (i32, i32, Option<[u8]>) -> Vec<u8> fails E,
 ) -> Option<ProcessGroup> needs { Native } fails { Error, heme.Error, E } {
-    if member_ranks.is_empty() { fail heme.Error.InvalidHyperparameter }
+    check_group_ranks(pg.world, member_ranks)?
     let my_sub_rank: Option<i32> = .None
     for i in 0..member_ranks.len() {
-        let r = member_ranks[i]
-        if r < 0 || r >= pg.world { fail heme.Error.OutOfBounds { axis: 0, index: r.to_u64() } }
-        for j in 0..i {
-            if member_ranks[j] == r { fail heme.Error.InvalidHyperparameter }
-        }
-        if r == pg.rank_id { my_sub_rank = .Some(i.to_i32()) }
+        if member_ranks[i] == pg.rank_id { my_sub_rank = .Some(i.to_i32()) }
     }
     let .Some(sub_rank) = my_sub_rank else { return .None }
     let sub_pg = ProcessGroup.bootstrap_with_bucket_bytes(
@@ -1225,6 +1175,24 @@ pub fn ProcessGroup.broadcast(
     work.wait()?
 }
 
+// Checks and starts one ranked collective that moves `send_node` into `recv_node` of `session`.
+priv fn start_exchange(
+    pg: ProcessGroup,
+    mut session: Session,
+    send_node: heme.Node,
+    recv_node: heme.Node,
+    kind: CollectiveWorkKind,
+    run: ([u64], u64, u64) -> i32,
+) -> CollectiveWork needs { Native } fails { Error, heme.Error } {
+    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
+    let send_slot = plan_lookup(session.plan, send_node)?.slot
+    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
+    let handles: [u64; 1] = [session.handle]
+    session.ready = 0
+    check_status(run(handles, send_slot, recv_slot))?
+    active_work(pg.comm_handle, handles, kind)
+}
+
 /// Launches an asynchronous AllGather of `send_node` shards into `recv_node` across `pg`.
 pub fn ProcessGroup.allgather_async(
     pg: ProcessGroup,
@@ -1232,13 +1200,9 @@ pub fn ProcessGroup.allgather_async(
     send_node: heme.Node,
     recv_node: heme.Node,
 ) -> CollectiveWork needs { Native } fails { Error, heme.Error } {
-    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
-    let send_slot = plan_lookup(session.plan, send_node)?.slot
-    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
-    let handles: [u64; 1] = [session.handle]
-    session.ready = 0
-    check_status(Native.collective_allgather(pg.comm_handle, handles, send_slot, recv_slot))?
-    active_work(pg.comm_handle, handles, .AllGather)
+    start_exchange(pg, mut session, send_node, recv_node, .AllGather) { handles, send_slot, recv_slot =>
+        Native.collective_allgather(pg.comm_handle, handles, send_slot, recv_slot)
+    }?
 }
 
 /// Gathers `send_node` shards from all ranks into `recv_node` on every rank in `pg`.
@@ -1260,15 +1224,9 @@ pub fn ProcessGroup.reduce_scatter_async(
     recv_node: heme.Node,
     op: CollectiveOp,
 ) -> CollectiveWork needs { Native } fails { Error, heme.Error } {
-    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
-    let send_slot = plan_lookup(session.plan, send_node)?.slot
-    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
-    let handles: [u64; 1] = [session.handle]
-    session.ready = 0
-    check_status(Native.collective_reduce_scatter(
-        pg.comm_handle, handles, send_slot, recv_slot, collective_op_code(op),
-    ))?
-    active_work(pg.comm_handle, handles, .ReduceScatter)
+    start_exchange(pg, mut session, send_node, recv_node, .ReduceScatter) { handles, send_slot, recv_slot =>
+        Native.collective_reduce_scatter(pg.comm_handle, handles, send_slot, recv_slot, collective_op_code(op))
+    }?
 }
 
 /// Reduces `send_node` across all ranks (`op`) and scatters rank-local shards into `recv_node`.
@@ -1290,13 +1248,9 @@ pub fn ProcessGroup.alltoall_async(
     send_node: heme.Node,
     recv_node: heme.Node,
 ) -> CollectiveWork needs { Native } fails { Error, heme.Error } {
-    if pg.is_local_group || pg.comm_handle == 0 { fail Error.InvalidPlan }
-    let send_slot = plan_lookup(session.plan, send_node)?.slot
-    let recv_slot = plan_lookup(session.plan, recv_node)?.slot
-    let handles: [u64; 1] = [session.handle]
-    session.ready = 0
-    check_status(Native.collective_alltoall(pg.comm_handle, handles, send_slot, recv_slot))?
-    active_work(pg.comm_handle, handles, .AllToAll)
+    start_exchange(pg, mut session, send_node, recv_node, .AllToAll) { handles, send_slot, recv_slot =>
+        Native.collective_alltoall(pg.comm_handle, handles, send_slot, recv_slot)
+    }?
 }
 
 /// Exchanges equal-sized chunks of `send_node` across all ranks into `recv_node`.
@@ -1340,6 +1294,19 @@ pub fn ProcessGroup.recv(
 priv fn validate_local_sessions(pg: ProcessGroup, sessions: [Session]) fails { Error, heme.Error } {
     if !pg.is_local_group { fail Error.InvalidPlan }
     if sessions.len() != pg.world.to_u64() { fail heme.Error.IncompatibleShapes }
+}
+
+// Slots of `send_node` and `recv_node`, then their element counts.
+priv fn local_exchange_slots(
+    pg: ProcessGroup,
+    sessions: [Session],
+    send_node: heme.Node,
+    recv_node: heme.Node,
+) -> (u64, u64, u64, u64) fails { Error, heme.Error } {
+    validate_local_sessions(pg, sessions)?
+    let send = plan_lookup(sessions[0].plan, send_node)?
+    let recv = plan_lookup(sessions[0].plan, recv_node)?
+    (send.slot, recv.slot, send.numel, recv.numel)
 }
 
 /// Launches an asynchronous bucketed in-place AllReduce across all local `sessions` in `pg`.
@@ -1410,13 +1377,7 @@ pub fn ProcessGroup.allgather_sessions_async(
     send_node: heme.Node,
     recv_node: heme.Node,
 ) -> CollectiveWork needs { Native } fails { Error, heme.Error } {
-    validate_local_sessions(pg, sessions)?
-    let sb = plan_lookup(sessions[0].plan, send_node)?
-    let rb = plan_lookup(sessions[0].plan, recv_node)?
-    let send_slot = sb.slot
-    let recv_slot = rb.slot
-    let send_elems = sb.numel
-    let recv_elems = rb.numel
+    let (send_slot, recv_slot, send_elems, recv_elems) = local_exchange_slots(pg, sessions, send_node, recv_node)?
     if recv_elems != send_elems * sessions.len() { fail heme.Error.IncompatibleShapes }
     let handles = [s.handle for s in sessions]
     for i in 0..sessions.len() { sessions[i].ready = 0 }
@@ -1443,13 +1404,7 @@ pub fn ProcessGroup.reduce_scatter_sessions_async(
     recv_node: heme.Node,
     op: CollectiveOp,
 ) -> CollectiveWork needs { Native } fails { Error, heme.Error } {
-    validate_local_sessions(pg, sessions)?
-    let sb = plan_lookup(sessions[0].plan, send_node)?
-    let rb = plan_lookup(sessions[0].plan, recv_node)?
-    let send_slot = sb.slot
-    let recv_slot = rb.slot
-    let send_elems = sb.numel
-    let recv_elems = rb.numel
+    let (send_slot, recv_slot, send_elems, recv_elems) = local_exchange_slots(pg, sessions, send_node, recv_node)?
     if send_elems != recv_elems * sessions.len() { fail heme.Error.IncompatibleShapes }
     let handles = [s.handle for s in sessions]
     for i in 0..sessions.len() { sessions[i].ready = 0 }
@@ -1476,21 +1431,16 @@ pub fn ProcessGroup.alltoall_sessions_async(
     send_node: heme.Node,
     recv_node: heme.Node,
 ) -> CollectiveWork needs { Native } fails { Error, heme.Error } {
-    validate_local_sessions(pg, sessions)?
-    let sb = plan_lookup(sessions[0].plan, send_node)?
-    let rb = plan_lookup(sessions[0].plan, recv_node)?
-    let send_slot = sb.slot
-    let recv_slot = rb.slot
-    let total_elems = sb.numel
+    let (send_slot, recv_slot, total_elems, recv_elems) = local_exchange_slots(pg, sessions, send_node, recv_node)?
     let world = sessions.len()
-    if rb.numel != total_elems || total_elems % world != 0 {
+    if recv_elems != total_elems || total_elems % world != 0 {
         fail heme.Error.IncompatibleShapes
     }
     let handles = [s.handle for s in sessions]
     for i in 0..world { sessions[i].ready = 0 }
-    let rc = Native.collective_alltoall(0, handles, send_slot, recv_slot)
-    if rc == STATUS_OK { return active_work(0, handles, .AllToAll) }
-    if rc != STATUS_UNSUPPORTED { check_status(rc)? }
+    if call_supported(Native.collective_alltoall(
+        0, handles, send_slot, recv_slot,
+    ))? { return active_work(0, handles, .AllToAll) }
     let chunk = total_elems / world
     let sends: Vec<Vec<f32>> = Vec.with_capacity(world)
     for h in handles { sends.push(read_slot_vec(h, send_slot, total_elems)?) }
@@ -1575,16 +1525,12 @@ priv fn pg_try_p2p_send_recv_seq(
         || dst_rank >= pg.local_comms.len() {
         return false
     }
-    let rc_s = Native.collective_p2p_send(
+    if !call_supported(Native.collective_p2p_send(
         pg.local_comms[src_rank], src_handle, src_slot, dst_rank.to_i32(),
-    )
-    if rc_s == STATUS_UNSUPPORTED { return false }
-    check_status(rc_s)?
-    let rc_r = Native.collective_p2p_recv(
+    ))? { return false }
+    if !call_supported(Native.collective_p2p_recv(
         pg.local_comms[dst_rank], dst_handle, dst_slot, src_rank.to_i32(),
-    )
-    if rc_r == STATUS_UNSUPPORTED { return false }
-    check_status(rc_r)?
+    ))? { return false }
     true
 }
 
@@ -1637,11 +1583,7 @@ priv fn pg_p2p_transfer_slot_checked(
     if pg_try_p2p_send_recv_seq(pg, src_rank, src_handle, src_slot, dst_rank, dst_handle, dst_slot)? {
         return true
     }
-    let rc_d2d = Native.slot_copy_d2d(dst_handle, dst_slot, src_handle, src_slot)
-    if rc_d2d == STATUS_OK { return false }
-    if rc_d2d != STATUS_UNSUPPORTED { check_status(rc_d2d)? }
-    let tmp = read_slot_vec(src_handle, src_slot, elems)?
-    check_status(Native.write(dst_handle, dst_slot, tmp))?
+    copy_slot_d2d_or_fallback(dst_handle, dst_slot, src_handle, src_slot, elems)?
     false
 }
 
@@ -1658,11 +1600,7 @@ priv fn pg_p2p_transfer_slot_parallel(
     if pg_try_p2p_send_recv_par(pg, src_rank, src_handle, src_slot, dst_rank, dst_handle, dst_slot)? {
         return true
     }
-    let rc_d2d = Native.slot_copy_d2d(dst_handle, dst_slot, src_handle, src_slot)
-    if rc_d2d == STATUS_OK { return false }
-    if rc_d2d != STATUS_UNSUPPORTED { check_status(rc_d2d)? }
-    let tmp = read_slot_vec(src_handle, src_slot, elems)?
-    check_status(Native.write(dst_handle, dst_slot, tmp))?
+    copy_slot_d2d_or_fallback(dst_handle, dst_slot, src_handle, src_slot, elems)?
     false
 }
 

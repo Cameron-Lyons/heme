@@ -58,18 +58,6 @@ pub linear struct DistributedSession {
     priv pg: Option<ProcessGroup>
 }
 
-priv fn dist_comm_handle(s: DistributedSession) -> u64 {
-    if s.pg is .Some(pg) {
-        if pg.is_local_group { 0 } else { pg.comm_handle }
-    } else {
-        0
-    }
-}
-
-priv fn dist_is_ranked_multi_node(s: DistributedSession) -> bool {
-    if s.pg is .Some(pg) { !pg.is_local_group } else { false }
-}
-
 priv fn open_model_average_core(
     g: heme.Graph,
     path: str,
@@ -78,9 +66,7 @@ priv fn open_model_average_core(
     bucket_bytes: u64,
     move pg_opt: Option<ProcessGroup>,
 ) -> DistributedSession needs { Native } fails { Error, heme.Error } {
-    errdefer {
-        if move pg_opt is .Some(pg) { ProcessGroup.close(move pg) }
-    }
+    errdefer close_group(move pg_opt)
     let plan = compile_plan(g, options)?
     let handles = open_replicas(g, plan, path, devices, options)?
     errdefer close_handles(handles)
@@ -171,9 +157,7 @@ priv fn open_grad_allreduce_core(
     bucket_bytes: u64,
     move pg_opt: Option<ProcessGroup>,
 ) -> DistributedSession needs { Native } fails { Error, heme.Error } {
-    errdefer {
-        if move pg_opt is .Some(pg) { ProcessGroup.close(move pg) }
-    }
+    errdefer close_group(move pg_opt)
     validate_dist_train_config(config)?
     if bucket_bytes == 0 { fail heme.Error.InvalidHyperparameter }
     let gradients = dist_backward(mut g, loss)?
@@ -219,17 +203,8 @@ priv fn open_grad_allreduce_core(
         grad_elems.push(gb.numel)
     }
     let grad_buckets = partition_slot_buckets_elems(grad_slots, grad_elems, bucket_bytes)
-    let aux_src_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    let aux_tgt_slots: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    let aux_elems: Vec<u64> = Vec.with_capacity(aux_updates.len())
-    for u in aux_updates {
-        let sb = plan_lookup(plan, u.source)?
-        let tb = plan_lookup(plan, u.target)?
-        aux_src_slots.push(sb.slot)
-        aux_tgt_slots.push(tb.slot)
-        aux_elems.push(sb.numel)
-    }
-    let aux_buckets = partition_slot_buckets_elems(aux_src_slots, aux_elems, bucket_bytes)
+    let AuxSlots { src: aux_src_slots, tgt: aux_tgt_slots, elems: aux_elems, buckets: aux_buckets } =
+        plan_aux_slots(plan, aux_updates, bucket_bytes)?
     let rng_slots = [slot(plan, n) for n in rng_counters]
     DistributedSession {
         mode: .GradAllReduce,
@@ -355,7 +330,7 @@ pub fn DistributedSession.close(move s: DistributedSession) needs { Native } {
     if opt.backup_handle != 0 { Native.close(opt.backup_handle) }
     if opt.handle != 0 { Native.close(opt.handle) }
     close_handles(handles)
-    if move pg is .Some(group) { ProcessGroup.close(move group) }
+    close_group(move pg)
 }
 
 /// Returns the synchronization mode (`GradAllReduce` or `ModelAverage`) configured for this session.
@@ -372,7 +347,7 @@ pub fn DistributedSession.rank(s: DistributedSession) -> i32 {
 }
 /// Returns `true` when backed by a ranked multi-node `ProcessGroup`.
 pub fn DistributedSession.is_multi_node(s: DistributedSession) -> bool {
-    dist_is_ranked_multi_node(s)
+    ranked_group(s.pg).is_some()
 }
 
 /// Returns a borrowed slice of the device ordinals managed by this session in replica order.
@@ -511,14 +486,11 @@ priv fn dist_step_local_opt_and_sync_one(
     for pi in 0..grad_slots.len() {
         let rc = Native.slot_copy_d2d(opt.handle, opt.grad_slots[pi], replica_handle, grad_slots[pi])
         if rc == STATUS_UNSUPPORTED {
-            let buf = Vec.filled(grad_elems[pi], 0.0f32)
-            let rrc = Native.read(replica_handle, grad_slots[pi], mut buf.view_of_mut())
-            if rrc != STATUS_OK { return rrc }
-            let wrc = Native.write(opt.handle, opt.grad_slots[pi], buf)
-            if wrc != STATUS_OK { return wrc }
-        } else if rc != STATUS_OK {
-            return rc
+            rc = copy_slot_through_host(
+                opt.handle, opt.grad_slots[pi], replica_handle, grad_slots[pi], grad_elems[pi],
+            )
         }
+        if rc != STATUS_OK { return rc }
     }
     let dummy_loss: f32 = 0.0
     let trc = Native.train(opt.handle, opt.obj_slot, mut dummy_loss)
@@ -527,213 +499,93 @@ priv fn dist_step_local_opt_and_sync_one(
     for pi in 0..param_slots.len() {
         let rc = Native.slot_copy_d2d(replica_handle, param_slots[pi], opt.handle, opt.param_slots[pi])
         if rc == STATUS_UNSUPPORTED {
-            let buf = Vec.filled(param_elems[pi], 0.0f32)
-            let rrc = Native.read(opt.handle, opt.param_slots[pi], mut buf.view_of_mut())
-            if rrc != STATUS_OK { return rrc }
-            let wrc = Native.write(replica_handle, param_slots[pi], buf)
-            if wrc != STATUS_OK { return wrc }
-        } else if rc != STATUS_OK {
-            return rc
+            rc = copy_slot_through_host(
+                replica_handle, param_slots[pi], opt.handle, opt.param_slots[pi], param_elems[pi],
+            )
         }
+        if rc != STATUS_OK { return rc }
     }
     STATUS_OK
 }
 
-priv fn dist_allreduce_and_commit_aux_rng(
-    s: DistributedSession,
-    comm_h: u64,
-) needs { Native } fails { Error, heme.Error } {
-    if !s.aux_src_slots.is_empty() {
-        let aux_work = bucketed_allreduce_prepartitioned_comm(
-            comm_h, s.handles, s.aux_src_slots, s.aux_elems, s.aux_buckets, .Mean,
-        )?
-        aux_work.wait()?
-        // Validate reduced aux buffers on rank 0 before committing across handles.
-        let aux_check: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_slots.len())
-        for ai in 0..s.aux_src_slots.len() {
-            aux_check.push(read_slot_vec(s.handles[0], s.aux_src_slots[ai], s.aux_elems[ai])?)
-        }
-        check_grads_finite(aux_check)?
-        for r in 0..s.handles.len() {
-            for ai in 0..s.aux_src_slots.len() {
-                copy_slot_d2d_or_fallback(
-                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
-                    s.aux_elems[ai],
-                )?
-            }
-        }
-    }
-    if !s.rng_slots.is_empty() {
-        let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
-        for h in s.handles {
-            next_rngs.push(read_next_rng_values(h, s.rng_slots)?)
-        }
-        for r in 0..s.handles.len() {
-            write_rng_values(s.handles[r], s.rng_slots, next_rngs[r])?
-        }
-    }
-}
-
-priv fn dist_validate_aux_finite(
-    s: DistributedSession,
-    comm_h: u64,
-) needs { Native } fails { Error, heme.Error } {
-    if s.aux_src_slots.is_empty() { return }
-    let aux_work = bucketed_allreduce_prepartitioned_comm(
-        comm_h, s.handles, s.aux_src_slots, s.aux_elems, s.aux_buckets, .Mean,
-    )?
-    aux_work.wait()?
-    let aux_check: Vec<Vec<f32>> = Vec.with_capacity(s.aux_src_slots.len())
-    for ai in 0..s.aux_src_slots.len() {
-        aux_check.push(read_slot_vec(s.handles[0], s.aux_src_slots[ai], s.aux_elems[ai])?)
-    }
-    check_grads_finite(aux_check)?
-}
-
-priv fn dist_commit_aux_and_rng_after_opt(
-    s: DistributedSession,
-) needs { Native } fails { Error } {
-    if !s.aux_src_slots.is_empty() {
-        for r in 0..s.handles.len() {
-            for ai in 0..s.aux_src_slots.len() {
-                copy_slot_d2d_or_fallback(
-                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
-                    s.aux_elems[ai],
-                )?
-            }
-        }
-    }
-    if !s.rng_slots.is_empty() {
-        let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
-        for h in s.handles {
-            next_rngs.push(read_next_rng_values(h, s.rng_slots)?)
-        }
-        for r in 0..s.handles.len() {
-            write_rng_values(s.handles[r], s.rng_slots, next_rngs[r])?
-        }
-    }
-}
-
+/// Reduces gradients, runs every local replica's optimizer through `step_replicas`, then commits
+/// the reduced aux buffers and RNG counters.
 priv fn finish_grad_allreduce_step(
-    mut s: DistributedSession,
+    s: DistributedSession,
     mean_loss: f32,
-) -> f32 needs { Native } fails { Error, heme.Error } {
-    let comm_h = dist_comm_handle(s)
+    step_replicas: (DistributedSession) -> () fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
+    let comm_h = group_comm_handle(s.pg)
     // 1. Launch overlapped bucketed gradient AllReduce(Mean) across all ranks.
     let grad_work = bucketed_allreduce_prepartitioned_comm(
         comm_h, s.handles, s.grad_slots, s.grad_elems, s.grad_buckets, .Mean,
     )?
     // 2. While gradient buckets finish on comm_stream, AllReduce and validate aux buffers.
-    dist_validate_aux_finite(s, comm_h)?
+    let _ = reduce_aux_checked(comm_h, s.handles, s.aux_src_slots, s.aux_elems, s.aux_buckets)?
     grad_work.wait()?
-
     // 3. Validate RNG counters before mutating any optimizer state.
-    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
-    if !s.rng_slots.is_empty() {
-        for h in s.handles { next_rngs.push(read_next_rng_values(h, s.rng_slots)?) }
-    }
-
+    let next_rngs = read_next_rngs(s.handles, s.rng_slots)?
     // 4. Run each rank's local optimizer directly on device via D2D (no `devices[0]` bottleneck!).
-    let rc0 = dist_step_local_opt_and_sync_one(
-        s.handles[0], s.opt, s.param_slots, s.param_elems, s.grad_slots, s.grad_elems, false,
-    )
-    check_status(rc0)?
-    for pi in 0..s.peer_opts.len() {
-        let r = pi + 1
-        let rc = dist_step_local_opt_and_sync_one(
-            s.handles[r], s.peer_opts[pi], s.param_slots, s.param_elems,
-            s.grad_slots, s.grad_elems, true,
-        )
-        check_status(rc)?
-    }
-
+    step_replicas(s)?
     // 5. Commit reduced aux buffers via D2D and advance RNG counters.
-    if !s.aux_src_slots.is_empty() {
-        for r in 0..s.handles.len() {
-            for ai in 0..s.aux_src_slots.len() {
-                copy_slot_d2d_or_fallback(
-                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
-                    s.aux_elems[ai],
-                )?
-            }
-        }
-    }
-    if !s.rng_slots.is_empty() {
-        for r in 0..s.handles.len() {
-            write_rng_values(s.handles[r], s.rng_slots, next_rngs[r])?
-        }
-    }
+    commit_aux_d2d(s.handles, s.aux_tgt_slots, s.handles, s.aux_src_slots, s.aux_elems)?
+    write_next_rngs(s.handles, s.rng_slots, next_rngs)?
     mean_loss
 }
 
-priv fn finish_grad_allreduce_step_par(
-    mut s: DistributedSession,
-    mean_loss: f32,
-) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
-    if s.peer_opts.is_empty() {
-        return finish_grad_allreduce_step(mut s, mean_loss)?
-    }
-    let comm_h = dist_comm_handle(s)
-    let grad_work = bucketed_allreduce_prepartitioned_comm(
-        comm_h, s.handles, s.grad_slots, s.grad_elems, s.grad_buckets, .Mean,
-    )?
-    dist_validate_aux_finite(s, comm_h)?
-    grad_work.wait()?
+/// Steps replica `r`'s own optimizer. Peers first take their replica's weights, which callers
+/// may have written directly; replica 0's optimizer is always kept in step.
+priv fn dist_step_replica(s: DistributedSession, r: u64) -> i32 needs { Native } {
+    dist_step_local_opt_and_sync_one(
+        s.handles[r], replica_opt(s, r), s.param_slots, s.param_elems,
+        s.grad_slots, s.grad_elems, r > 0,
+    )
+}
 
-    let next_rngs: Vec<Vec<f32>> = Vec.with_capacity(s.handles.len())
-    if !s.rng_slots.is_empty() {
-        for h in s.handles { next_rngs.push(read_next_rng_values(h, s.rng_slots)?) }
-    }
+priv fn replica_opt(s: DistributedSession, r: u64) -> view SurrogateOpt from { s } {
+    if r == 0 { return s.opt }
+    s.peer_opts[r - 1]
+}
 
-    // Step rank 0 and all peer ranks' local optimizers concurrently across host threads.
-    let n_local = s.handles.len()
-    let codes = Vec.filled(n_local, STATUS_OK)
-    let handles_v = s.handles.view_of()
-    let p_slots = s.param_slots.view_of()
-    let p_elems = s.param_elems.view_of()
-    let g_slots = s.grad_slots.view_of()
-    let g_elems = s.grad_elems.view_of()
-    let opt0 = s.opt
-    let peers = s.peer_opts.view_of()
+priv fn dist_step_replicas_seq(s: DistributedSession) needs { Native } fails { Error } {
+    for r in 0..s.handles.len() { check_status(dist_step_replica(s, r))? }
+}
+
+priv fn dist_step_replicas_par(
+    s: DistributedSession,
+) needs { Native, std.tasks.Tasks } fails { Error } {
+    if s.peer_opts.is_empty() { return dist_step_replicas_seq(s)? }
+    let codes = Vec.filled(s.handles.len(), STATUS_OK)
     std.tasks.par_for_chunks_mut(mut codes.view_of_mut(), 1) { r, mut out =>
-        if r == 0 {
-            out[0] = dist_step_local_opt_and_sync_one(
-                handles_v[0], opt0, p_slots, p_elems, g_slots, g_elems, false,
-            )
-        } else {
-            out[0] = dist_step_local_opt_and_sync_one(
-                handles_v[r], peers[r - 1], p_slots, p_elems, g_slots, g_elems, true,
-            )
-        }
+        out[0] = dist_step_replica(s, r)
     }
     for rc in codes { check_status(rc)? }
-
-    if !s.aux_src_slots.is_empty() {
-        for r in 0..s.handles.len() {
-            for ai in 0..s.aux_src_slots.len() {
-                copy_slot_d2d_or_fallback(
-                    s.handles[r], s.aux_tgt_slots[ai], s.handles[r], s.aux_src_slots[ai],
-                    s.aux_elems[ai],
-                )?
-            }
-        }
-    }
-    if !s.rng_slots.is_empty() {
-        for r in 0..s.handles.len() {
-            write_rng_values(s.handles[r], s.rng_slots, next_rngs[r])?
-        }
-    }
-    mean_loss
 }
 
-priv fn finish_model_average(
-    s: DistributedSession,
-    used_dev_backup: bool,
-    succeeded: [bool],
-    first_err: i32,
-    loss_sum: f64,
-) -> f32 needs { Native } fails { Error, heme.Error } {
+/// Trains every replica on its own shard and averages their state. If any replica fails, the
+/// ones that already stepped go back to their snapshot and nothing is averaged.
+priv fn dist_model_average_step(
+    mut s: DistributedSession,
+    obj_slot: u64,
+    snapshot: ([u64], [u64], [u64], u64, mut Vec<f32>) -> () fails E,
+    train: ([u64], u64, mut [bool]) -> (i32, f64) fails E,
+) -> f32 needs { Native } fails { Error, heme.Error, E } {
+    if ranked_group(s.pg).is_some() { return run_ranked_model_average_step(s, obj_slot)? }
     let world = s.handles.len()
+    if world == 1 {
+        let local_loss: f32 = 0.0
+        check_status(Native.train(s.handles[0], obj_slot, mut local_loss))?
+        return local_loss
+    }
+    let used_dev_backup = snapshot_device_slot_backup(s.dev_backup, s.handles, s.snap_slots)?
+    if !used_dev_backup {
+        if s.snap_buf.len() < world * s.snap_per_replica {
+            s.snap_buf = Vec.filled(world * s.snap_per_replica, 0.0f32)
+        }
+        snapshot(s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, mut s.snap_buf)?
+    }
+    let succeeded = Vec.filled(world, false)
+    let (first_err, loss_sum) = train(s.handles, obj_slot, mut succeeded.view_of_mut())?
     let mean_loss = (loss_sum / world.to_f64()).to_f32()
     if first_err != STATUS_OK || !mean_loss.is_finite() {
         if used_dev_backup {
@@ -747,10 +599,53 @@ priv fn finish_model_average(
         fail Error.NonFinite
     }
     let work = bucketed_allreduce_prepartitioned_comm(
-        dist_comm_handle(s), s.handles, s.state_slots, s.state_elems, s.state_buckets, .Mean,
+        0, s.handles, s.state_slots, s.state_elems, s.state_buckets, .Mean,
     )?
     work.wait()?
     mean_loss
+}
+
+/// Trains the replicas in order and stops at the first failure. Returns that status and the
+/// loss sum, and marks the replicas that stepped.
+priv fn dist_train_replicas_seq(
+    handles: [u64],
+    obj_slot: u64,
+    mut succeeded: [bool],
+) -> (i32, f64) needs { Native } {
+    let loss_sum: f64 = 0.0
+    for r in 0..handles.len() {
+        let local_loss: f32 = 0.0
+        let rc = Native.train(handles[r], obj_slot, mut local_loss)
+        if rc != STATUS_OK { return (rc, loss_sum) }
+        succeeded[r] = true
+        loss_sum += local_loss.to_f64()
+    }
+    (STATUS_OK, loss_sum)
+}
+
+/// `dist_train_replicas_seq` with every replica on its own thread, so all of them always run.
+priv fn dist_train_replicas_par(
+    handles: [u64],
+    obj_slot: u64,
+    mut succeeded: [bool],
+) -> (i32, f64) needs { Native, std.tasks.Tasks } {
+    let outcomes = Vec.filled(handles.len(), (STATUS_OK, 0.0f32))
+    std.tasks.par_for_chunks_mut(mut outcomes.view_of_mut(), 1) { r, mut out =>
+        let loss: f32 = 0.0
+        let rc = Native.train(handles[r], obj_slot, mut loss)
+        out[0] = (rc, loss)
+    }
+    let loss_sum: f64 = 0.0
+    let first_err: i32 = STATUS_OK
+    for r in 0..outcomes.len() {
+        if outcomes[r].0 == STATUS_OK {
+            succeeded[r] = true
+            loss_sum += outcomes[r].1.to_f64()
+        } else if first_err == STATUS_OK {
+            first_err = outcomes[r].0
+        }
+    }
+    (first_err, loss_sum)
 }
 
 priv fn run_ranked_model_average_step(
@@ -800,53 +695,17 @@ pub fn DistributedSession.train_step(
     mut s: DistributedSession,
 ) -> f32 needs { Native } fails { Error, heme.Error } {
     let .Some(obj_slot) = s.obj_slot else { fail heme.Error.NoOptimizer }
-    let world = s.handles.len()
     reset_ready(mut s.ready.view_of_mut())
-
     match s.mode {
-        .ModelAverage => {
-            if dist_is_ranked_multi_node(s) {
-                return run_ranked_model_average_step(s, obj_slot)?
-            }
-            if world == 1 {
-                let local_loss: f32 = 0.0
-                check_status(Native.train(s.handles[0], obj_slot, mut local_loss))?
-                return local_loss
-            }
-            let used_dev = snapshot_device_slot_backup(s.dev_backup, s.handles, s.snap_slots)?
-            if !used_dev {
-                if s.snap_buf.len() < world * s.snap_per_replica {
-                    s.snap_buf = Vec.filled(world * s.snap_per_replica, 0.0f32)
-                }
-                snapshot_replicas_flat(
-                    s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, mut s.snap_buf,
-                )?
-            }
-            let succeeded = Vec.filled(world, false)
-            let loss_sum: f64 = 0.0
-            let first_err: i32 = STATUS_OK
-            for r in 0..world {
-                let local_loss: f32 = 0.0
-                let rc = Native.train(s.handles[r], obj_slot, mut local_loss)
-                if rc == STATUS_OK {
-                    succeeded[r] = true
-                    loss_sum += local_loss.to_f64()
-                } else {
-                    first_err = rc
-                    break
-                }
-            }
-            finish_model_average(s, used_dev, succeeded, first_err, loss_sum)?
-        }
+        .ModelAverage => dist_model_average_step(
+            mut s, obj_slot,
+            { hs, slots, elems, per, mut buf => snapshot_replicas_flat(hs, slots, elems, per, mut buf)? },
+            { hs, obj, mut ok => dist_train_replicas_seq(hs, obj, mut ok) },
+        )?
         .GradAllReduce => {
             let local_loss = seq_forward_mean_loss(s.handles, s.plan.count, obj_slot)?
-            let mean_loss = if s.pg is .Some(pg) && !pg.is_local_group {
-                pg_allreduce_scalar(pg, local_loss, .Mean)?
-            } else {
-                local_loss
-            }
-            if !mean_loss.is_finite() { fail Error.NonFinite }
-            finish_grad_allreduce_step(mut s, mean_loss)?
+            let mean_loss = group_mean_loss(s.pg, local_loss)?
+            finish_grad_allreduce_step(s, mean_loss) { d => dist_step_replicas_seq(d)? }?
         }
     }
 }
@@ -858,51 +717,17 @@ pub fn DistributedSession.train_step_parallel(
     mut s: DistributedSession,
 ) -> f32 needs { Native, std.tasks.Tasks } fails { Error, heme.Error } {
     let .Some(obj_slot) = s.obj_slot else { fail heme.Error.NoOptimizer }
-    let world = s.handles.len()
     reset_ready(mut s.ready.view_of_mut())
-
     match s.mode {
-        .ModelAverage => {
-            if dist_is_ranked_multi_node(s) {
-                return run_ranked_model_average_step(s, obj_slot)?
-            }
-            if world == 1 {
-                let outcomes = par_train_replicas(s.handles, obj_slot)
-                check_status(outcomes[0].0)?
-                return outcomes[0].1
-            }
-            let used_dev = snapshot_device_slot_backup(s.dev_backup, s.handles, s.snap_slots)?
-            if !used_dev {
-                if s.snap_buf.len() < world * s.snap_per_replica {
-                    s.snap_buf = Vec.filled(world * s.snap_per_replica, 0.0f32)
-                }
-                par_snapshot_replicas_flat(
-                    s.handles, s.snap_slots, s.snap_elems, s.snap_per_replica, mut s.snap_buf,
-                )?
-            }
-            let outcomes = par_train_replicas(s.handles, obj_slot)
-            let succeeded = Vec.filled(world, false)
-            let loss_sum: f64 = 0.0
-            let first_err: i32 = STATUS_OK
-            for r in 0..world {
-                if outcomes[r].0 == STATUS_OK {
-                    succeeded[r] = true
-                    loss_sum += outcomes[r].1.to_f64()
-                } else if first_err == STATUS_OK {
-                    first_err = outcomes[r].0
-                }
-            }
-            finish_model_average(s, used_dev, succeeded, first_err, loss_sum)?
-        }
+        .ModelAverage => dist_model_average_step(
+            mut s, obj_slot,
+            { hs, slots, elems, per, mut buf => par_snapshot_replicas_flat(hs, slots, elems, per, mut buf)? },
+            { hs, obj, mut ok => dist_train_replicas_par(hs, obj, mut ok) },
+        )?
         .GradAllReduce => {
             let local_loss = par_forward_mean_loss(s.handles, s.plan.count, obj_slot)?
-            let mean_loss = if s.pg is .Some(pg) && !pg.is_local_group {
-                pg_allreduce_scalar(pg, local_loss, .Mean)?
-            } else {
-                local_loss
-            }
-            if !mean_loss.is_finite() { fail Error.NonFinite }
-            finish_grad_allreduce_step_par(mut s, mean_loss)?
+            let mean_loss = group_mean_loss(s.pg, local_loss)?
+            finish_grad_allreduce_step(s, mean_loss) { d => dist_step_replicas_par(d)? }?
         }
     }
 }
@@ -998,11 +823,7 @@ pub fn DistributedSession.set_math_mode(
     mut s: DistributedSession,
     mode: MathMode,
 ) needs { Native } fails { Error } {
-    let next = SessionOptions {
-        math_mode: mode,
-        enable_buffer_pool: s.options.enable_buffer_pool,
-        storage_dtype: s.options.storage_dtype,
-    }
+    let next = SessionOptions { math_mode: mode, ..s.options }
     for h in s.handles { apply_options(h, next)? }
     if s.opt.handle != 0 { apply_options(s.opt.handle, next)? }
     for po in s.peer_opts {
