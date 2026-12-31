@@ -280,7 +280,7 @@ c-bindings: build/libheme_c.so build/libheme_reference.so build/test-heme-c
 	./build/test-heme-c ./build/libheme_reference.so
 
 test-python: build/libheme_c.so build/libheme_reference.so
-	$(PYTHON) -m unittest discover -s bindings/python/tests -v
+	HEME_C_LIB="$(CURDIR)/build/libheme_c.so" $(PYTHON) -m unittest discover -s bindings/python/tests -v
 
 # --- Fuzzing harnesses ---
 build/fuzz-abi-v4: fuzz/fuzz_abi_v4.cpp $(CORE_HEADERS) | build
