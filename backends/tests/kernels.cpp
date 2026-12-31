@@ -2007,8 +2007,12 @@ void exercise_fp8_and_typed_casts() {
     float d_e4m3[10]{}, d_e5m2[10]{};
     launch({1, 1, 1}, {16, 1, 1}, [&] {
         heme::f32_to_f8_e4m3_kernel(10, vals, e4m3);
-        heme::f8_e4m3_to_f32_kernel(10, e4m3, d_e4m3);
         heme::f32_to_f8_e5m2_kernel(10, vals, e5m2);
+    });
+    // Separate launch: lanes split work by pointer alignment, so a decode lane may read
+    // bytes that a different encode lane wrote.
+    launch({1, 1, 1}, {16, 1, 1}, [&] {
+        heme::f8_e4m3_to_f32_kernel(10, e4m3, d_e4m3);
         heme::f8_e5m2_to_f32_kernel(10, e5m2, d_e5m2);
     });
     assert(d_e4m3[2] == 1.0f && d_e4m3[3] == -1.5f && d_e4m3[4] == 0.015625f);
@@ -2108,9 +2112,10 @@ void exercise_pillar4_cuda_upgrades() {
         HemeSpec tsp{};
         tsp.count = 4; tsp.dtype = HE_DTYPE_F64;
         launch({1, 1, 1}, {8, 1, 1}, [&] {
-            tsp.op = HE_SIN; heme::map_f64_ext_kernel(tsp, trig_x, nullptr, sin_o);
-            tsp.op = HE_COS; heme::map_f64_ext_kernel(tsp, trig_x, nullptr, cos_o);
-            tsp.op = HE_POW; heme::map_f64_ext_kernel(tsp, trig_x, pow_e, pow_o);
+            HemeSpec ls = tsp; // per-lane copy: every lane rewrites op
+            ls.op = HE_SIN; heme::map_f64_ext_kernel(ls, trig_x, nullptr, sin_o);
+            ls.op = HE_COS; heme::map_f64_ext_kernel(ls, trig_x, nullptr, cos_o);
+            ls.op = HE_POW; heme::map_f64_ext_kernel(ls, trig_x, pow_e, pow_o);
         });
         for (int k = 0; k < 4; ++k) {
             assert(std::fabs(sin_o[k] - std::sin(trig_x[k])) < 1e-13);

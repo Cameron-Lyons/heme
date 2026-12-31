@@ -584,13 +584,23 @@ __device__ HEME_FORCEINLINE void zero_typed_elem(void *dst, uint64_t dst_idx, ui
     else static_cast<uint8_t *>(dst)[dst_idx] = 0u;
 }
 
+// First read of a CAS loop: a stale value only costs a retry, so the device load stays plain.
+// Host tests load atomically because lanes there are C++ threads.
+__device__ HEME_FORCEINLINE unsigned int cas_first_load(const unsigned int *word) {
+#ifdef __CUDACC__
+    return *word;
+#else
+    return __atomic_load_n(word, __ATOMIC_RELAXED);
+#endif
+}
+
 __device__ HEME_FORCEINLINE void atomic_add_half16(uint16_t *base, uint64_t idx, float delta, bool is_bf16) {
     const uintptr_t byte_addr = reinterpret_cast<uintptr_t>(base + idx);
     const uintptr_t aligned_addr = byte_addr & ~uintptr_t(3);
     const unsigned shift = static_cast<unsigned>((byte_addr & uintptr_t(2)) << 3);
     const unsigned int mask = 0xFFFFu << shift;
     auto *word_ptr = reinterpret_cast<unsigned int *>(aligned_addr);
-    unsigned int old_w = *word_ptr;
+    unsigned int old_w = cas_first_load(word_ptr);
     while (true) {
         const uint16_t cur_h = static_cast<uint16_t>((old_w >> shift) & 0xFFFFu);
         const float cur_f = is_bf16 ? bf16_to_f32(cur_h) : f16_to_f32(cur_h);
@@ -629,7 +639,7 @@ __device__ HEME_FORCEINLINE void atomic_add_typed_elem(void *dst, uint64_t dst_i
         const unsigned int mask = 0xFFFFu << shift;
         const uint16_t delta = static_cast<uint16_t>(load_scalar_as_i64(src, src_dt, src_idx));
         auto *word_ptr = reinterpret_cast<unsigned int *>(aligned_addr);
-        unsigned int old_w = *word_ptr;
+        unsigned int old_w = cas_first_load(word_ptr);
         while (true) {
             const uint16_t cur = static_cast<uint16_t>((old_w >> shift) & 0xFFFFu);
             const uint16_t next = static_cast<uint16_t>(cur + delta);
@@ -645,7 +655,7 @@ __device__ HEME_FORCEINLINE void atomic_add_typed_elem(void *dst, uint64_t dst_i
         const unsigned shift = static_cast<unsigned>((byte_addr & uintptr_t(3)) << 3);
         const unsigned int mask = 0xFFu << shift;
         auto *word_ptr = reinterpret_cast<unsigned int *>(aligned_addr);
-        unsigned int old_w = *word_ptr;
+        unsigned int old_w = cas_first_load(word_ptr);
         while (true) {
             const uint8_t cur_b = static_cast<uint8_t>((old_w >> shift) & 0xFFu);
             uint8_t next_b = cur_b;
