@@ -63,6 +63,9 @@ typedef enum WGPUQueueWorkDoneStatus {
     WGPUQueueWorkDoneStatus_Force32 = 0x7FFFFFFF
 } WGPUQueueWorkDoneStatus;
 
+typedef enum WGPUDeviceLostReason { WGPUDeviceLostReason_Force32 = 0x7FFFFFFF } WGPUDeviceLostReason;
+typedef enum WGPUErrorType { WGPUErrorType_Force32 = 0x7FFFFFFF } WGPUErrorType;
+
 typedef enum WGPUCallbackMode {
     WGPUCallbackMode_AllowProcessEvents = 0x00000002,
     WGPUCallbackMode_Force32 = 0x7FFFFFFF
@@ -177,6 +180,11 @@ typedef void (*WGPUBufferMapCallback)(WGPUMapAsyncStatus status, WGPUStringView 
 typedef void (*WGPUQueueWorkDoneCallback)(WGPUQueueWorkDoneStatus status, WGPUStringView message,
                                           void *userdata1, void *userdata2);
 
+typedef void (*WGPUDeviceLostCallback)(WGPUDevice const *device, WGPUDeviceLostReason reason,
+                                       WGPUStringView message, void *userdata1, void *userdata2);
+typedef void (*WGPUUncapturedErrorCallback)(WGPUDevice const *device, WGPUErrorType type,
+                                            WGPUStringView message, void *userdata1, void *userdata2);
+
 typedef struct WGPURequestAdapterCallbackInfo {
     WGPUChainedStruct *nextInChain;
     WGPUCallbackMode mode;
@@ -209,6 +217,21 @@ typedef struct WGPUQueueWorkDoneCallbackInfo {
     void *userdata2;
 } WGPUQueueWorkDoneCallbackInfo;
 
+typedef struct WGPUDeviceLostCallbackInfo {
+    WGPUChainedStruct *nextInChain;
+    WGPUCallbackMode mode;
+    WGPUDeviceLostCallback callback;
+    void *userdata1;
+    void *userdata2;
+} WGPUDeviceLostCallbackInfo;
+
+typedef struct WGPUUncapturedErrorCallbackInfo {
+    WGPUChainedStruct *nextInChain;
+    WGPUUncapturedErrorCallback callback;
+    void *userdata1;
+    void *userdata2;
+} WGPUUncapturedErrorCallbackInfo;
+
 typedef struct WGPUQueueDescriptor {
     WGPUChainedStruct *nextInChain;
     WGPUStringView label;
@@ -221,8 +244,8 @@ typedef struct WGPUDeviceDescriptor {
     const uint32_t *requiredFeatures;
     const WGPULimits *requiredLimits;
     WGPUQueueDescriptor defaultQueue;
-    void *deviceLostCallbackInfo[5];
-    void *uncapturedErrorCallbackInfo[4];
+    WGPUDeviceLostCallbackInfo deviceLostCallbackInfo;
+    WGPUUncapturedErrorCallbackInfo uncapturedErrorCallbackInfo;
 } WGPUDeviceDescriptor;
 
 typedef struct WGPUBufferDescriptor {

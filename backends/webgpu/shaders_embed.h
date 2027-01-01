@@ -743,7 +743,7 @@ fn pow_f32(x: f32, y: f32) -> f32 {
 
 @compute @workgroup_size(256)
 fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = gid3.x;
+    let gid = gid3.x + gid3.y * 16776960u;
     if (gid >= sp.count) { return; }
 
     if (sp.op == OP_RAND_UNIFORM) {
@@ -986,7 +986,7 @@ fn heme_gemm_int(@builtin(workgroup_id) wgid: vec3<u32>,
 
 @compute @workgroup_size(256)
 fn heme_reduce(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let out_idx = gid3.x;
+    let out_idx = gid3.x + gid3.y * 16776960u;
     if (out_idx >= sp.count) { return; }
     let cols = sp.cols;
     let inner = sp.inner;
@@ -1067,7 +1067,7 @@ fn heme_reduce(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn heme_log_softmax(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let row_id = gid3.x;
+    let row_id = gid3.x + gid3.y * 16776960u;
     let cols = sp.cols;
     let inner = sp.inner;
     if (row_id >= sp.count / cols) { return; }
@@ -1093,7 +1093,7 @@ fn heme_log_softmax(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = gid3.x;
+    let gid = gid3.x + gid3.y * 16776960u;
     if (gid >= sp.count) { return; }
 
     if (sp.op == OP_GATHER) {
@@ -1252,7 +1252,7 @@ fn index_is(idx: u32, d: u32) -> bool {
 
 @compute @workgroup_size(256)
 fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = gid3.x;
+    let gid = gid3.x + gid3.y * 16776960u;
     if (sp.op == OP_TOPK_INDICES) {
         let cols = sp.cols; let inner = sp.inner; let K = sp_left(0u);
         if (gid >= sp.rows * inner) { return; }
@@ -1330,7 +1330,7 @@ fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn heme_cast(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = gid3.x;
+    let gid = gid3.x + gid3.y * 16776960u;
     if (gid >= sp.count) { return; }
     if (sp.a_dt == DT_Q4_0) {
         let blk = gid >> 5u; let off = gid & 31u;
@@ -1367,7 +1367,7 @@ fn heme_cast(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn heme_qmatmul(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = gid3.x;
+    let gid = gid3.x + gid3.y * 16776960u;
     let M = sp.rows; let N = sp.cols; let K = sp.inner;
     if (gid >= M * N) { return; }
     let m = gid / N; let n = gid % N;
@@ -1447,7 +1447,7 @@ fn heme_qmatmul(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn heme_conv3d(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = gid3.x;
+    let gid = gid3.x + gid3.y * 16776960u;
     if (gid >= sp.count) { return; }
     let D = sp_dim(1u); let H = sp_dim(2u); let W = sp_dim(3u); let C_in = sp_dim(4u);
     let oD = sp_dim(5u); let oH = sp_dim(6u); let oW = sp_dim(7u); let C_out = sp_dim(8u);
@@ -1489,7 +1489,7 @@ fn heme_conv3d(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn heme_grouped_gemm(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = gid3.x;
+    let gid = gid3.x + gid3.y * 16776960u;
     let T = sp.rows; let N = sp.cols; let K = sp.inner; let E = sp_dim(0u);
     if (gid >= T * N) { return; }
     let t = gid / N; let n = gid % N;
@@ -1515,7 +1515,7 @@ fn heme_grouped_gemm(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn heme_paged_attn(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let row = gid3.x;
+    let row = gid3.x + gid3.y * 4194240u;
     let S = sp_dim(0u); let Hq = sp_dim(1u); let Hkv = sp_dim(2u); let Dh = sp_dim(3u);
     let num_blks = sp_dim(4u); let blk_sz = sp_dim(5u); let max_blks = sp_dim(6u); let win = sp_dim(7u);
     if (row >= S * Hq) { return; }
@@ -1583,7 +1583,7 @@ fn wg_philox_uniform(seed: vec2<u32>, subseq: vec2<u32>, index: vec2<u32>) -> f3
 
 @compute @workgroup_size(64)
 fn heme_flash_attn_varlen(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let row = gid3.x;
+    let row = gid3.x + gid3.y * 4194240u;
     let num_seqs = sp_dim(0u); let Hq = sp_dim(2u); let Hkv = sp_dim(3u); let Dh = sp_dim(4u);
     let total_q = sp_dim(5u); let total_k = sp_dim(6u); let win = sp_dim(7u);
     let causal = (sp.flags_hi & 1u) != 0u;
@@ -1661,7 +1661,7 @@ fn heme_flash_attn_varlen(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 @compute @workgroup_size(256)
 fn heme_validate(@builtin(global_invocation_id) gid3: vec3<u32>) {
-    let gid = gid3.x;
+    let gid = gid3.x + gid3.y * 16776960u;
     if (gid >= sp.count) { return; }
     var fin = true;
     var v = 0.0;
