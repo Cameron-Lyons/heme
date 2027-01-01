@@ -567,11 +567,11 @@ struct MetalScheduleState {
     bool training;
     bool elide_dead;
     uint64_t objective;
-    bool pool_active;
 
     std::vector<uint64_t> eff_a;
     std::vector<uint64_t> eff_b;
     std::vector<uint64_t> eff_c;
+    std::vector<uint64_t> raw_last; // last reader in the graph itself (the slot itself if it has none)
     std::vector<uint64_t> last_user;
     std::vector<uint32_t> use_count;
     std::vector<uint8_t> is_update_src;
@@ -593,27 +593,47 @@ struct MetalScheduleState {
         return a0 < b1 && b0 < a1;
     }
 
-    bool pool_slots_safe(std::initializer_list<uint64_t> reads,
-                         std::initializer_list<uint64_t> writes) const {
-        if (!pool_active) return true;
-        for (uint64_t w : writes) {
-            if (w >= count) continue;
-            for (uint64_t r : reads) {
-                if (r < count && ranges_overlap(slots[w], slots[r])) return false;
+    // With the buffer pool on, a slot's memory goes to later slots once its last reader in the graph has run. Ops
+    // [first, last] run as one step, so what they read or write must stay intact up to `last`: no slot that the plan
+    // writes after that last reader may overlap it. Returns `count` if so, else the slot whose rewrite must be undone.
+    uint64_t pool_conflict(uint64_t first, uint64_t last) const {
+        const auto intact = [&](uint64_t r) {
+            for (uint64_t w = raw_last[r] + 1; w <= last; ++w) {
+                if (slots[w].spec.op != HE_LEAF && !elided_slots[w] && ranges_overlap(slots[w], slots[r])) return false;
             }
-            for (uint64_t w2 : writes) {
-                if (w2 != w && w2 < count && ranges_overlap(slots[w], slots[w2])) return false;
+            return true;
+        };
+        const FlashAttnBwdMatch *bwd =
+            flash_bwd_match_idx[first] >= 0 ? &flash_bwd_matches[static_cast<size_t>(flash_bwd_match_idx[first])] : nullptr;
+        const uint64_t start = bwd ? bwd->d_scratch_slot : first;
+        for (uint64_t u = first; u <= last; ++u) {
+            const auto &sp = slots[u].spec;
+            if (sp.op == HE_LEAF || elide_op[u] || elide_transpose[u]) continue;
+            if (!elided_slots[u] && !intact(u)) return start;
+            const bool has[3] = {has_a_operand(sp), has_b_operand(sp), has_c_operand(sp)};
+            const uint64_t raw[3] = {sp.a, sp.b, sp.c}, eff[3] = {eff_a[u], eff_b[u], eff_c[u]};
+            for (int k = 0; k < 3; ++k) {
+                if (!has[k]) continue;
+                uint64_t via = raw[k], r = eff[k]; // `via`: the elided slot that led to `r`, if any
+                for (; elide_op[r] || elide_transpose[r]; r = eff_a[r]) via = r;
+                if (elided_slots[r] || intact(r)) continue;
+                return elide_op[via] || (elide_transpose[via] && first == last) ? via : start;
             }
         }
-        return true;
+        if (bwd) { // slots that the kernels use, but not the ops that they replace
+            for (uint64_t r : {bwd->o_slot, bwd->lse_slot, start, bwd->has_mask ? bwd->mask_slot : start}) {
+                if (!intact(r)) return start;
+            }
+        }
+        return count;
     }
 
     MetalScheduleState(const Slot *slots_, uint64_t count_, bool training_, bool elide_dead_,
                        const Update *updates, size_t changes, uint64_t objective_,
-                       bool full_fusion, bool pool_active_ = false)
+                       bool full_fusion, const std::vector<uint8_t> &keep)
         : slots(slots_), count(count_), training(training_), elide_dead(elide_dead_),
-          objective(objective_), pool_active(pool_active_), eff_a(count_, 0), eff_b(count_, 0), eff_c(count_, 0),
-          last_user(count_, 0), use_count(count_, 0), is_update_src(count_, 0),
+          objective(objective_), eff_a(count_, 0), eff_b(count_, 0), eff_c(count_, 0),
+          raw_last(count_), last_user(count_, 0), use_count(count_, 0), is_update_src(count_, 0),
           checked(count_, 0), elide_transpose(count_, 0), elide_op(count_, 0),
           elided_slots(count_, 0), flash_match_idx(count_, -1), flash_bwd_match_idx(count_, -1) {
         for (uint64_t j = 0; j < count; ++j) {
@@ -628,17 +648,18 @@ struct MetalScheduleState {
         }
         if (!elide_dead) return;
 
-        std::vector<uint32_t> raw_uses(count, 0);
         for (uint64_t j = 0; j < count; ++j) {
             const auto &sp = slots[j].spec;
+            raw_last[j] = j;
             if (sp.op == HE_LEAF) continue;
-            if (has_a_operand(sp) && sp.a < count) ++raw_uses[sp.a];
-            if (has_b_operand(sp) && sp.b < count) ++raw_uses[sp.b];
-            if (has_c_operand(sp) && sp.c < count) ++raw_uses[sp.c];
+            if (has_a_operand(sp) && sp.a < count) raw_last[sp.a] = j;
+            if (has_b_operand(sp) && sp.b < count) raw_last[sp.b] = j;
+            if (has_c_operand(sp) && sp.c < count) raw_last[sp.c] = j;
         }
         auto can_elide_slot = [&](uint64_t j) -> bool {
+            if (keep[j]) return false;
             if (training) return j != objective && !is_update_src[j];
-            return raw_uses[j] > 0 && j + 1 < count;
+            return raw_last[j] > j && j + 1 < count;
         };
 
         // Pre-pass 1 (per-slot dtype guarded): forward positive(relu), CSE exp(log_softmax), cancel double transposes.
@@ -656,7 +677,7 @@ struct MetalScheduleState {
                 if (sp.op == HE_RELU && sp.rank == 0 && jdt == slots[eff_a[j]].dtype &&
                     is_native_vec_float(jdt)) {
                     relu_of[eff_a[j]] = j;
-                } else if (sp.op == HE_POSITIVE && sp.rank == 0 && relu_of[eff_a[j]] < j &&
+                } else if (sp.op == HE_POSITIVE && sp.rank == 0 && !keep[j] && relu_of[eff_a[j]] < j &&
                            jdt == slots[relu_of[eff_a[j]]].dtype) {
                     eff_a[j] = relu_of[eff_a[j]];
                 } else if (sp.op == HE_EXP && sp.rank == 0 && jdt == HE_DTYPE_F32 &&
@@ -752,7 +773,7 @@ struct MetalScheduleState {
         // Pre-pass 3: detect FlashAttention forward (F32/F16/BF16, Tk >= 32, MHA & GQA)
         // and joint training FlashAttention forward + backward (F32, Tk >= 32).
         for (uint64_t i = 0; i < count; ++i) {
-            if (elide_op[i] || elide_transpose[i]) continue;
+            if (elide_op[i] || elide_transpose[i] || keep[i]) continue;
             const auto &s_sc = slots[i].spec;
             if (s_sc.op != HE_MATMUL) continue;
             const uint64_t Dh = s_sc.inner;
@@ -1058,10 +1079,8 @@ struct MetalScheduleState {
                     fm.has_mask = has_mask;
                     fm.interleaved = false;
                     fm.save_lse = true;
-                    fm.elided = {i, n_sc};
+                    fm.elided = {n_sc, exp_slot}; // `i` and `ls_slot` hold data for the backward pass
                     if (has_mask) fm.elided.push_back(masked_slot);
-                    fm.elided.push_back(ls_slot);
-                    fm.elided.push_back(exp_slot);
 
                     FlashAttnBwdMatch bm;
                     bm.end_slot = b[9];
@@ -4346,7 +4365,7 @@ struct Metal {
         if (!is_row_bcast_2d(st.slots[s_dn].spec, HE_MUL, rows, cols) || st.eff_a[s_dn] != dy_slot)
             return false;
         const uint64_t gamma_slot = st.eff_b[s_dn];
-        if (!st.is_f32(gamma_slot)) return false;
+        if (!st.is_external(gamma_slot, i) || !st.is_f32(gamma_slot)) return false;
 
         uint64_t norm_slot = 0, last_dg = 0;
         std::vector<uint64_t> dg_chain;
@@ -4862,8 +4881,8 @@ struct Metal {
         const uint64_t rows = s0.count / s0.cols;
         if (!is_flat_op(s1, HE_MUL, s0.count)) return false;
         uint64_t tgt_slot = 0;
-        if (st.eff_a[n1] == i) tgt_slot = st.eff_b[n1];
-        else if (st.eff_b[n1] == i) tgt_slot = st.eff_a[n1];
+        if (st.eff_a[n1] == i && st.eff_b[n1] != i) tgt_slot = st.eff_b[n1];
+        else if (st.eff_b[n1] == i && st.eff_a[n1] != i) tgt_slot = st.eff_a[n1];
         else return false;
         if (!st.is_f32(tgt_slot)) return false;
         if (s2.op != HE_SUM || st.eff_a[n2] != n1 || s2.cols != s0.cols ||
@@ -4873,11 +4892,6 @@ struct Metal {
         const uint64_t x_slot = st.eff_a[i];
         if (!st.is_f32(x_slot)) return false;
         const bool write_lp = !st.dead_after(i, n3);
-        if (write_lp) {
-            if (!st.pool_slots_safe({x_slot, tgt_slot}, {i, n3})) return false;
-        } else {
-            if (!st.pool_slots_safe({x_slot, tgt_slot}, {n3})) return false;
-        }
         const uint64_t sids[4] = {x_slot, tgt_slot, write_lp ? i : n3, n3};
         BufBinding bs[4];
         if (!resolve_slot_bindings(st.slots, sids, 4, bs)) return false;
@@ -6568,8 +6582,11 @@ struct Metal {
 
     int compile_schedule(const Slot *slots, uint64_t count, bool training, bool elide_dead,
                          const Update *updates, size_t changes, uint64_t objective,
-                         uint8_t fwd_phase, CompiledMetalPlan &plan) {
+                         uint8_t fwd_phase, CompiledMetalPlan &plan, std::vector<uint8_t> keep = {},
+                         int tries = 1) {
         HE_TRY(ensure_scratch_for(slots, count));
+        keep.resize(count); // slots that earlier tries showed must be computed as written
+        bool retry = false;
 
         // Fix pool_active fusion cliff: keep fusion & dead-slot elision active under buffer pooling
         // by verifying non-overlapping active slot buffers around multi-slot fusions!
@@ -6577,10 +6594,11 @@ struct Metal {
         const bool eff_elide = elide_dead;
 
         MetalScheduleState st(slots, count, training, eff_elide, updates, changes, objective,
-                              allow_full_fusion, pool_active);
+                              allow_full_fusion, keep);
         plan.training = training;
         plan.has_mps = false;
         plan.has_custom = false;
+        plan.owns_copies = false;
         plan.skip_initial_invalid_clear = false;
         plan.steps.clear();
         plan.param_arena.clear();
@@ -6644,35 +6662,22 @@ struct Metal {
             const size_t saved_bufs = plan.buf_arena.size();
             const size_t saved_offs = plan.off_arena.size();
             if (!try_fuse_all(idx)) return false;
-            const uint64_t end_i = idx;
-            // Verify no live output written in [saved_i, end_i) overlaps any external input read in [saved_i, end_i).
-            bool safe = true;
-            for (uint64_t w = saved_i; w < end_i && safe; ++w) {
-                if (slots[w].spec.op == HE_LEAF || st.elide_op[w] || st.elide_transpose[w] || st.elided_slots[w]) continue;
-                for (uint64_t u = saved_i; u < end_i && safe; ++u) {
-                    const auto &su = slots[u].spec;
-                    if (su.op == HE_LEAF) continue;
-                    auto chk = [&](uint64_t src) {
-                        if (src < saved_i && MetalScheduleState::ranges_overlap(slots[w], slots[src])) safe = false;
-                    };
-                    if (has_a_operand(su)) chk(st.eff_a[u]);
-                    if (has_b_operand(su)) chk(st.eff_b[u]);
-                    if (has_c_operand(su)) chk(st.eff_c[u]);
-                }
+            const uint64_t bad = st.pool_conflict(saved_i, idx - 1);
+            if (bad == count) return true;
+            if (st.flash_match_idx[saved_i] >= 0 || st.flash_bwd_match_idx[saved_i] >= 0) {
+                keep[bad] = retry = true; // attention also elides slots outside its window
+                return true;
             }
-            if (!safe) {
-                plan.steps.resize(saved_steps);
-                plan.param_arena.resize(saved_params);
-                plan.buf_arena.resize(saved_bufs);
-                plan.off_arena.resize(saved_offs);
-                for (uint64_t k = saved_i; k < end_i; ++k) {
-                    st.elided_slots[k] = 0;
-                    st.checked[k] = 0;
-                }
-                idx = saved_i;
-                return false;
+            plan.steps.resize(saved_steps);
+            plan.param_arena.resize(saved_params);
+            plan.buf_arena.resize(saved_bufs);
+            plan.off_arena.resize(saved_offs);
+            for (uint64_t k = saved_i; k < idx; ++k) {
+                st.elided_slots[k] = st.elide_op[k] | st.elide_transpose[k];
+                st.checked[k] = 0;
             }
-            return true;
+            idx = saved_i;
+            return false;
         };
 
         uint64_t i = 0;
@@ -6687,6 +6692,11 @@ struct Metal {
                 if (try_pooled_fuse(i)) {
                     continue;
                 }
+            }
+
+            if (pool_active && allow_full_fusion) {
+                const uint64_t bad = st.pool_conflict(i, i);
+                if (bad < count) keep[bad] = retry = true;
             }
 
             uint64_t a_slot = has_a_operand(s) ? st.eff_a[i] : 0;
@@ -6706,6 +6716,11 @@ struct Metal {
             }
             HE_TRY(emit_slot(plan, slots, i, a_slot, b_slot, c_slot, trans_a, trans_b));
             ++i;
+        }
+        if (retry) {
+            if (tries == 16) keep.assign(count, 1); // each try may show only one more slot: stop and rewrite nothing
+            return compile_schedule(slots, count, training, elide_dead, updates, changes, objective, fwd_phase, plan,
+                                    std::move(keep), tries + 1);
         }
 
         if (!training && eff_elide) {
