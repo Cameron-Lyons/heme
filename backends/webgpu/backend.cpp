@@ -1237,6 +1237,11 @@ struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps>
         return true;
     }
 
+    static bool bufs_overlap(void *a, void *b) {
+        const auto &x = static_cast<WgBufHandle *>(a)->storage, &y = static_cast<WgBufHandle *>(b)->storage;
+        return x && y && x->buf == y->buf;
+    }
+
     static int copy_slot_d2d(WebGpuRuntime *, void *dst, WebGpuRuntime *,
                              const void *src, size_t bytes) {
         if (!bytes) return HE_OK;

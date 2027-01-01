@@ -52,6 +52,7 @@ struct HipblasLtHelper {
         }
         workspace_bytes = 32ULL * 1024ULL * 1024ULL;
         if (hipMalloc(&workspace, workspace_bytes) != hipSuccess) {
+            (void)hipGetLastError();
             workspace = nullptr;
             workspace_bytes = 0;
         }

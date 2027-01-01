@@ -1385,8 +1385,9 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
     VkCommandBuffer xfer_cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool query_pool = VK_NULL_HANDLE;
-    bool cmd_in_flight = false;
-    bool gpu_failed = false; // an error that no call has returned yet
+    std::mutex fence_mu; // another thread may wait for this session's stream
+    bool cmd_in_flight = false; // guarded by `fence_mu`
+    std::atomic<bool> gpu_failed{false}; // stays set: a wait fails only if the device is lost
 
     // Transient eager descriptor pools, params buffer, optimizer scalar buffer, split-reduce scratch.
     std::vector<VkDescriptorPool> desc_pools;
@@ -2014,14 +2015,20 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
 
     // Waits, and keeps an error for the next `sync`.
     void wait_idle() {
+        std::lock_guard<std::mutex> lk(fence_mu);
         if (!cmd_in_flight) return;
         cmd_in_flight = false;
         if (vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) gpu_failed = true;
     }
 
+    void mark_in_flight() {
+        std::lock_guard<std::mutex> lk(fence_mu);
+        cmd_in_flight = true;
+    }
+
     int sync() {
         wait_idle();
-        return std::exchange(gpu_failed, false) ? HE_DEVICE : HE_OK;
+        return gpu_failed ? HE_DEVICE : HE_OK;
     }
 
     // --- Buffer registry + slab sub-allocator (unified/ReBAR or device-local, 64-bit clean) ---
@@ -2309,7 +2316,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
             std::lock_guard<std::mutex> qlock(shared->queue_mu);
             if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return HE_DEVICE;
         }
-        cmd_in_flight = true;
+        mark_in_flight();
         return sync();
     }
 
@@ -2423,7 +2430,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
             std::lock_guard<std::mutex> qlock(shared->queue_mu);
             if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return HE_DEVICE;
         }
-        cmd_in_flight = true;
+        mark_in_flight();
         return HE_OK;
     }
 
@@ -6028,6 +6035,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
     int collective_wait(void *, void *stream) { return stream_sync(stream); }
     int collective_poll(void *, int32_t *done_out) {
         if (!done_out) return HE_INVALID;
+        std::lock_guard<std::mutex> lk(fence_mu);
         if (!cmd_in_flight) { *done_out = 1; return HE_OK; }
         const VkResult r = vkGetFenceStatus(device, fence);
         if (r == VK_SUCCESS) { cmd_in_flight = false; *done_out = 1; return HE_OK; }
@@ -6245,6 +6253,11 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         dtype = h->storage->dtype;
         byte_size = h->storage->byte_size;
         return true;
+    }
+
+    static bool bufs_overlap(void *a, void *b) {
+        const auto &x = static_cast<VkDeviceBufHandle *>(a)->storage, &y = static_cast<VkDeviceBufHandle *>(b)->storage;
+        return x && y && x == y;
     }
 
     static int copy_slot_d2d(Vulkan *dst_rt, void *dst_ptr,

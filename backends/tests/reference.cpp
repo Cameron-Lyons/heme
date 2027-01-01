@@ -386,6 +386,11 @@ struct Reference : heme::HostCommAdapter<0x48454D4552454634ULL, Reference, heme:
         return true;
     }
 
+    static bool bufs_overlap(void *a, void *b) {
+        const auto &x = static_cast<RefDeviceBuf *>(a)->storage, &y = static_cast<RefDeviceBuf *>(b)->storage;
+        return x && y && heme::memory_overlaps(x->bytes.data(), x->byte_size, y->bytes.data(), y->byte_size);
+    }
+
     static int copy_slot_d2d(Reference *, void *dst, Reference *, const void *src, size_t bytes) {
         if (bytes > 0) std::memmove(dst, src, bytes);
         return HE_OK;

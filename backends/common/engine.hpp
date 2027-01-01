@@ -553,6 +553,11 @@ struct has_typed_objective<T, std::void_t<decltype(T::supports_typed_objective)>
 
 } // namespace detail
 
+inline bool memory_overlaps(const void *a, uint64_t a_bytes, const void *b, uint64_t b_bytes) {
+    const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+    return x < y + b_bytes && y < x + a_bytes;
+}
+
 // --- Backend protocol engine ---
 
 // The command order, transfer contract, validation, buffer pooling and atomic update
@@ -866,6 +871,9 @@ class Program {
         return HE_OK;
     }
 
+    // An upload may still be running. Only this session waits for it, but the buffer of an aliased slot has other users.
+    int finish_write(uint64_t i) { return slot_aliased[i] ? runtime.sync() : HE_OK; }
+
     static int write(void *ctx, uint64_t i, const float *data, size_t n) {
         auto &p = *static_cast<Program *>(ctx);
         if (i >= p.size || p.slots[i].spec.op != HE_LEAF || n != p.slots[i].spec.count ||
@@ -873,11 +881,13 @@ class Program {
         HE_TRY(p.runtime.activate());
         p.lazy_count = 0;
         if (p.slots[i].dtype == HE_DTYPE_F32) {
-            return p.runtime.write(p.slots[i].data, data, n);
+            HE_TRY(p.runtime.write(p.slots[i].data, data, n));
+            return p.finish_write(i);
         }
         host_pack_floats(data, n, p.slots[i].dtype, p.host_byte_scratch);
-        return p.runtime.write_bytes(p.slots[i].raw(), p.host_byte_scratch.data(),
-                                     p.host_byte_scratch.size());
+        HE_TRY(p.runtime.write_bytes(p.slots[i].raw(), p.host_byte_scratch.data(),
+                                     p.host_byte_scratch.size()));
+        return p.finish_write(i);
     }
 
     static int read(void *ctx, uint64_t i, float *data, size_t n) {
@@ -901,7 +911,8 @@ class Program {
             !p.slots[i].data || (byte_len > 0 && !data)) return HE_INVALID;
         HE_TRY(p.runtime.activate());
         p.lazy_count = 0;
-        return p.runtime.write_bytes(p.slots[i].raw(), data, byte_len);
+        HE_TRY(p.runtime.write_bytes(p.slots[i].raw(), data, byte_len));
+        return p.finish_write(i);
     }
 
     static int read_bytes(void *ctx, uint64_t i, uint8_t *data, size_t byte_len) {
@@ -1626,10 +1637,16 @@ class Program {
         if constexpr (detail::has_device_bufs<Runtime>::value) {
             if (!spec || !out_buf || math_mode > HE_MATH_FP8_E5M2) return HE_INVALID;
             if (in_count > 0 && !in_bufs) return HE_INVALID;
-            // Kernels read and write in any order, so only ops on single elements may write straight to an input.
+            // Kernels read and write in any order, so only ops on single elements may write straight to an input. A second
+            // handle to the memory of an input, such as an IPC import, may also have another dtype.
             const bool pointwise = !spec->rank && (is_unary_op(spec->op) || is_binary_op(spec->op) ||
                                                    spec->op == HE_SELECT);
-            if (pointwise || std::find(in_bufs, in_bufs + in_count, out_buf) == in_bufs + in_count) {
+            bool direct = true;
+            for (size_t k = 0; k < in_count; ++k) {
+                if (!in_bufs[k]) return HE_INVALID;
+                direct &= in_bufs[k] == out_buf ? pointwise : !Runtime::bufs_overlap(in_bufs[k], out_buf);
+            }
+            if (direct) {
                 return Runtime::exec_eager_op(device, spec, in_bufs, in_count, out_buf, math_mode);
             }
             int32_t out_device = 0;

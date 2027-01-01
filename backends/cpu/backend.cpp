@@ -1033,7 +1033,10 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
 
     int stream_destroy(void *stream) {
         // The bindings ignore this result, so a later call returns the error.
-        if (const int rc = stream_sync(stream)) lost_error = rc;
+        if (const int rc = stream_sync(stream)) {
+            std::lock_guard<std::mutex> lk(async_mu);
+            lost_error = rc;
+        }
         delete static_cast<CpuStream *>(stream);
         return HE_OK;
     }
@@ -1059,11 +1062,13 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
         if (!event) return HE_INVALID;
         const CpuEvent ev = *static_cast<CpuEvent *>(event);
         uint64_t ticket = 0;
-        ev->prepare_record(ticket);
         if (!stream) {
+            ev->prepare_record(ticket);
             ev->signal(ticket);
             return HE_OK;
         }
+        std::lock_guard<std::mutex> lk(ev->mu); // another thread must not queue a wait for this ticket first
+        ticket = ++ev->target_seq;
         static_cast<CpuStream *>(stream)->enqueue([ev, ticket]() {
             ev->signal(ticket);
             return HE_OK;
@@ -1105,12 +1110,15 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
         }
         std::vector<heme::Slot> snap_s(slots, slots + size);
         std::vector<heme::Update> snap_u(updates, updates + changes);
+        int rc = HE_OK; // not left on the stream, where another session could take the error
         enqueue(stream, [this, snap_s = std::move(snap_s), snap_u = std::move(snap_u),
-                         size, changes, objective, loss_out]() {
-            HE_TRY(execute_train(snap_s.data(), size, snap_u.data(), changes, objective));
-            return finish_validation(loss_out);
+                         size, changes, objective, loss_out, &rc]() {
+            rc = execute_train(snap_s.data(), size, snap_u.data(), changes, objective);
+            if (rc == HE_OK) rc = finish_validation(loss_out);
+            return HE_OK;
         });
-        return stream_sync(stream);
+        const int earlier = stream_sync(stream);
+        return rc != HE_OK ? rc : earlier;
     }
 
     int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *stream) {
@@ -1208,6 +1216,14 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
         dtype = h->storage->dtype;
         bytes = h->storage->byte_size;
         return true;
+    }
+
+    static bool bufs_overlap(void *a, void *b) {
+        const auto &x = static_cast<CpuBufHandle *>(a)->storage, &y = static_cast<CpuBufHandle *>(b)->storage;
+        if (!x || !y) return false;
+        // Each import in another process maps the memory at a new address.
+        if (x->kind == CpuBufKind::PosixShm && y->kind == x->kind && x->shm_name == y->shm_name) return true;
+        return heme::memory_overlaps(x->ptr, x->byte_size, y->ptr, y->byte_size);
     }
 
     static int copy_slot_d2d(CpuRuntime *, void *dst, CpuRuntime *, const void *src, size_t bytes) {
@@ -1363,7 +1379,11 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
 
         // Same-process live alias fast path.
         std::shared_ptr<CpuBufStorage> storage;
-        {
+        uint64_t own_pid = 0;
+#if defined(__unix__) || defined(__APPLE__)
+        own_pid = static_cast<uint64_t>(getpid());
+#endif
+        if (pid_u64 == own_pid) { // every process counts its ids from 1
             auto &reg = CpuIpcRegistry::instance();
             std::lock_guard<std::mutex> lk(reg.mu);
             auto it = reg.entries.find(id);
@@ -1405,7 +1425,6 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
             }
         }
 #endif
-        (void)pid_u64;
         return HE_INVALID;
     }
 

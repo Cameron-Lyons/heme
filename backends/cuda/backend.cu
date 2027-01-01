@@ -283,6 +283,7 @@ struct Cuda {
             cudaFreeHost(host_val);
             host_val = nullptr;
         }
+        cudaGetLastError();
         dev_val = nullptr;
         mapped_val = false;
         HE_TRY(status(cudaMalloc(&dev_val, sizeof(*dev_val))));
@@ -1849,6 +1850,11 @@ struct Cuda {
         dtype = h->storage->dtype;
         byte_size = h->storage->byte_size;
         return true;
+    }
+
+    static bool bufs_overlap(void *a, void *b) {
+        const auto &x = static_cast<CudaBufHandle *>(a)->storage, &y = static_cast<CudaBufHandle *>(b)->storage;
+        return x && y && memory_overlaps(x->ptr, x->byte_size, y->ptr, y->byte_size);
     }
 
     static int copy_slot_d2d(Cuda *dst_rt, void *dst_ptr,

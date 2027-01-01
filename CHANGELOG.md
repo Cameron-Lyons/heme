@@ -86,33 +86,46 @@ releases may introduce breaking changes).
   longer crashes.
 - Exporting a Metal buffer over IPC no longer separates it from a session or DLPack
   capsule that already uses its memory. The first export now returns `HE_UNSUPPORTED`
-  in that case. Exporting first and using the buffer afterwards works.
-- Streams of one session run in order on Metal, Vulkan, ROCm, OpenCL and the CPU. Two of
-  them could overwrite each other's results or scratch memory, and growing that memory,
+  in that case, also after the session has closed. Exporting first and using the buffer
+  afterwards works.
+- On the CPU, importing an IPC handle of another process no longer returns a buffer that
+  the importing process exported itself.
+- Streams of one session run in order on Metal, Vulkan, ROCm and OpenCL. On the CPU, their
+  forward and training steps run one at a time, and events set the order. Two streams
+  could overwrite each other's results or scratch memory, and growing that memory,
   reading a slot, or closing the session could free or read memory still in use.
+- One thread may wait for a stream, or record and wait for events on it, while another adds
+  work to it. That could crash Metal, hang Metal and the CPU, and fail or wait for the
+  wrong work on ROCm.
 - An error in earlier asynchronous work is returned by the next sync on Metal, Vulkan,
-  ROCm, OpenCL and the CPU, also after its stream was destroyed. Destroying a CPU event
+  ROCm, OpenCL and the CPU, also after its stream was destroyed. A training step returns
+  its own error even if another thread syncs its stream first. Destroying a CPU event
   that a stream still waits for no longer hangs.
 - Metal matmuls of two `BF16` matrices whose rows are a multiple of 8 long no longer abort
   the process, and products of `F8` with `F32` or `BF16` no longer overflow at 65504. A
   product that is transposed next no longer writes past the end of its scratch memory when
   its second matrix is the larger one.
-- CUDA matmuls that mix types, and `F8` or `BF16` matmuls on cards without hardware for
-  them, no longer go through `F16`, which overflowed at 65504 and lost precision. They are
-  slower there. Matmuls that mix `F64` with another type no longer go through `F32` on
-  ROCm, and no longer round to the math mode on WebGPU and on OpenCL devices without `F64`.
+- CUDA matmuls that mix `F32` or `BF16` with another type, and `BF16` matmuls on cards
+  without hardware for it, no longer go through `F16`, which overflowed at 65504 and lost
+  precision, unless the math mode asks for it. They are slower there. Matmuls that mix
+  `F64` with another type no longer go through `F32` on ROCm, and no longer round to the
+  math mode on WebGPU and on OpenCL devices without `F64`.
 - Fused steps on Metal, CUDA, ROCm and Vulkan no longer ignore the type of intermediate
   results, such as an integer, which changes them. The LayerNorm gradient on Metal and
   Vulkan no longer assumes that the input was centred by its own mean.
-- NaN no longer disappears in a matmul followed by `relu` on CUDA and ROCm, in a sum or
-  MSE loss over thousands of values on CUDA cards without fast `F64`, and in fused
-  attention and `relu` gradients on Vulkan. On CUDA and ROCm that `relu` is now a step of
-  its own. A matmul followed by `gelu` on ROCm uses the exact function.
-- Eager operations may write to one of their own inputs on every backend. Matmuls and
-  transposes read values that they had already overwritten.
+- NaN no longer disappears in a matmul followed by `relu` on CUDA and ROCm, in an MSE
+  loss over thousands of values on CUDA, in a sum over thousands of values on CUDA cards
+  without fast `F64`, and in fused attention and `relu` gradients on Vulkan. On CUDA and
+  ROCm that `relu` is now a step of its own. A matmul followed by `gelu` on ROCm uses the
+  exact function.
+- Eager operations may write to one of their own inputs on every backend, also through a
+  second handle to the same memory. Matmuls and transposes read values that they had
+  already overwritten.
 - An eager operation or session on CUDA and ROCm no longer starts before the upload or
   copy of its input is done, and on CUDA a new buffer is cleared before it can be used.
   The clearing could wipe the result of the operation that followed it.
+- A refused call on CUDA and ROCm, such as a buffer that is too large, no longer makes
+  the next operation fail with the same error.
 - Converting or padding with a negative float gives 0 in every unsigned integer type on
   every backend. The result depended on the types, the device and the compiler. Integers
   still wrap around.
@@ -188,13 +201,14 @@ releases may introduce breaking changes).
   matmul of `f(x)` transposed if `f(x)` has another use.
 - Vulkan, ROCm and Metal no longer return wrong results with the buffer pool on when a
   fused step reads an input after the pool gave its memory to another operation. With
-  the pool on, the fused attention step is now off on ROCm, and off for training on
-  Metal.
+  the pool on, the fused attention step is now off on ROCm.
 - Attention on Metal, CUDA, ROCm and Vulkan gives the right gradients when the queries
   and keys are large. They could be zero, huge or infinite. A query whose keys are all
   masked now gives NaN in the fused step, like the separate operations. Training no
-  longer uses the fused step on Vulkan, where the separate operations are faster, on
-  Metal with 256 values per head, and for `BF16` on CUDA cards without hardware for it.
+  longer uses the fused step on Vulkan and Metal, and for `BF16` on CUDA cards without
+  hardware for it, because the separate operations are faster there. Only small heads on
+  Metal train slower, up to 21% with 32 values per head. Metal also no longer fuses
+  attention with 256 values per head, which was slower.
   `F16` training with a mask no longer hangs the GPU on CUDA, and with a causal mask the
   gradients there are no longer wrong now and then, which could also crash.
 - Paged and varlen attention leave out a key whose score is negative infinity on every

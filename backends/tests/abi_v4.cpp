@@ -5,6 +5,8 @@
 #include "test_v4_helpers.hpp"
 #include "../common/dlpack.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <limits>
 
@@ -817,6 +819,70 @@ void test_parallel_sessions(const HemeApi *api) {
     for (std::thread &t : threads) t.join();
 }
 
+// While a session works on its stream, a second thread waits for the stream, runs another session on it, and records an
+// event for which the first thread waits.
+void test_stream_on_two_threads(const HemeApi *api) {
+    static constexpr uint64_t N = 1 << 16;
+    static constexpr int kSteps = 40;
+    void *ctx[2] = {}, *stream = nullptr, *shared = nullptr;
+    HemeSpec l{}; l.op = HE_LEAF; l.count = N;
+    HemeSpec s{}; s.op = HE_NEG; s.count = N;
+    const std::vector<float> zero(N);
+    for (void *&c : ctx) {
+        assert(api->open(0, 9, &c) == HE_OK && api->append(c, &l, zero.data(), N) == HE_OK);
+        for (s.a = 0; s.a < 8; ++s.a) assert(api->append(c, &s, nullptr, 0) == HE_OK);
+    }
+    assert(api->stream_create(ctx[0], &stream) == HE_OK && api->event_create(ctx[0], &shared) == HE_OK);
+    const auto run = [&](void *c) {
+        void *event = nullptr;
+        std::vector<float> x(N), got(N);
+        assert(api->event_create(c, &event) == HE_OK);
+        for (int i = 0; i < kSteps; ++i) {
+            std::fill(x.begin(), x.end(), static_cast<float>(i));
+            assert(api->write(c, 0, x.data(), N) == HE_OK);
+            assert(api->forward_async(c, 9, stream) == HE_OK);
+            std::this_thread::sleep_for(std::chrono::microseconds(50)); // the other thread now waits for this work
+            assert(api->event_record(c, event, stream) == HE_OK);
+            assert(api->event_wait(c, stream, event) == HE_OK && api->stream_sync(c, stream) == HE_OK);
+            assert(api->read(c, 8, got.data(), N) == HE_OK && got == x);
+            for (int k = 0; k < 20; ++k) {
+                assert((c == ctx[1] ? api->event_record(c, shared, stream) : api->event_wait(c, stream, shared)) == HE_OK);
+            }
+            for (int k = 0; c == ctx[1] && k < 50; ++k) assert(api->stream_sync(c, stream) == HE_OK);
+        }
+        assert(api->event_destroy(c, event) == HE_OK);
+    };
+    std::thread other(run, ctx[1]);
+    run(ctx[0]);
+    other.join();
+    assert(api->event_destroy(ctx[0], shared) == HE_OK && api->stream_destroy(ctx[0], stream) == HE_OK);
+    for (void *c : ctx) api->close(c);
+}
+
+// A training step returns its own error even if another thread syncs its stream first. Otherwise it would keep the bad weights.
+void test_training_error_on_two_threads(const HemeApi *api) {
+    void *ctx = nullptr, *stream = nullptr;
+    HemeSpec l{}; l.op = HE_LEAF; l.count = 1;
+    HemeSpec s{}; s.op = HE_NEG; s.count = 1;
+    assert(api->open(0, 4, &ctx) == HE_OK);
+    for (const float x : {std::numeric_limits<float>::quiet_NaN(), 1.0f}) { // the weight, and the input of the loss
+        assert(api->append(ctx, &l, &x, 1) == HE_OK && api->append(ctx, &s, nullptr, 0) == HE_OK);
+        s.a = 2;
+    }
+    assert(api->update(ctx, 0, 1) == HE_OK);
+    assert(api->stream_create(ctx, &stream) == HE_OK);
+    std::atomic<bool> done{false};
+    std::thread other([&] { while (!done) api->stream_sync(ctx, stream); });
+    for (int i = 0; i < 100; ++i) {
+        float loss = 0.0f;
+        assert(api->train_async(ctx, 3, stream, &loss) == HE_NONFINITE);
+    }
+    done = true;
+    other.join();
+    assert(api->stream_destroy(ctx, stream) == HE_OK);
+    api->close(ctx);
+}
+
 // More elements than one WebGPU dispatch can cover.
 void test_large_op(const HemeApi *api) {
     constexpr uint64_t N = (1 << 24) + 300;
@@ -1073,6 +1139,9 @@ void test_fused_norms_and_attention(const HemeApi *api) {
         check(0, {});
     };
     // Attention and its gradient. Keys r and r + R / 2 are equal: with size 8192 only those two count, and dQ is 0.
+    HemeDeviceInfo info{};
+    assert(api->device_info(0, &info) == HE_OK);
+    const int repeats = info.kind == HE_KIND_REFERENCE || info.kind == HE_KIND_CPU ? 1 : 12; // a race shows only now and then
     const auto attention_step = [&](float size, bool causal = false) {
         const uint64_t q = leaf(R * C, 0.0f), k = leaf(R * C, 0.0f), v = leaf(R * C, 0.0f), dy = leaf(R * C, 0.0f);
         const uint64_t scale = leaf(1, 0.0f, 0.17677669f);
@@ -1095,7 +1164,7 @@ void test_fused_norms_and_attention(const HemeApi *api) {
         HemeSpec &s = ops[part]; // one total per row
         s.b = total; s.rank = 2; s.dims[0] = s.dims[1] = s.left[0] = R; s.left[1] = s.right[0] = 1;
         const uint64_t ds = add(HE_MUL, add(HE_SUB, d, part), scale), dq = matmul(ds, k, R, R, C);
-        check(loss, {dv, dq, gather(matmul(gather(q, C, R, 1, C), ds, C, R, R), R, C, 1, R)}, causal ? 12 : 1);
+        check(loss, {dv, dq, gather(matmul(gather(q, C, R, 1, C), ds, C, R, R), R, C, 1, R)}, causal ? repeats : 1);
     };
     for (uint64_t odd = 0; odd <= 8; ++odd) layer_norm(HE_SUB, odd, false); // 8: all F32
     for (uint64_t odd = 0; odd <= 5; ++odd) rms_norm(odd, false);           // 5: all F32
@@ -1244,38 +1313,49 @@ void test_transposed_matmul(const HemeApi *api) {
 
 // An eager op may write to one of its inputs: the result is that of a separate output buffer.
 void test_eager_in_place(const HemeApi *api) {
-    constexpr uint64_t N = 64, NN = N * N;
-    HemeSpec product{}; product.op = HE_MATMUL; product.b = 1; product.rows = product.cols = product.inner = N;
-    HemeSpec transpose{}; transpose.op = HE_GATHER; transpose.rank = 2;
-    transpose.dims[0] = transpose.dims[1] = transpose.left[1] = N; transpose.left[0] = 1;
-    HemeSpec heads{}; heads.op = HE_GATHER; heads.rank = 4; // [4, 16, 8, 8] to [4, 8, 16, 8]
-    heads.dims[0] = 4; heads.dims[1] = heads.dims[3] = 8; heads.dims[2] = 16;
-    heads.left[0] = 1024; heads.left[1] = 8; heads.left[2] = 64; heads.left[3] = 1;
-    for (const uint32_t dtype : {HE_DTYPE_F32, HE_DTYPE_F16, HE_DTYPE_BF16, HE_DTYPE_I32, HE_DTYPE_I64, HE_DTYPE_U8}) {
+    const auto check = [&](uint64_t N, uint32_t dtype) {
+        const uint64_t NN = N * N;
+        HemeSpec product{}; product.op = HE_MATMUL; product.b = 1; product.rows = product.cols = product.inner = N;
+        HemeSpec transpose{}; transpose.op = HE_GATHER; transpose.rank = 2;
+        transpose.dims[0] = transpose.dims[1] = transpose.left[1] = N; transpose.left[0] = 1;
+        HemeSpec heads{}; heads.op = HE_GATHER; heads.rank = 4; // [N/16, 16, N/8, 8] to [N/16, N/8, 16, 8]
+        heads.dims[0] = N / 16; heads.dims[1] = N / 8; heads.dims[2] = 16; heads.dims[3] = 8;
+        heads.left[0] = 16 * N; heads.left[1] = 8; heads.left[2] = N; heads.left[3] = 1;
         uint64_t bytes = 0;
         assert(heme::dtype_byte_size(dtype, NN, bytes));
         std::vector<uint8_t> x(bytes), y(bytes), want(bytes), got(bytes);
         for (uint64_t i = 0; i < NN; ++i) {
-            heme::store_f64_as_scalar(x.data(), dtype, i, static_cast<double>(i % 7));
+            heme::store_f64_as_scalar(x.data(), dtype, i, static_cast<double>(i % 13)); // not a symmetric matrix
             heme::store_f64_as_scalar(y.data(), dtype, i, static_cast<double>(i % 5));
         }
         void *in[2] = {}, *out = nullptr;
         for (void **b : {&in[0], &in[1], &out}) assert(api->buf_alloc(0, NN, dtype, b) == HE_OK);
-        for (HemeSpec s : {product, transpose, heads}) {
-            s.count = NN;
-            for (const int target : {0, 1}) {
+        void *target[4] = {in[0], in[1]}; // the other two are second handles to the same memory, if the backend has them
+        for (int t = 0; t < 4; ++t) {
+            if (t >= 2) {
+                uint8_t handle[HEME_IPC_HANDLE_SIZE]{};
+                size_t len = sizeof(handle);
+                if (api->ipc_export_handle(in[t - 2], handle, &len) != HE_OK ||
+                    api->ipc_import_handle(0, handle, len, NN, dtype, &target[t]) != HE_OK) break;
+            }
+            for (HemeSpec s : {product, transpose, heads}) {
+                if (N > 64 && s.op == HE_MATMUL) continue; // slow on the reference
+                s.count = NN;
                 assert(api->buf_write(in[0], x.data(), bytes) == HE_OK && api->buf_write(in[1], y.data(), bytes) == HE_OK);
                 assert(api->exec_eager_op(0, &s, in, 2, out, 0) == HE_OK);
                 assert(api->buf_read(out, want.data(), bytes) == HE_OK);
-                assert(api->exec_eager_op(0, &s, in, 2, in[target], 0) == HE_OK);
-                assert(api->buf_read(in[target], got.data(), bytes) == HE_OK && got == want);
+                assert(api->exec_eager_op(0, &s, in, 2, target[t], 0) == HE_OK);
+                assert(api->buf_read(target[t], got.data(), bytes) == HE_OK && got == want);
             }
         }
-        for (void *b : {in[0], in[1], out}) api->buf_free(b);
-    }
+        for (void *b : {target[3], target[2], in[0], in[1], out}) api->buf_free(b);
+    };
+    for (const uint32_t dtype : {HE_DTYPE_F32, HE_DTYPE_F16, HE_DTYPE_BF16, HE_DTYPE_I32, HE_DTYPE_I64, HE_DTYPE_U8}) check(64, dtype);
+    check(1024, HE_DTYPE_F32); // a GPU may read all of a small input before it writes
 }
 
-// An operation that directly follows the upload of its input, a copy and the allocation of its output.
+// An operation that directly follows the upload of its input, a copy and the allocation of its output. Then the same for
+// an upload by a session that shares the buffer.
 void test_eager_after_writes(const HemeApi *api) {
     constexpr uint64_t N = uint64_t(1) << 21, bytes = N * sizeof(float);
     std::vector<float> x(N), got(N);
@@ -1289,6 +1369,15 @@ void test_eager_after_writes(const HemeApi *api) {
         assert(api->buf_alloc(0, N, HE_DTYPE_F32, &out) == HE_OK && api->exec_eager_op(0, &s, &copy, 1, out, 0) == HE_OK);
         assert(api->buf_read(out, reinterpret_cast<uint8_t *>(got.data()), bytes) == HE_OK);
         for (uint64_t i = 0; i < N; ++i) assert(got[i] == -x[i]);
+        HemeSpec leaf{}; leaf.op = HE_LEAF; leaf.count = N;
+        void *ctx = nullptr;
+        assert(api->open(0, 1, &ctx) == HE_OK && api->append(ctx, &leaf, x.data(), N) == HE_OK);
+        assert(api->slot_alias_buf(ctx, 0, in) == HE_OK);
+        for (float &v : x) v += 0.5f;
+        assert(api->write(ctx, 0, x.data(), N) == HE_OK && api->exec_eager_op(0, &s, &in, 1, out, 0) == HE_OK);
+        assert(api->buf_read(out, reinterpret_cast<uint8_t *>(got.data()), bytes) == HE_OK);
+        for (uint64_t i = 0; i < N; ++i) assert(got[i] == -x[i]);
+        api->close(ctx);
         for (void *b : {in, copy, out}) api->buf_free(b);
     }
 }
@@ -1620,8 +1709,14 @@ int main(int argc, char **argv) {
     test_pooled_late_reads(api);
     test_bf16_and_f8_matmul(api);
     test_transposed_matmul(api);
+    if (info.kind == HE_KIND_CUDA || info.kind == HE_KIND_ROCM) { // the next operation must not return this error
+        void *huge = nullptr;
+        assert(api->buf_alloc(0, 1ull << 44, HE_DTYPE_F32, &huge) != HE_OK);
+    }
     test_eager_in_place(api);
     test_eager_after_writes(api);
+    test_stream_on_two_threads(api);
+    test_training_error_on_two_threads(api);
     test_collectives_local_and_multirank(api, info.kind != HE_KIND_REFERENCE);
     test_dtype_validation_rejections(api);
     test_flash_attn_varlen(api);

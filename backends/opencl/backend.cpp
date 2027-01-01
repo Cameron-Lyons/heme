@@ -1100,7 +1100,10 @@ struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps>
 
     int stream_destroy(void *stream) {
         // The bindings ignore this result, so a later call returns the error.
-        if (const int rc = stream_sync(stream)) lost_error = rc;
+        if (const int rc = stream_sync(stream)) {
+            std::lock_guard<std::mutex> lock(dev->exec_mu);
+            lost_error = rc;
+        }
         delete static_cast<ClStream *>(stream);
         return HE_OK;
     }
@@ -1313,6 +1316,11 @@ struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps>
         dtype_out = h->storage->dtype;
         bytes_out = static_cast<uint64_t>(h->storage->bytes);
         return true;
+    }
+
+    static bool bufs_overlap(void *a, void *b) {
+        const auto &x = static_cast<ClBufHandle *>(a)->storage, &y = static_cast<ClBufHandle *>(b)->storage;
+        return x && y && x->mem == y->mem;
     }
 
     static int copy_slot_d2d(OpenCLRuntime *, void *dst, OpenCLRuntime *,

@@ -24,6 +24,7 @@
 #include "v41_hipblaslt.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -52,6 +53,7 @@ inline unsigned grid_size(uint64_t blocks) {
 
 inline int hip_status(hipError_t err) {
     if (err == hipSuccess) return HE_OK;
+    (void)hipGetLastError(); // otherwise the next kernel launch reports this error as its own
     if (err == hipErrorMemoryAllocation) return HE_ALLOC;
     if (err == hipErrorInvalidValue) return HE_INVALID;
     return HE_DEVICE;
@@ -5762,6 +5764,8 @@ class HipGraphCache {
     }
 
 public:
+    std::mutex capture_mu; // other threads hold it to use the stream: in a capture their calls would fail or be recorded
+
     void destroy() {
         for (size_t i = 0; i < count; ++i) {
             if (entries[i].exec) {
@@ -5796,6 +5800,7 @@ public:
         if (entry->state == Disabled) {
             return fn();
         }
+        std::unique_lock<std::mutex> lk(capture_mu);
         if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) != hipSuccess) {
             (void)hipGetLastError();
             entry->state = Disabled;
@@ -5804,6 +5809,7 @@ public:
         const int rc = fn();
         hipGraph_t graph = nullptr;
         const hipError_t end_err = hipStreamEndCapture(stream, &graph);
+        lk.unlock();
         if (rc != HE_OK || end_err != hipSuccess || !graph) {
             if (graph) (void)hipGraphDestroy(graph);
             (void)hipGetLastError();
@@ -9418,6 +9424,7 @@ struct RocmDeviceBufStorage {
     size_t bytes = 0;
     bool owns_mem = true;
     bool is_ipc = false;
+    hipIpcMemHandle_t ipc{}; // of an import
 
     ~RocmDeviceBufStorage() {
         if (!ptr) return;
@@ -9470,9 +9477,10 @@ struct Rocm {
     uint32_t storage_dtype = HE_DTYPE_F32;
     bool pool_active = false;
     bool comm_pending = false;
-    int lost_error = HE_OK; // of earlier work, and no call has returned it yet
+    std::atomic<int> lost_error{HE_OK}; // of earlier work, and no call has returned it yet; any thread may sync a stream
 
-    hipStream_t stream = nullptr;
+    hipStream_t stream = nullptr; // `execute_schedule` briefly puts one of `dag_streams` here
+    hipStream_t main_stream = nullptr; // the same stream always, for calls from other threads
     hipStream_t comm_stream = nullptr;
     hipStream_t dag_streams[kDagStreams]{};
     hipEvent_t dag_ready_ev = nullptr;
@@ -9592,7 +9600,7 @@ struct Rocm {
     void set_pool_active(bool active) { pool_active = active; }
 
     void invalidate_caches() {
-        if (stream && !is_capturing()) lost_error = sync();
+        if (stream && !is_capturing()) keep_error(sync());
         graph_cache.destroy();
         forward_masks.clear();
     }
@@ -9604,6 +9612,7 @@ struct Rocm {
         device = ordinal;
         HE_TRY(activate());
         HE_TRY(rocm_dev::hip_status(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking)));
+        main_stream = stream;
         HE_TRY(rocm_dev::hip_status(hipStreamCreateWithFlags(&comm_stream, hipStreamNonBlocking)));
         HE_TRY(rocm_dev::hip_status(hipEventCreateWithFlags(&dag_ready_ev, hipEventDisableTiming)));
         for (size_t s = 0; s < kDagStreams; ++s) {
@@ -9667,9 +9676,30 @@ struct Rocm {
     }
 
     int sync() {
-        const int rc = rocm_dev::hip_status(hipStreamSynchronize(stream));
-        const int earlier = std::exchange(lost_error, HE_OK);
+        const int rc = rocm_dev::hip_status(hipStreamSynchronize(main_stream));
+        const int earlier = lost_error.exchange(HE_OK);
         return rc != HE_OK ? rc : earlier;
+    }
+
+    // `sync` for other threads. It does not hold `capture_mu` while it waits: the stream may itself wait for work that
+    // another thread adds only after it gets this lock.
+    int sync_from_any_thread() {
+        hipEvent_t ev = nullptr;
+        HE_TRY(rocm_dev::hip_status(hipEventCreateWithFlags(&ev, hipEventDisableTiming)));
+        int rc = HE_OK;
+        {
+            std::lock_guard<std::mutex> lk(graph_cache.capture_mu);
+            rc = rocm_dev::hip_status(hipEventRecord(ev, main_stream));
+        }
+        if (rc == HE_OK) rc = rocm_dev::hip_status(hipEventSynchronize(ev));
+        (void)hipEventDestroy(ev);
+        const int earlier = lost_error.exchange(HE_OK);
+        return rc != HE_OK ? rc : earlier;
+    }
+
+    // For callers that cannot return an error: a later call returns it.
+    void keep_error(int rc) {
+        if (rc != HE_OK) lost_error = rc;
     }
 
     int allocate(float **ptr, size_t n) {
@@ -10937,14 +10967,14 @@ struct Rocm {
     int stream_destroy(void *s) {
         auto &rt = *static_cast<Rocm *>(s);
         HE_TRY(rt.activate());
-        rt.lost_error = rt.sync(); // the bindings ignore this result, so a later call returns the error
+        rt.keep_error(rt.sync_from_any_thread()); // the bindings ignore this result
         return HE_OK;
     }
 
     int stream_sync(void *s) {
         Rocm &rt = s ? *static_cast<Rocm *>(s) : *this;
         HE_TRY(rt.activate());
-        return rt.sync();
+        return rt.sync_from_any_thread();
     }
 
     int event_create(void **event_out) {
@@ -10965,15 +10995,17 @@ struct Rocm {
     int event_record(void *ev, void *s) {
         if (!ev) return HE_INVALID;
         HE_TRY(activate());
-        const hipStream_t hs = s ? static_cast<Rocm *>(s)->stream : stream;
-        return rocm_dev::hip_status(hipEventRecord(static_cast<hipEvent_t>(ev), hs));
+        Rocm &rt = s ? *static_cast<Rocm *>(s) : *this;
+        std::lock_guard<std::mutex> lk(rt.graph_cache.capture_mu);
+        return rocm_dev::hip_status(hipEventRecord(static_cast<hipEvent_t>(ev), rt.main_stream));
     }
 
     int event_wait(void *s, void *ev) {
         if (!ev) return HE_INVALID;
         HE_TRY(activate());
-        const hipStream_t hs = s ? static_cast<Rocm *>(s)->stream : stream;
-        return rocm_dev::hip_status(hipStreamWaitEvent(hs, static_cast<hipEvent_t>(ev), 0));
+        Rocm &rt = s ? *static_cast<Rocm *>(s) : *this;
+        std::lock_guard<std::mutex> lk(rt.graph_cache.capture_mu);
+        return rocm_dev::hip_status(hipStreamWaitEvent(rt.main_stream, static_cast<hipEvent_t>(ev), 0));
     }
 
     // Work on a stream of another session runs on this session's own stream, and the host keeps the order.
@@ -11019,8 +11051,9 @@ struct Rocm {
     int collective_wait(void *, void *s) {
         HE_TRY(activate());
         if (!comm_pending) return HE_OK;
-        const hipStream_t hs = s ? static_cast<Rocm *>(s)->stream : stream;
-        return rocm_dev::hip_status(hipStreamWaitEvent(hs, comm_done_ev, 0));
+        Rocm &rt = s ? *static_cast<Rocm *>(s) : *this;
+        std::lock_guard<std::mutex> lk(rt.graph_cache.capture_mu);
+        return rocm_dev::hip_status(hipStreamWaitEvent(rt.main_stream, comm_done_ev, 0));
     }
 
     int collective_poll(void *, int32_t *done_out) {
@@ -11037,6 +11070,7 @@ struct Rocm {
             return HE_OK;
         }
         if (st == hipErrorNotReady) {
+            (void)hipGetLastError(); // not an error for the next kernel launch
             *done_out = 0;
             return HE_OK;
         }
@@ -11118,6 +11152,14 @@ struct Rocm {
         return true;
     }
 
+    static bool bufs_overlap(void *a, void *b) {
+        const auto &x = static_cast<RocmDeviceBufHandle *>(a)->storage, &y = static_cast<RocmDeviceBufHandle *>(b)->storage;
+        if (!x || !y) return false;
+        // HIP may map two imports of one handle at different addresses.
+        if (x->is_ipc && y->is_ipc && !std::memcmp(&x->ipc, &y->ipc, sizeof(x->ipc))) return true;
+        return memory_overlaps(x->ptr, x->bytes, y->ptr, y->bytes);
+    }
+
     static int copy_slot_d2d(Rocm *dst_rt, void *dst, Rocm *src_rt, const void *src, size_t bytes) {
         if (!dst_rt || !src_rt || (!bytes)) return (!dst_rt || !src_rt) ? HE_INVALID : HE_OK;
         HE_TRY(src_rt->sync());
@@ -11128,7 +11170,7 @@ struct Rocm {
             return dst_rt->sync();
         }
         HE_TRY(dst_rt->sync());
-        return rocm_dev::hip_status(hipMemcpyPeer(dst, dst_rt->device, src, src_rt->device, bytes));
+        return rocm_dev::hip_settled(hipMemcpyPeer(dst, dst_rt->device, src, src_rt->device, bytes));
     }
 
     static int exec_eager_op(int32_t dev, const HemeSpec *spec,
@@ -11303,6 +11345,7 @@ struct Rocm {
         st->bytes = static_cast<size_t>(bytes64);
         st->owns_mem = false;
         st->is_ipc = true;
+        st->ipc = ipc_h;
         auto *h = new (std::nothrow) RocmDeviceBufHandle{std::move(st)};
         if (!h) return HE_ALLOC;
         *buf_out = h;

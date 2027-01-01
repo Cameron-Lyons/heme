@@ -6,6 +6,7 @@
 namespace heme {
 
 inline int status(cudaError_t code) {
+    if (code != cudaSuccess) cudaGetLastError(); // otherwise the next kernel launch reports this error as its own
     if (code == cudaErrorMemoryAllocation) return HE_ALLOC;
     if (code == cudaErrorNoDevice || code == cudaErrorInsufficientDriver ||
         code == cudaErrorInvalidDevice || code == cudaErrorSystemDriverMismatch)

@@ -3,7 +3,7 @@
 // with Apple Silicon hardware optimizations:
 //   - Metal 3 `simdgroup_matrix` (`simdgroup_float8x8` / `simdgroup_half8x8`) tiled GEMM,
 //     Split-K, coalesced GEMV, fused Bias+ReLU/GELU/SiLU epilogues, FlashAttention-2
-//     forward & backward, Conv2d/Conv3d, Grouped GEMM, and tiled dequant QMatmul
+//     forward, Conv2d/Conv3d, Grouped GEMM, and tiled dequant QMatmul
 //   - Single-encoder compute batching (zero MPS encoder breaks on fused/small/medium GEMM),
 //     batch `setBuffers:offsets:withRange:`, PSO deduplication, flat param arena,
 //     and `commandBufferWithUnretainedReferences` for pure-compute plans
@@ -36,6 +36,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -207,7 +208,8 @@ struct MetalDeviceBufRegistry {
 
 struct MetalEvent {
     id<MTLSharedEvent> event = nil;
-    std::atomic<uint64_t> value{0};
+    std::mutex mu; // guards `value`, and is held until the signal of a new value is committed
+    uint64_t value = 0;
     int32_t device = 0;
 };
 
@@ -539,21 +541,9 @@ struct ForwardMask {
 struct FlashAttnMatch {
     uint64_t end_slot = 0;
     uint64_t q_in = 0, k_in = 0, v_in = 0, scale_slot = 0, mask_slot = 0, out_slot = 0;
-    uint64_t lse_slot = 0;
     uint32_t B = 0, Hq = 0, Hkv = 0, Tq = 0, Tk = 0, Dh = 0, mask_rows = 1;
     bool has_mask = false;
     bool interleaved = false;
-    bool save_lse = false;
-    std::vector<uint64_t> elided;
-};
-
-struct FlashAttnBwdMatch {
-    uint64_t end_slot = 0;
-    uint64_t q_in = 0, k_in = 0, v_in = 0, o_slot = 0, do_slot = 0;
-    uint64_t scale_slot = 0, mask_slot = 0, lse_slot = 0, d_scratch_slot = 0;
-    uint64_t dq_slot = 0, dk_slot = 0, dv_slot = 0;
-    uint32_t B = 0, Hq = 0, Hkv = 0, Tq = 0, Tk = 0, Dh = 0, mask_rows = 1;
-    bool has_mask = false;
     std::vector<uint64_t> elided;
 };
 
@@ -577,8 +567,6 @@ struct MetalScheduleState {
     std::vector<uint8_t> elided_slots;
     std::vector<int> flash_match_idx;
     std::vector<FlashAttnMatch> flash_matches;
-    std::vector<int> flash_bwd_match_idx;
-    std::vector<FlashAttnBwdMatch> flash_bwd_matches;
 
     static bool ranges_overlap(const Slot &a, const Slot &b) {
         if (!a.raw() || !b.raw() || a.byte_size == 0 || b.byte_size == 0) return false;
@@ -618,12 +606,12 @@ struct MetalScheduleState {
 
     MetalScheduleState(const Slot *slots_, uint64_t count_, bool training_, bool elide_dead_,
                        const Update *updates, size_t changes, uint64_t objective_,
-                       bool full_fusion, bool joint_attn, const std::vector<uint8_t> &keep)
+                       bool full_fusion, const std::vector<uint8_t> &keep)
         : slots(slots_), count(count_), training(training_), elide_dead(elide_dead_),
           objective(objective_), eff_a(count_, 0), eff_b(count_, 0), eff_c(count_, 0),
           raw_last(count_), last_user(count_, 0), use_count(count_, 0), is_update_src(count_, 0),
           checked(count_, 0), elide_transpose(count_, 0), elide_op(count_, 0),
-          elided_slots(count_, 0), flash_match_idx(count_, -1), flash_bwd_match_idx(count_, -1) {
+          elided_slots(count_, 0), flash_match_idx(count_, -1) {
         for (uint64_t j = 0; j < count; ++j) {
             eff_a[j] = slots[j].spec.a;
             eff_b[j] = slots[j].spec.b;
@@ -759,14 +747,14 @@ struct MetalScheduleState {
             }
         }
 
-        // Pre-pass 3: detect FlashAttention forward (F32/F16/BF16, Tk >= 32, MHA & GQA)
-        // and joint training FlashAttention forward + backward (F32, Tk >= 32).
-        for (uint64_t i = 0; i < count; ++i) {
+        // Pre-pass 3: detect FlashAttention forward (F32/F16/BF16, Tk >= 32, MHA & GQA).
+        // Training runs the steps one by one: that is faster than a pass that recomputes the scores for the gradients.
+        for (uint64_t i = 0; i < count && !training; ++i) {
             if (elide_op[i] || elide_transpose[i] || keep[i]) continue;
             const auto &s_sc = slots[i].spec;
             if (s_sc.op != HE_MATMUL) continue;
             const uint64_t Dh = s_sc.inner;
-            if (Dh != 32 && Dh != 64 && Dh != 128 && Dh != 256) continue;
+            if (Dh != 32 && Dh != 64 && Dh != 128) continue;
             const uint64_t Tq = s_sc.rows, Tk = s_sc.cols;
             if (Tk < 32) continue;
             const uint64_t batches = s_sc.count / (Tq * Tk);
@@ -776,7 +764,7 @@ struct MetalScheduleState {
             if (elide_transpose[raw_a]) continue;
             bool local_elide_kt = false;
             if (!elide_transpose[raw_b]) {
-                if (training || elide_op[raw_b] || use_count[raw_b] != 1 || !can_elide_slot(raw_b)) {
+                if (elide_op[raw_b] || use_count[raw_b] != 1 || !can_elide_slot(raw_b)) {
                     continue;
                 }
                 uint64_t tb = 0, tr = 0, tc = 0;
@@ -852,252 +840,113 @@ struct MetalScheduleState {
             }
             if (!same_dtype) continue;
 
-            if (!training) {
-                uint64_t kv_batches = batches, gqa_group = 1;
-                bool elide_gqa = false;
-                uint64_t k_src = k_slot, v_src = v_slot;
-                uint64_t kb_k = 0, grp_k = 1, kb_v = 0, grp_v = 1;
-                const uint32_t expected_k_gqa_uses = local_elide_kt ? 1u : 2u;
-                if (match_gqa_repeat_spec(slots[k_slot].spec, batches, Tk * Dh, kb_k, grp_k) &&
-                    match_gqa_repeat_spec(slots[v_slot].spec, batches, Tk * Dh, kb_v, grp_v) &&
-                    kb_k == kb_v && grp_k == grp_v &&
-                    use_count[k_slot] == expected_k_gqa_uses && use_count[v_slot] == 1 &&
-                    can_elide_slot(k_slot) && can_elide_slot(v_slot)) {
-                    elide_gqa = true;
-                    kv_batches = kb_k;
-                    gqa_group = grp_k;
-                    k_src = eff_a[k_slot];
-                    v_src = eff_a[v_slot];
-                }
+            uint64_t kv_batches = batches, gqa_group = 1;
+            bool elide_gqa = false;
+            uint64_t k_src = k_slot, v_src = v_slot;
+            uint64_t kb_k = 0, grp_k = 1, kb_v = 0, grp_v = 1;
+            const uint32_t expected_k_gqa_uses = local_elide_kt ? 1u : 2u;
+            if (match_gqa_repeat_spec(slots[k_slot].spec, batches, Tk * Dh, kb_k, grp_k) &&
+                match_gqa_repeat_spec(slots[v_slot].spec, batches, Tk * Dh, kb_v, grp_v) &&
+                kb_k == kb_v && grp_k == grp_v &&
+                use_count[k_slot] == expected_k_gqa_uses && use_count[v_slot] == 1 &&
+                can_elide_slot(k_slot) && can_elide_slot(v_slot)) {
+                elide_gqa = true;
+                kv_batches = kb_k;
+                gqa_group = grp_k;
+                k_src = eff_a[k_slot];
+                v_src = eff_a[v_slot];
+            }
 
-                bool interleaved = false;
-                uint64_t out_slot = hd_slot, end_slot = hd_slot;
-                uint64_t q_in = q_slot, k_in = k_src, v_in = v_src;
-                uint32_t B_dim = 1, Hq_dim = static_cast<uint32_t>(batches);
-                uint32_t Hkv_dim = static_cast<uint32_t>(kv_batches);
+            bool interleaved = false;
+            uint64_t out_slot = hd_slot, end_slot = hd_slot;
+            uint64_t q_in = q_slot, k_in = k_src, v_in = v_src;
+            uint32_t B_dim = 1, Hq_dim = static_cast<uint32_t>(batches);
+            uint32_t Hkv_dim = static_cast<uint32_t>(kv_batches);
 
-                const uint64_t mg_slot = next_op(hd_slot + 1);
-                if (mg_slot < count) {
-                    uint64_t q0, q1, q2, q3, k0, k1, k2, k3, v0, v1, v2, v3, m0, m1, m2, m3;
-                    const uint32_t expected_k_uses = (elide_gqa || local_elide_kt) ? 1u : 2u;
-                    if (match_permute_0213_spec(slots[q_slot].spec, q0, q1, q2, q3) &&
-                        match_permute_0213_spec(slots[k_src].spec, k0, k1, k2, k3) &&
-                        match_permute_0213_spec(slots[v_src].spec, v0, v1, v2, v3) &&
-                        match_permute_0213_spec(slots[mg_slot].spec, m0, m1, m2, m3) &&
-                        eff_a[mg_slot] == hd_slot &&
-                        q0 * q1 == batches && q2 == Tq && q3 == Dh &&
-                        k0 == q0 && k1 * gqa_group == q1 && k2 == Tk && k3 == Dh &&
-                        v0 == q0 && v1 == k1 && v2 == Tk && v3 == Dh &&
-                        m0 == q0 && m1 == Tq && m2 == q1 && m3 == Dh &&
-                        use_count[q_slot] == 1 && use_count[k_src] == expected_k_uses &&
-                        use_count[v_src] == 1 &&
-                        can_elide_slot(q_slot) && can_elide_slot(k_src) &&
-                        can_elide_slot(v_src) && dead_after(hd_slot, mg_slot)) {
-                        interleaved = true;
-                        B_dim = static_cast<uint32_t>(q0);
-                        Hq_dim = static_cast<uint32_t>(q1);
-                        Hkv_dim = static_cast<uint32_t>(k1);
-                        q_in = eff_a[q_slot];
-                        k_in = eff_a[k_src];
-                        v_in = eff_a[v_src];
-                        out_slot = mg_slot;
-                        end_slot = mg_slot;
-                    }
-                }
-
-                if (!dead_after(i, end_slot) || !dead_after(n_sc, end_slot) ||
-                    (has_mask && !dead_after(masked_slot, end_slot)) ||
-                    !dead_after(ls_slot, end_slot) || !dead_after(exp_slot, end_slot)) {
-                    continue;
-                }
-
-                const uint32_t fa_dt = slots[q_in].dtype;
-                const bool fa_dt_ok =
-                    is_native_vec_float(fa_dt) &&
-                    slots[k_in].dtype == fa_dt && slots[v_in].dtype == fa_dt &&
-                    slots[out_slot].dtype == fa_dt &&
-                    slots[q_slot].dtype == fa_dt && slots[k_slot].dtype == fa_dt &&
-                    slots[k_src].dtype == fa_dt && slots[v_src].dtype == fa_dt &&
-                    slots[v_slot].dtype == fa_dt && slots[hd_slot].dtype == fa_dt &&
-                    slots[scale_slot].dtype == HE_DTYPE_F32 &&
-                    (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
-                     (fa_dt != HE_DTYPE_F32 && slots[mask_slot].dtype == fa_dt));
-                if (!fa_dt_ok) continue;
-
-                FlashAttnMatch fm;
-                fm.end_slot = end_slot;
-                fm.q_in = q_in; fm.k_in = k_in; fm.v_in = v_in;
-                fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = out_slot;
-                fm.B = B_dim; fm.Hq = Hq_dim; fm.Hkv = Hkv_dim;
-                fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
-                fm.Dh = static_cast<uint32_t>(Dh);
-                fm.mask_rows = static_cast<uint32_t>(mask_rows);
-                fm.has_mask = has_mask;
-                fm.interleaved = interleaved;
-                fm.save_lse = false;
-                fm.elided = {i, n_sc};
-                if (has_mask) fm.elided.push_back(masked_slot);
-                fm.elided.push_back(ls_slot);
-                fm.elided.push_back(exp_slot);
-                if (local_elide_kt) {
-                    elide_op[raw_b] = 1; elided_slots[raw_b] = 1;
-                    if (end_slot > last_user[k_slot]) last_user[k_slot] = end_slot;
-                }
-                if (elide_gqa) {
-                    elide_op[k_slot] = 1; elided_slots[k_slot] = 1;
-                    elide_op[v_slot] = 1; elided_slots[v_slot] = 1;
-                    if (end_slot > last_user[k_src]) last_user[k_src] = end_slot;
-                    if (end_slot > last_user[v_src]) last_user[v_src] = end_slot;
-                }
-                if (interleaved) {
-                    fm.elided.push_back(hd_slot);
-                    elide_op[q_slot] = 1; elided_slots[q_slot] = 1;
-                    elide_op[k_src] = 1; elided_slots[k_src] = 1;
-                    elide_op[v_src] = 1; elided_slots[v_src] = 1;
-                    if (end_slot > last_user[q_in]) last_user[q_in] = end_slot;
-                    if (end_slot > last_user[k_in]) last_user[k_in] = end_slot;
-                    if (end_slot > last_user[v_in]) last_user[v_in] = end_slot;
-                }
-                flash_match_idx[i] = static_cast<int>(flash_matches.size());
-                flash_matches.push_back(std::move(fm));
-                i = end_slot;
-            } else if (joint_attn && Dh <= 128) { // at 256 the forward kernel rounds the scores in another way
-                if (slots[q_slot].dtype != HE_DTYPE_F32 || slots[k_slot].dtype != HE_DTYPE_F32 ||
-                    slots[v_slot].dtype != HE_DTYPE_F32 || slots[hd_slot].dtype != HE_DTYPE_F32 ||
-                    slots[scale_slot].dtype != HE_DTYPE_F32 ||
-                    (has_mask && slots[mask_slot].dtype != HE_DTYPE_F32)) {
-                    continue;
-                }
-                if (!dead_after(i, exp_slot) || !dead_after(n_sc, exp_slot) ||
-                    (has_mask && !dead_after(masked_slot, exp_slot)) ||
-                    !dead_after(ls_slot, exp_slot) || !can_elide_slot(exp_slot)) {
-                    continue;
-                }
-                for (uint64_t b0 = next_op(hd_slot + 1); b0 < count; b0 = next_op(b0 + 1)) {
-                    if (flash_bwd_match_idx[b0] >= 0) continue;
-                    const auto &sp_b0 = slots[b0].spec;
-                    if (sp_b0.op != HE_MATMUL || sp_b0.rows != Tq || sp_b0.cols != Tk ||
-                        sp_b0.inner != Dh || sp_b0.count != s_sc.count ||
-                        (batches != 1 && batch_layout(sp_b0) != BatchLayout::Paired)) {
-                        continue;
-                    }
-                    const uint64_t raw_b0b = eff_b[b0];
-                    if (!elide_transpose[raw_b0b] || eff_a[raw_b0b] != v_slot) continue;
-                    const uint64_t do_slot = eff_a[b0];
-                    if (elide_transpose[do_slot] || !is_f32(do_slot) || !is_f32(b0)) continue;
-
-                    uint64_t b[10];
-                    b[0] = b0;
-                    bool seq_ok = true;
-                    for (unsigned k = 1; k < 10; ++k) {
-                        b[k] = next_op(b[k - 1] + 1);
-                        if (b[k] >= count || slots[b[k]].dtype != HE_DTYPE_F32) {
-                            seq_ok = false; break;
-                        }
-                    }
-                    if (!seq_ok) continue;
-
-                    const auto &sp_b1 = slots[b[1]].spec;
-                    if (sp_b1.op != HE_MATMUL || !elide_transpose[eff_a[b[1]]] ||
-                        eff_a[eff_a[b[1]]] != exp_slot || eff_b[b[1]] != do_slot ||
-                        sp_b1.rows != Tk || sp_b1.inner != Tq || sp_b1.cols != Dh ||
-                        sp_b1.count != batches * Tk * Dh ||
-                        (batches != 1 && batch_layout(sp_b1) != BatchLayout::Paired)) {
-                        continue;
-                    }
-                    const auto &sp_b2 = slots[b[2]].spec;
-                    if (!is_flat_op(sp_b2, HE_MUL, s_sc.count) ||
-                        !((eff_a[b[2]] == b[0] && eff_b[b[2]] == exp_slot) ||
-                          (eff_a[b[2]] == exp_slot && eff_b[b[2]] == b[0]))) {
-                        continue;
-                    }
-                    const auto &sp_b3 = slots[b[3]].spec;
-                    if (sp_b3.op != HE_SUM || eff_a[b[3]] != b[2] || sp_b3.inner != 1 ||
-                        sp_b3.cols != Tk || sp_b3.count != batches * Tq) {
-                        continue;
-                    }
-                    const auto &sp_b4 = slots[b[4]].spec;
-                    if (!is_col_bcast_2d(sp_b4, HE_MUL, batches * Tq, Tk) ||
-                        eff_a[b[4]] != exp_slot || eff_b[b[4]] != b[3]) {
-                        continue;
-                    }
-                    const auto &sp_b5 = slots[b[5]].spec;
-                    if (!is_flat_op(sp_b5, HE_SUB, s_sc.count) ||
-                        eff_a[b[5]] != b[2] || eff_b[b[5]] != b[4]) {
-                        continue;
-                    }
-                    const auto &sp_b6 = slots[b[6]].spec;
-                    if (!is_right_scalar_op(sp_b6, HE_MUL, s_sc.count) ||
-                        eff_a[b[6]] != b[5] || eff_b[b[6]] != scale_slot) {
-                        continue;
-                    }
-                    const auto &sp_b7 = slots[b[7]].spec;
-                    if (sp_b7.op != HE_MATMUL || eff_a[b[7]] != b[6] ||
-                        elide_transpose[eff_b[b[7]]] || eff_b[b[7]] != k_slot ||
-                        sp_b7.rows != Tq || sp_b7.inner != Tk || sp_b7.cols != Dh ||
-                        sp_b7.count != batches * Tq * Dh ||
-                        (batches != 1 && batch_layout(sp_b7) != BatchLayout::Paired)) {
-                        continue;
-                    }
-                    const auto &sp_b8 = slots[b[8]].spec;
-                    if (sp_b8.op != HE_MATMUL || !elide_transpose[eff_a[b[8]]] ||
-                        eff_a[eff_a[b[8]]] != q_slot || eff_b[b[8]] != b[6] ||
-                        sp_b8.rows != Dh || sp_b8.inner != Tq || sp_b8.cols != Tk ||
-                        sp_b8.count != batches * Dh * Tk ||
-                        (batches != 1 && batch_layout(sp_b8) != BatchLayout::Paired)) {
-                        continue;
-                    }
-                    uint64_t tb9 = 0, tr9 = 0, tc9 = 0;
-                    if (!match_transpose_spec(slots[b[9]].spec, tb9, tr9, tc9) ||
-                        eff_a[b[9]] != b[8] || tb9 != batches || tr9 != Tk || tc9 != Dh) {
-                        continue;
-                    }
-
-                    if (use_count[exp_slot] != 5 || !dead_after(exp_slot, b[9])) continue;
-                    if (!dead_after(b[0], b[9]) || !dead_after(b[2], b[9]) ||
-                        !dead_after(b[3], b[9]) || !dead_after(b[4], b[9]) ||
-                        !dead_after(b[5], b[9]) || !dead_after(b[6], b[9]) ||
-                        !dead_after(b[8], b[9])) {
-                        continue;
-                    }
-
-                    FlashAttnMatch fm;
-                    fm.end_slot = hd_slot;
-                    fm.q_in = q_slot; fm.k_in = k_slot; fm.v_in = v_slot;
-                    fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = hd_slot;
-                    fm.lse_slot = ls_slot;
-                    fm.B = 1; fm.Hq = static_cast<uint32_t>(batches); fm.Hkv = fm.Hq;
-                    fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
-                    fm.Dh = static_cast<uint32_t>(Dh);
-                    fm.mask_rows = static_cast<uint32_t>(mask_rows);
-                    fm.has_mask = has_mask;
-                    fm.interleaved = false;
-                    fm.save_lse = true;
-                    fm.elided = {n_sc, exp_slot}; // `i` holds D = sum(dO * O) and `ls_slot` each row's maximum and 1 / sum
-                    if (has_mask) fm.elided.push_back(masked_slot);
-
-                    FlashAttnBwdMatch bm;
-                    bm.end_slot = b[9];
-                    bm.q_in = q_slot; bm.k_in = k_slot; bm.v_in = v_slot;
-                    bm.o_slot = hd_slot; bm.do_slot = do_slot;
-                    bm.scale_slot = scale_slot; bm.mask_slot = mask_slot;
-                    bm.lse_slot = ls_slot; bm.d_scratch_slot = i;
-                    bm.dq_slot = b[7]; bm.dk_slot = b[9]; bm.dv_slot = b[1];
-                    bm.B = 1; bm.Hq = static_cast<uint32_t>(batches); bm.Hkv = bm.Hq;
-                    bm.Tq = static_cast<uint32_t>(Tq); bm.Tk = static_cast<uint32_t>(Tk);
-                    bm.Dh = static_cast<uint32_t>(Dh);
-                    bm.mask_rows = static_cast<uint32_t>(mask_rows);
-                    bm.has_mask = has_mask;
-                    bm.elided = {b[0], b[2], b[3], b[4], b[5], b[6], b[8]};
-
-                    flash_match_idx[i] = static_cast<int>(flash_matches.size());
-                    flash_matches.push_back(std::move(fm));
-                    flash_bwd_match_idx[b[0]] = static_cast<int>(flash_bwd_matches.size());
-                    flash_bwd_matches.push_back(std::move(bm));
-                    i = hd_slot;
-                    break;
+            const uint64_t mg_slot = next_op(hd_slot + 1);
+            if (mg_slot < count) {
+                uint64_t q0, q1, q2, q3, k0, k1, k2, k3, v0, v1, v2, v3, m0, m1, m2, m3;
+                const uint32_t expected_k_uses = (elide_gqa || local_elide_kt) ? 1u : 2u;
+                if (match_permute_0213_spec(slots[q_slot].spec, q0, q1, q2, q3) &&
+                    match_permute_0213_spec(slots[k_src].spec, k0, k1, k2, k3) &&
+                    match_permute_0213_spec(slots[v_src].spec, v0, v1, v2, v3) &&
+                    match_permute_0213_spec(slots[mg_slot].spec, m0, m1, m2, m3) &&
+                    eff_a[mg_slot] == hd_slot &&
+                    q0 * q1 == batches && q2 == Tq && q3 == Dh &&
+                    k0 == q0 && k1 * gqa_group == q1 && k2 == Tk && k3 == Dh &&
+                    v0 == q0 && v1 == k1 && v2 == Tk && v3 == Dh &&
+                    m0 == q0 && m1 == Tq && m2 == q1 && m3 == Dh &&
+                    use_count[q_slot] == 1 && use_count[k_src] == expected_k_uses &&
+                    use_count[v_src] == 1 &&
+                    can_elide_slot(q_slot) && can_elide_slot(k_src) &&
+                    can_elide_slot(v_src) && dead_after(hd_slot, mg_slot)) {
+                    interleaved = true;
+                    B_dim = static_cast<uint32_t>(q0);
+                    Hq_dim = static_cast<uint32_t>(q1);
+                    Hkv_dim = static_cast<uint32_t>(k1);
+                    q_in = eff_a[q_slot];
+                    k_in = eff_a[k_src];
+                    v_in = eff_a[v_src];
+                    out_slot = mg_slot;
+                    end_slot = mg_slot;
                 }
             }
+
+            if (!dead_after(i, end_slot) || !dead_after(n_sc, end_slot) ||
+                (has_mask && !dead_after(masked_slot, end_slot)) ||
+                !dead_after(ls_slot, end_slot) || !dead_after(exp_slot, end_slot)) {
+                continue;
+            }
+
+            const uint32_t fa_dt = slots[q_in].dtype;
+            const bool fa_dt_ok =
+                is_native_vec_float(fa_dt) &&
+                slots[k_in].dtype == fa_dt && slots[v_in].dtype == fa_dt &&
+                slots[out_slot].dtype == fa_dt &&
+                slots[q_slot].dtype == fa_dt && slots[k_slot].dtype == fa_dt &&
+                slots[k_src].dtype == fa_dt && slots[v_src].dtype == fa_dt &&
+                slots[v_slot].dtype == fa_dt && slots[hd_slot].dtype == fa_dt &&
+                slots[scale_slot].dtype == HE_DTYPE_F32 &&
+                (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
+                 (fa_dt != HE_DTYPE_F32 && slots[mask_slot].dtype == fa_dt));
+            if (!fa_dt_ok) continue;
+
+            FlashAttnMatch fm;
+            fm.end_slot = end_slot;
+            fm.q_in = q_in; fm.k_in = k_in; fm.v_in = v_in;
+            fm.scale_slot = scale_slot; fm.mask_slot = mask_slot; fm.out_slot = out_slot;
+            fm.B = B_dim; fm.Hq = Hq_dim; fm.Hkv = Hkv_dim;
+            fm.Tq = static_cast<uint32_t>(Tq); fm.Tk = static_cast<uint32_t>(Tk);
+            fm.Dh = static_cast<uint32_t>(Dh);
+            fm.mask_rows = static_cast<uint32_t>(mask_rows);
+            fm.has_mask = has_mask;
+            fm.interleaved = interleaved;
+            fm.elided = {i, n_sc};
+            if (has_mask) fm.elided.push_back(masked_slot);
+            fm.elided.push_back(ls_slot);
+            fm.elided.push_back(exp_slot);
+            if (local_elide_kt) {
+                elide_op[raw_b] = 1; elided_slots[raw_b] = 1;
+                if (end_slot > last_user[k_slot]) last_user[k_slot] = end_slot;
+            }
+            if (elide_gqa) {
+                elide_op[k_slot] = 1; elided_slots[k_slot] = 1;
+                elide_op[v_slot] = 1; elided_slots[v_slot] = 1;
+                if (end_slot > last_user[k_src]) last_user[k_src] = end_slot;
+                if (end_slot > last_user[v_src]) last_user[v_src] = end_slot;
+            }
+            if (interleaved) {
+                fm.elided.push_back(hd_slot);
+                elide_op[q_slot] = 1; elided_slots[q_slot] = 1;
+                elide_op[k_src] = 1; elided_slots[k_src] = 1;
+                elide_op[v_src] = 1; elided_slots[v_src] = 1;
+                if (end_slot > last_user[q_in]) last_user[q_in] = end_slot;
+                if (end_slot > last_user[k_in]) last_user[k_in] = end_slot;
+                if (end_slot > last_user[v_in]) last_user[v_in] = end_slot;
+            }
+            flash_match_idx[i] = static_cast<int>(flash_matches.size());
+            flash_matches.push_back(std::move(fm));
+            i = end_slot;
         }
     }
 
@@ -1742,25 +1591,12 @@ struct Metal {
     id<MTLComputePipelineState> pso_flash_fwd_d32 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d64 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_fwd_d256 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_sg_d32 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_sg_d64 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_sg_d128 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d32 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d64 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_sg_f16_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dq_d32 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dq_d64 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dq_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d32 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d64 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dkv_d32 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dkv_d64 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dkv_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d32 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d64 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d128 = nil;
     id<MTLComputePipelineState> pso_flash_varlen = nil;
     id<MTLComputePipelineState> pso_cross_entropy_rows = nil;
     id<MTLComputePipelineState> pso_typed_int_unary = nil;
@@ -1815,8 +1651,12 @@ struct Metal {
     // The open command buffer and compute encoder, and the command buffers that `sync` has to wait for.
     id<MTLCommandBuffer> active_cmd = nil;
     id<MTLComputeCommandEncoder> active_enc = nil;
+    // Another thread may wait for or record events on this session's stream while the session encodes more work.
+    std::mutex in_flight_mu;
     std::vector<id<MTLCommandBuffer>> in_flight;
-    bool gpu_failed = false; // an error that no call has returned yet
+    // An error that no call has returned yet: to the thread that runs the steps, and to other threads. Both must get it.
+    std::atomic<bool> step_failed{false}, other_failed{false};
+    std::atomic<std::thread::id> step_thread;
 
     // Reusable scratch and validation buffers.
     id<MTLBuffer> invalid_buf = nil;
@@ -2098,13 +1938,6 @@ struct Metal {
                 {&pso_flash_fwd_d32,             @"flash_attn_fwd_d32_kernel"},
                 {&pso_flash_fwd_d64,             @"flash_attn_fwd_d64_kernel"},
                 {&pso_flash_fwd_d128,            @"flash_attn_fwd_d128_kernel"},
-                {&pso_flash_fwd_d256,            @"flash_attn_fwd_d256_kernel"},
-                {&pso_flash_bwd_dq_d32,          @"flash_attn_bwd_dq_d32_kernel"},
-                {&pso_flash_bwd_dq_d64,          @"flash_attn_bwd_dq_d64_kernel"},
-                {&pso_flash_bwd_dq_d128,         @"flash_attn_bwd_dq_d128_kernel"},
-                {&pso_flash_bwd_dkv_d32,         @"flash_attn_bwd_dkv_d32_kernel"},
-                {&pso_flash_bwd_dkv_d64,         @"flash_attn_bwd_dkv_d64_kernel"},
-                {&pso_flash_bwd_dkv_d128,        @"flash_attn_bwd_dkv_d128_kernel"},
                 {&pso_layernorm_fwd_warp,        @"layernorm_fwd_warp_kernel"},
                 {&pso_layernorm_fwd_block,       @"layernorm_fwd_block_kernel"},
                 {&pso_layernorm_fwd,             @"layernorm_fwd_kernel"},
@@ -2172,12 +2005,6 @@ struct Metal {
                     {&pso_flash_fwd_sg_f16_d32,  @"flash_attn_fwd_sg_f16_d32_kernel"},
                     {&pso_flash_fwd_sg_f16_d64,  @"flash_attn_fwd_sg_f16_d64_kernel"},
                     {&pso_flash_fwd_sg_f16_d128, @"flash_attn_fwd_sg_f16_d128_kernel"},
-                    {&pso_flash_bwd_dq_sg_d32,   @"flash_attn_bwd_dq_sg_d32_kernel"},
-                    {&pso_flash_bwd_dq_sg_d64,   @"flash_attn_bwd_dq_sg_d64_kernel"},
-                    {&pso_flash_bwd_dq_sg_d128,  @"flash_attn_bwd_dq_sg_d128_kernel"},
-                    {&pso_flash_bwd_dkv_sg_d32,  @"flash_attn_bwd_dkv_sg_d32_kernel"},
-                    {&pso_flash_bwd_dkv_sg_d64,  @"flash_attn_bwd_dkv_sg_d64_kernel"},
-                    {&pso_flash_bwd_dkv_sg_d128, @"flash_attn_bwd_dkv_sg_d128_kernel"},
                 };
                 for (const auto &e : sg_entries) {
                     *e.dst = make_pipeline(e.name);
@@ -2242,14 +2069,14 @@ struct Metal {
 
     void set_pool_active(bool active) {
         if (pool_active != active || active) {
-            gpu_failed = sync() != HE_OK;
+            settle();
             clear_plans();
         }
         pool_active = active;
     }
 
     void invalidate_caches() {
-        gpu_failed = sync() != HE_OK;
+        settle();
         clear_plans();
     }
 
@@ -2275,7 +2102,7 @@ struct Metal {
 
     void release_bytes(void *ptr) {
         if (!ptr) return;
-        gpu_failed = sync() != HE_OK;
+        settle();
         clear_plans();
         const auto *base = static_cast<const uint8_t *>(ptr);
         auto it = std::lower_bound(
@@ -2402,22 +2229,63 @@ struct Metal {
     void commit_cmd() {
         end_enc();
         if (!active_cmd) return;
-        while (!in_flight.empty() && in_flight.front().status == MTLCommandBufferStatusCompleted)
-            in_flight.erase(in_flight.begin());
-        in_flight.push_back(active_cmd);
-        [active_cmd commit];
+        step_thread = std::this_thread::get_id();
+        submit(active_cmd);
         active_cmd = nil;
+    }
+
+    void submit(id<MTLCommandBuffer> cmd) {
+        std::lock_guard<std::mutex> lk(in_flight_mu);
+        drop_finished();
+        in_flight.push_back(cmd);
+        [cmd commit];
+    }
+
+    // Call this with `in_flight_mu` held.
+    void drop_finished() {
+        in_flight.erase(std::remove_if(in_flight.begin(), in_flight.end(), [this](id<MTLCommandBuffer> cmd) {
+            const MTLCommandBufferStatus status = cmd.status;
+            if (status == MTLCommandBufferStatusError) step_failed = other_failed = true;
+            return status == MTLCommandBufferStatusError || status == MTLCommandBufferStatusCompleted;
+        }), in_flight.end());
     }
 
     int sync() {
         end_enc();
         active_cmd = nil; // still open only after an error
-        for (const auto &cmd : in_flight) {
-            [cmd waitUntilCompleted];
-            gpu_failed |= cmd.status == MTLCommandBufferStatusError;
+        return sync_submitted(true);
+    }
+
+    // Unlike `sync`, other threads may call this, with `step` false.
+    int sync_submitted(bool step) {
+        bool failed = wait_submitted();
+        failed |= other_failed.exchange(false);
+        if (step) failed |= step_failed.exchange(false);
+        return failed ? HE_DEVICE : HE_OK;
+    }
+
+    // Returns whether work failed for which this call waited.
+    bool wait_submitted() {
+        std::vector<id<MTLCommandBuffer>> cmds;
+        {
+            std::lock_guard<std::mutex> lk(in_flight_mu);
+            cmds = in_flight;
         }
-        in_flight.clear();
-        return std::exchange(gpu_failed, false) ? HE_DEVICE : HE_OK;
+        bool failed = false;
+        for (const auto &cmd : cmds) {
+            [cmd waitUntilCompleted];
+            failed |= cmd.status == MTLCommandBufferStatusError;
+        }
+        std::lock_guard<std::mutex> lk(in_flight_mu);
+        drop_finished();
+        return failed;
+    }
+
+    // For callers that cannot return the error: a later call returns it.
+    void settle() {
+        end_enc();
+        active_cmd = nil;
+        wait_submitted();
     }
 
     // --- Scratch management (pre-allocated before plan compilation) ---
@@ -3907,12 +3775,10 @@ struct Metal {
     static id<MTLComputePipelineState> select_dh_pso(uint32_t dh,
                                                      id<MTLComputePipelineState> p32,
                                                      id<MTLComputePipelineState> p64,
-                                                     id<MTLComputePipelineState> p128,
-                                                     id<MTLComputePipelineState> p256) {
+                                                     id<MTLComputePipelineState> p128) {
         if (dh == 32) return p32;
         if (dh == 64) return p64;
         if (dh == 128) return p128;
-        if (dh == 256) return p256;
         return nil;
     }
 
@@ -3936,31 +3802,29 @@ struct Metal {
             st.slots[fm.q_in].dtype == HE_DTYPE_F16 &&
             st.slots[fm.k_in].dtype == HE_DTYPE_F16 &&
             st.slots[fm.v_in].dtype == HE_DTYPE_F16;
-        if (has_simdgroup_matrix && fm.Dh <= 128u) {
+        if (has_simdgroup_matrix) {
             if (qkv_f16) {
                 pso = select_dh_pso(fm.Dh, pso_flash_fwd_sg_f16_d32, pso_flash_fwd_sg_f16_d64,
-                                    pso_flash_fwd_sg_f16_d128, nil);
+                                    pso_flash_fwd_sg_f16_d128);
             }
             if (!pso) {
                 pso = select_dh_pso(fm.Dh, pso_flash_fwd_sg_d32, pso_flash_fwd_sg_d64,
-                                    pso_flash_fwd_sg_d128, nil);
+                                    pso_flash_fwd_sg_d128);
             }
             Br = 32u;
         }
         if (!pso) {
             pso = select_dh_pso(fm.Dh, pso_flash_fwd_d32, pso_flash_fwd_d64,
-                                pso_flash_fwd_d128, pso_flash_fwd_d256);
-            const uint32_t R = (fm.Dh == 256u) ? 1u : ((fm.Dh == 128u) ? 2u : 4u);
-            Br = R * 4u;
+                                pso_flash_fwd_d128);
+            if (fm.Dh == 128u) Br = 8u;
         }
         if (!pso) return false;
 
-        const uint64_t sids[7] = {
+        const uint64_t sids[6] = {
             fm.q_in, fm.k_in, fm.v_in, fm.scale_slot,
-            fm.has_mask ? fm.mask_slot : fm.q_in, fm.out_slot,
-            fm.save_lse ? fm.lse_slot : fm.out_slot};
-        BufBinding bs[7];
-        if (!resolve_slot_bindings(st.slots, sids, 7, bs)) return false;
+            fm.has_mask ? fm.mask_slot : fm.q_in, fm.out_slot};
+        BufBinding bs[6];
+        if (!resolve_slot_bindings(st.slots, sids, 6, bs)) return false;
 
         for (uint64_t e : fm.elided) st.elided_slots[e] = 1;
 
@@ -3968,74 +3832,18 @@ struct Metal {
             is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) && is_aligned16(bs[2].offset);
         const bool out_al16 = is_aligned16(bs[5].offset);
         const uint32_t flags = (fm.has_mask ? 1u : 0u) | (fm.interleaved ? 2u : 0u) |
-                               (fm.save_lse ? 4u : 0u) | (qkv_al16 ? 8u : 0u) |
-                               (out_al16 ? 16u : 0u);
+                               (qkv_al16 ? 4u : 0u) |
+                               (out_al16 ? 8u : 0u);
         FlashAttnParams fp{
             fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.mask_rows, flags,
             st.slots[fm.q_in].dtype,
             fm.has_mask ? st.slots[fm.mask_slot].dtype : static_cast<uint32_t>(HE_DTYPE_F32),
             st.slots[fm.out_slot].dtype, 0u};
-        add_compute_grid(plan, pso, bs, 7, &fp, sizeof(fp), 7,
+        add_compute_grid(plan, pso, bs, 6, &fp, sizeof(fp), 6,
                          MTLSizeMake(cap_grid((static_cast<uint64_t>(fm.Tq) + Br - 1ULL) / Br),
                                      cap_grid(fm.Hq), cap_grid(fm.B)),
                          MTLSizeMake(32, 4, 1));
         i = fm.end_slot + 1;
-        return true;
-    }
-
-    bool try_fuse_flash_attn_bwd(CompiledMetalPlan &plan, MetalScheduleState &st, uint64_t &i) {
-        const int idx = st.flash_bwd_match_idx[i];
-        if (idx < 0) return false;
-        const FlashAttnBwdMatch &bm = st.flash_bwd_matches[static_cast<size_t>(idx)];
-
-        id<MTLComputePipelineState> pso_dq = nil;
-        id<MTLComputePipelineState> pso_dkv = nil;
-        uint32_t tile = 16u;
-        if (has_simdgroup_matrix) {
-            pso_dq = select_dh_pso(bm.Dh, pso_flash_bwd_dq_sg_d32, pso_flash_bwd_dq_sg_d64,
-                                   pso_flash_bwd_dq_sg_d128, nil);
-            pso_dkv = select_dh_pso(bm.Dh, pso_flash_bwd_dkv_sg_d32, pso_flash_bwd_dkv_sg_d64,
-                                    pso_flash_bwd_dkv_sg_d128, nil);
-            tile = 32u;
-        }
-        if (!pso_dq || !pso_dkv) {
-            pso_dq = select_dh_pso(bm.Dh, pso_flash_bwd_dq_d32, pso_flash_bwd_dq_d64,
-                                   pso_flash_bwd_dq_d128, nil);
-            pso_dkv = select_dh_pso(bm.Dh, pso_flash_bwd_dkv_d32, pso_flash_bwd_dkv_d64,
-                                    pso_flash_bwd_dkv_d128, nil);
-            tile = bm.Dh == 128u ? 8u : 16u;
-        }
-        if (!pso_dq || !pso_dkv) return false;
-
-        const uint64_t mask_id = bm.has_mask ? bm.mask_slot : bm.q_in;
-        const uint64_t dq_ids[10] = {
-            bm.q_in, bm.k_in, bm.v_in, bm.o_slot, bm.do_slot,
-            bm.scale_slot, mask_id, bm.lse_slot, bm.dq_slot, bm.d_scratch_slot};
-        const uint64_t dkv_ids[10] = {
-            bm.q_in, bm.k_in, bm.v_in, bm.do_slot, bm.lse_slot,
-            bm.d_scratch_slot, bm.scale_slot, mask_id, bm.dk_slot, bm.dv_slot};
-        BufBinding bs_dq[10], bs_dkv[10];
-        if (!resolve_slot_bindings(st.slots, dq_ids, 10, bs_dq) ||
-            !resolve_slot_bindings(st.slots, dkv_ids, 10, bs_dkv)) {
-            return false;
-        }
-
-        for (uint64_t e : bm.elided) st.elided_slots[e] = 1;
-
-        const uint32_t flags = bm.has_mask ? 1u : 0u;
-        FlashAttnParams fp{
-            bm.B, bm.Hq, bm.Hkv, bm.Tq, bm.Tk, bm.Dh, bm.mask_rows, flags,
-            HE_DTYPE_F32, HE_DTYPE_F32, HE_DTYPE_F32, 0u};
-
-        add_compute_grid(plan, pso_dq, bs_dq, 10, &fp, sizeof(fp), 10,
-                         MTLSizeMake(cap_grid((static_cast<uint64_t>(bm.Tq) + tile - 1ULL) / tile),
-                                     cap_grid(bm.Hq), cap_grid(bm.B)),
-                         MTLSizeMake(32, 4, 1));
-        add_compute_grid(plan, pso_dkv, bs_dkv, 10, &fp, sizeof(fp), 10,
-                         MTLSizeMake(cap_grid((static_cast<uint64_t>(bm.Tk) + tile - 1ULL) / tile),
-                                     cap_grid(bm.Hkv), cap_grid(bm.B)),
-                         MTLSizeMake(32, 4, 1));
-        i = bm.end_slot + 1;
         return true;
     }
 
@@ -6539,7 +6347,7 @@ struct Metal {
         const bool eff_elide = elide_dead;
 
         MetalScheduleState st(slots, count, training, eff_elide, updates, changes, objective,
-                              allow_full_fusion, !pool_active, keep);
+                              allow_full_fusion, keep);
         plan.training = training;
         plan.has_mps = false;
         plan.has_custom = false;
@@ -6563,7 +6371,6 @@ struct Metal {
 
         auto try_fuse_all = [&](uint64_t &idx) -> bool {
             return try_fuse_flash_attn_fwd(plan, st, idx) ||
-                   try_fuse_flash_attn_bwd(plan, st, idx) ||
                    try_fuse_implicit_gemm_conv2d(plan, st, idx) ||
                    try_fuse_residual_layernorm_fwd(plan, st, idx) ||
                    try_fuse_layernorm_fwd(plan, st, idx) ||
@@ -6975,7 +6782,11 @@ struct Metal {
             HE_TRY(emit_slot(plan, slots, idx, s.a, s.b, s.c, false, false));
             const auto t0 = std::chrono::steady_clock::now();
             HE_TRY(run_plan(plan));
-            id<MTLCommandBuffer> cmd = in_flight.empty() ? nil : in_flight.back();
+            id<MTLCommandBuffer> cmd = nil;
+            {
+                std::lock_guard<std::mutex> lk(in_flight_mu);
+                if (!in_flight.empty()) cmd = in_flight.back();
+            }
             HE_TRY(sync());
             const auto t1 = std::chrono::steady_clock::now();
             const double gpu_s = cmd ? (cmd.GPUEndTime - cmd.GPUStartTime) : 0.0;
@@ -7172,12 +6983,16 @@ struct Metal {
     }
 
     int stream_destroy(void *s) {
-        auto &rt = *static_cast<Metal *>(s);
-        rt.gpu_failed = rt.sync() != HE_OK; // the bindings ignore this result, so a later call returns the error
+        static_cast<Metal *>(s)->wait_submitted(); // the bindings ignore this result, so a later call returns an error
         return HE_OK;
     }
 
-    int stream_sync(void *s) { return s ? static_cast<Metal *>(s)->sync() : sync(); }
+    // An error that another thread gets here is also returned to the thread whose step failed.
+    int stream_sync(void *s) {
+        if (!s) return sync();
+        auto &rt = *static_cast<Metal *>(s);
+        return rt.sync_submitted(rt.step_thread.load() == std::this_thread::get_id());
+    }
 
     int event_create(void **event_out) {
         if (!event_out || !device) return HE_INVALID;
@@ -7207,10 +7022,11 @@ struct Metal {
         if (s && s != this) return static_cast<Metal *>(s)->event_record(ev, nullptr);
         @autoreleasepool {
             auto *me = static_cast<MetalEvent *>(ev);
-            commit_cmd();
-            HE_TRY(ensure_cmd());
-            [active_cmd encodeSignalEvent:me->event value:me->value.fetch_add(1, std::memory_order_acq_rel) + 1];
-            commit_cmd();
+            id<MTLCommandBuffer> cmd = [queue commandBuffer];
+            if (!cmd) return HE_DEVICE;
+            std::lock_guard<std::mutex> lk(me->mu);
+            [cmd encodeSignalEvent:me->event value:++me->value];
+            submit(cmd);
             return HE_OK;
         }
     }
@@ -7220,15 +7036,21 @@ struct Metal {
         if (s && s != this) return static_cast<Metal *>(s)->event_wait(nullptr, ev);
         @autoreleasepool {
             auto *me = static_cast<MetalEvent *>(ev);
-            const uint64_t target = me->value.load(std::memory_order_acquire);
+            uint64_t target = 0;
+            {
+                std::lock_guard<std::mutex> lk(me->mu);
+                target = me->value;
+            }
             if (target == 0) return HE_OK;
-            commit_cmd();
-            HE_TRY(ensure_cmd());
-            [active_cmd encodeWaitForEvent:me->event value:target];
-            commit_cmd();
+            id<MTLCommandBuffer> cmd = [queue commandBuffer];
+            if (!cmd) return HE_DEVICE;
+            [cmd encodeWaitForEvent:me->event value:target];
+            submit(cmd);
             return HE_OK;
         }
     }
+
+    int sync_before(void *s) { return s && s != this ? stream_sync(s) : sync(); }
 
     // A stream of another session is another queue, so the host keeps the order.
     int execute_forward_async(const Slot *slots, uint64_t count, uint8_t phase, void *s) {
@@ -7241,18 +7063,18 @@ struct Metal {
     int execute_train_async(const Slot *slots, uint64_t size,
                             const Update *updates, size_t changes, uint64_t objective,
                             void *s, float *loss_out) {
-        HE_TRY(stream_sync(s));
+        HE_TRY(sync_before(s));
         HE_TRY(execute_train(slots, size, updates, changes, objective));
         return finish_validation(loss_out);
     }
 
     int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *s) {
-        HE_TRY(stream_sync(s));
+        HE_TRY(sync_before(s));
         return write_bytes(dst, src, bytes);
     }
 
     int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *s) {
-        HE_TRY(stream_sync(s));
+        HE_TRY(sync_before(s));
         return read_bytes(src, dst, bytes);
     }
 
@@ -7372,6 +7194,12 @@ struct Metal {
         dtype = h->dtype;
         bytes = h->byte_size;
         return true;
+    }
+
+    static bool bufs_overlap(void *a, void *b) {
+        std::lock_guard<std::mutex> lk(eager_exec_mutex()); // the first IPC export sets `shm`
+        const auto *x = static_cast<MetalDeviceBuf *>(a), *y = static_cast<MetalDeviceBuf *>(b);
+        return x == y || (x->shm && y->shm && x->shm->name() == y->shm->name());
     }
 
     static int copy_slot_d2d(Metal *dst_rt, void *dst, Metal *src_rt, const void *src, size_t bytes) {

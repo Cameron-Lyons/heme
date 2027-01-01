@@ -291,13 +291,40 @@ void test_export_in_use(const HemeApi *api) {
     }
 }
 
+// Another import of the same memory may have another address. An eager operation must still see that it writes to its input.
+bool transposes_into_second_import(const HemeApi *api, const std::vector<uint8_t> &handle, void *buf) {
+    constexpr size_t N = 64, NN = N * N;
+    HemeSpec spec{};
+    spec.op = HE_GATHER;
+    spec.count = NN;
+    spec.rank = 2;
+    spec.dims[0] = spec.dims[1] = spec.left[1] = N;
+    spec.left[0] = 1;
+    void *second = nullptr, *out = alloc_f32(api, NN);
+    assert(api->ipc_import_handle(0, handle.data(), handle.size(), NN, HE_DTYPE_F32, &second) == HE_OK);
+    std::vector<float> want(NN), got(NN);
+    assert(api->exec_eager_op(0, &spec, &buf, 1, out, 0) == HE_OK);
+    assert(api->exec_eager_op(0, &spec, &buf, 1, second, 0) == HE_OK);
+    assert(api->buf_read(out, reinterpret_cast<uint8_t *>(want.data()), NN * sizeof(float)) == HE_OK);
+    assert(api->buf_read(second, reinterpret_cast<uint8_t *>(got.data()), NN * sizeof(float)) == HE_OK);
+    api->buf_free(second);
+    api->buf_free(out);
+    write_pattern(api, buf, NN, 1.0f);
+    return got == want;
+}
+
 int child_backend(const char *lib, const std::string &hex, size_t count, const std::string &sharing) {
     void *handle_lib = nullptr;
     const HemeApi *api = load_api(lib, handle_lib);
     const std::vector<uint8_t> handle = from_hex(hex);
-    void *buf = nullptr;
+    // An export of our own must not be taken for the parent's.
+    void *buf = nullptr, *own = alloc_f32(api, count);
+    uint8_t own_handle[HEME_IPC_HANDLE_SIZE]{};
+    size_t own_len = sizeof(own_handle);
+    if (api->ipc_export_handle(own, own_handle, &own_len) != HE_OK) return 9;
     if (api->ipc_import_handle(0, handle.data(), handle.size(), count, HE_DTYPE_F32, &buf) != HE_OK) return 2;
     if (!has_pattern(api, buf, count, 1.0f, 1.0f)) return 3;
+    if (sharing != "host" && count == 4096 && !transposes_into_second_import(api, handle, buf)) return 8;
     if (sharing == "host") {
         std::vector<float> v(count);
         for (size_t i = 0; i < count; ++i) v[i] = -pattern(i, 100.0f);
@@ -311,6 +338,7 @@ int child_backend(const char *lib, const std::string &hex, size_t count, const s
         if (!negate(api, in, buf, count)) return 7; // our device writes into the parent's buffer
         api->buf_free(in);
     }
+    api->buf_free(own);
     api->buf_free(buf);
     return 0;
 }
