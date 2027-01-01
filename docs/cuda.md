@@ -136,7 +136,7 @@ Across CUDA (`sm_75`–`sm_120`), all **156 kernels** are verified by `ptxas` at
 | `backends/cuda/` | NVIDIA CUDA runtime (`backend.cu`, `gemm.hpp`, `gemm_lt.cuh`, `nccl.cuh`, `launch.cuh`, `dag.cuh`, `graph_cache.hpp`, `fusion/*.cuh`, `kernels/*.cuh` incl. `cast`, `conv`, `quant`, `moe`, `attention`) |
 | `backends/metal/` | Apple Metal + MPS ABI v4 backend (`backend.mm`, 63-kernel `kernels.metal`) |
 | `backends/rocm/` | AMD ROCm HIP + rocBLAS + cached RCCL ABI v4 backend (`backend.hip`) |
-| `backends/vulkan/` | Vulkan 1.1+ compute ABI v4 backend (`backend.cpp`, `vk_abi.h`, 11 `shaders/*.comp` + `common.glsl`) |
+| `backends/vulkan/` | Vulkan 1.1+ compute ABI v4 backend (`backend.cpp`, `vk_abi.h`, 15 `shaders/*.comp`, `common.glsl`, `exact_ops.glsl`) |
 | `backends/tests/` | Host-only ABI v4 `reference.cpp`, `abi_v4.cpp`, `vulkan_v4.cpp`, `ipc_process.cpp`, `gemm.cpp`, and synchronized C++20 `kernels.cpp` |
 
 ## Build and run on Linux
@@ -201,6 +201,7 @@ through `Session.open_hal`, `HalRegistry`, `heme doctor`, or `bindings/{c,python
   make cpu && make test-cpu   # build & test build/libheme_cpu.so (optional USE_CBLAS=1)
   make opencl                 # build build/libheme_opencl.so (dynamic OpenCL ICD loader)
   make webgpu                 # build build/libheme_webgpu.so (or USE_WEBGPU_STATIC=1)
+                              # needs wgpu-native 0.18 to 22: newer C APIs are not supported yet
   ```
 
 ## Cross-platform CMake, C11 bindings, and Python (NumPy & DLPack v1.0)
@@ -452,4 +453,5 @@ probed and opened through `cuda/hal.blood` (`DeviceKind.{Cuda, Rocm, Metal, Vulk
 - `make test-cuda`, `make test-metal`, `make test-rocm`, and `make test-vulkan`
   build the target native library and run the [CPU–GPU parity suite](https://github.com/Cameron-Lyons/heme/blob/main/examples/parity.blood) on real hardware
   (with `make test-vulkan` also running `vulkan-v4-test` directly against
-  `build/libheme_reference.so`, and `make test-metal` running `abi-v4-test`).
+  `build/libheme_reference.so`, and both it and `make test-metal` running
+  `abi-v4-test`).

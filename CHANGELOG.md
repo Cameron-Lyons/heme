@@ -88,6 +88,56 @@ releases may introduce breaking changes).
   without setting `HEME_C_LIB`.
 - CUDA computes `F64` and integer matmuls exactly. They went through a path that
   converted the inputs to `F16`, which lost precision and overflowed above 65504.
+  A bias that is not a float type is no longer read as `F32`.
+- CUDA computes elementwise operations and reductions that mix `F64` with another
+  type, and `log_softmax` of `F64`, in `F64`, and compares large integers exactly
+  whatever the output type. They went through `F32`. The mean of integers into a
+  float type keeps its fraction, and `F64` `pow` of a negative base no longer returns
+  NaN when the base or the exponent is infinite. Casts between `I8` and `U8` wrap
+  around, like the other integer casts, instead of clamping. `U64` values of 2^63 and
+  above no longer turn negative when an operation converts them to a float type.
+- CUDA `log_softmax` and cross-entropy of `F16`, `BF16` or long rows return NaN for the
+  whole row when one value is NaN. They could return normal-looking numbers.
+- Vulkan matmuls with at most 4 rows, 32 or more inner elements and 16 or more
+  columns no longer return wrong results on GPUs that run a smaller subgroup size
+  than they report, such as recent Intel GPUs. Quantized matmuls and attention no
+  longer rely on the reported size either.
+- Vulkan computes matmuls, convolutions and biases that mix `F64` or other types
+  with `F32`. They read the other type's bits as `F32`.
+- Vulkan matmuls fused with a bias or activation no longer overwrite their own
+  inputs when the buffer pool is on.
+- Vulkan reduces long rows of integers and `F64`, often 50 times faster. Rows of
+  several million values lost the device.
+- OpenCL computes matmuls, elementwise operations, comparisons and `log_softmax`
+  that mix `F64` with another type in `F64`.
+- Vulkan, OpenCL and WebGPU slice, concatenate, pad, gather, index, unfold and rank
+  (top-k) large integers exactly, cast them to and from `F64` exactly, and
+  scatter-add, index-add and fold them exactly. So does Metal. `F64` values keep
+  their precision too, except that devices without 64-bit floats, which include
+  every Metal and WebGPU device, still add, compare and reduce them as `F32`. All of
+  these went through `F32`, which rounds integers above 2^24. Fold, unfold and `F64`
+  to `I8`/`U8` casts had the same problem on CUDA, CPU and the reference backend.
+  `F64` values too small for a normal `F32` are rounded to a subnormal one, not to 0.
+- Metal reduces long rows of integers about 100 times faster. Top-k of integers and
+  `F64` takes up to 1.4 times as long, because it now compares them exactly.
+- Vulkan, OpenCL and WebGPU compute functions such as `sqrt`, `exp` and `sigmoid` of
+  integers into an integer type. They returned the input unchanged. Integer `pow`
+  returned 0 on OpenCL and WebGPU, and rounded large results on Metal.
+- OpenCL and WebGPU treat an index that is not a whole number as out of range, instead
+  of rounding it down. There, `relu` of NaN is NaN, and `argmax` and `argmin` skip a
+  NaN that is not the first value, like on CUDA, Metal, Vulkan and the CPU.
+- CUDA, Metal, Vulkan, OpenCL and WebGPU treat integers of 2^63 and above as signed if
+  the output type is, and fill in false when they pad a `BOOL` tensor with a fraction,
+  like the CPU.
+- `round` takes halves away from zero on OpenCL, WebGPU, ROCm and for `F64` on
+  Vulkan, like the other backends. It rounded them to even.
+- The WebGPU backend works with wgpu-native 0.18 to 22. Its shader did not compile,
+  two structs did not match the library's, small negative `I64` values loaded as 0,
+  an operation that wrote to one of its inputs ended the process, and freeing a
+  buffer also freed its DLPack imports.
+- OpenCL and WebGPU eager operations use the input each operand names. They took
+  the inputs in list order, so `b - a` returned `a - b`.
+- OpenCL and WebGPU IPC handles report their full 64 bytes, like the other backends.
 - A program no longer crashes at exit when device buffers or communicators are
   still open. The Metal, CPU, Vulkan, OpenCL, WebGPU and reference backends used
   registries that had already been destroyed.

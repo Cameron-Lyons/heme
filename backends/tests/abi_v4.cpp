@@ -19,7 +19,7 @@ using heme_test::load_api;
 using heme_test::test_collectives_local_and_multirank;
 using heme_test::test_trailing_abi_extensions;
 
-// Metal stores F64 but computes it in 32-bit floats, so there it only matches to F32 precision.
+// Metal and WebGPU store F64 but compute it in 32-bit floats, so there it only matches to F32 precision.
 void close_f64(double got, double expected, double tol, bool exact) {
     assert(std::fabs(got - expected) < (exact ? tol : 1e-5 * std::fabs(expected)));
 }
@@ -529,10 +529,232 @@ void test_dtype_validation_rejections(const HemeApi *api) {
     api->close(ctx);
 }
 
-void test_exact_f64_and_integer_dtypes(const HemeApi *api, uint32_t kind) {
-    const bool exact_f64 = kind != HE_KIND_METAL;
-    // OpenCL computes F64 matmuls in F32, and Vulkan does not compute ones that mix F64 with another type.
-    const bool exact_matmul = exact_f64 && kind != HE_KIND_OPENCL, mixed_matmul = kind != HE_KIND_VULKAN;
+// Values that F32 cannot hold must survive every operation that only moves, adds or ranks them.
+template <class T>
+void check_moves(const HemeApi *api, uint32_t dtype, T base, T step, bool exact_sums) {
+    constexpr uint64_t N = 6;
+    T x[N];
+    const int rank[N] = {3, 0, 5, 1, 4, 2};
+    for (uint64_t i = 0; i < N; ++i) x[i] = static_cast<T>(base + step * static_cast<T>(rank[i]));
+    const int32_t idx[2] = {5, 2};
+
+    const auto leaf = [](uint64_t count, uint32_t dt) {
+        HemeSpec s{}; s.op = HE_LEAF; s.count = count; s.dtype = dt;
+        return s;
+    };
+    // Along one axis of length N: slots 0, 1 and 2 hold x, the indices, and the first two values of x.
+    const auto along = [&](uint64_t op, uint64_t cols, uint64_t count) {
+        HemeSpec s{}; s.op = op; s.a = 0; s.b = 1; s.c = 2; s.rows = s.inner = 1; s.cols = cols; s.count = count;
+        s.left[0] = N; s.dtype = dtype;
+        return s;
+    };
+    struct Case { HemeSpec spec; std::vector<T> want; bool sums; };
+    std::vector<Case> cases;
+    HemeSpec s = along(HE_SLICE, 3, 3); s.left[1] = 1; s.left[2] = 2;
+    cases.push_back({s, {x[1], x[3], x[5]}, false});
+    s = along(HE_CONCAT, N + 2, N + 2); s.b = 2; s.left[1] = 2;
+    cases.push_back({s, {x[0], x[1], x[2], x[3], x[4], x[5], x[0], x[1]}, false});
+    s = along(HE_PAD, N, N + 2); s.left[0] = s.left[1] = 1; s.left[2] = 2; // repeats the edges
+    cases.push_back({s, {x[0], x[0], x[1], x[2], x[3], x[4], x[5], x[5]}, false});
+    cases.push_back({along(HE_GATHER_AXIS, 2, 2), {x[5], x[2]}, false});
+    cases.push_back({along(HE_INDEX_SELECT, 2, 2), {x[5], x[2]}, false});
+    const std::vector<T> added = {x[0], x[1], static_cast<T>(x[2] + x[1]), x[3], x[4], static_cast<T>(x[5] + x[0])};
+    cases.push_back({along(HE_SCATTER_ADD, 2, N), added, true});
+    cases.push_back({along(HE_INDEX_ADD, 2, N), added, true});
+    for (const uint64_t op : {HE_UNFOLD, HE_FOLD}) { // 1x1 windows over a 2x3 image
+        s = HemeSpec{}; s.op = op; s.a = 0; s.count = N; s.dtype = dtype; s.rank = 4;
+        s.dims[0] = s.dims[3] = 1; s.dims[1] = s.rows = 2; s.dims[2] = s.cols = 3;
+        s.left[0] = s.left[1] = s.left[2] = 1;
+        cases.push_back({s, std::vector<T>(x, x + N), op == HE_FOLD});
+    }
+
+    const uint64_t slots = 3 + cases.size() + 1;
+    void *ctx = nullptr;
+    assert(api->open(0, slots, &ctx) == HE_OK);
+    HemeSpec l = leaf(N, dtype);
+    assert(api->append_typed(ctx, &l, reinterpret_cast<const uint8_t *>(x), sizeof(x)) == HE_OK);
+    l = leaf(2, HE_DTYPE_I32);
+    assert(api->append_typed(ctx, &l, reinterpret_cast<const uint8_t *>(idx), sizeof(idx)) == HE_OK);
+    l = leaf(2, dtype);
+    assert(api->append_typed(ctx, &l, reinterpret_cast<const uint8_t *>(x), 2 * sizeof(T)) == HE_OK);
+    for (const Case &c : cases) assert(api->append_typed(ctx, &c.spec, nullptr, 0) == HE_OK);
+    HemeSpec top = along(HE_TOPK_INDICES, N, N); top.left[0] = N; top.flags = 1; top.dtype = HE_DTYPE_I32;
+    assert(api->append_typed(ctx, &top, nullptr, 0) == HE_OK);
+    assert(api->forward(ctx, slots) == HE_OK);
+    for (size_t i = 0; i < cases.size(); ++i) {
+        std::vector<T> got(cases[i].want.size());
+        assert(api->read_bytes(ctx, 3 + i, reinterpret_cast<uint8_t *>(got.data()), got.size() * sizeof(T)) == HE_OK);
+        for (size_t j = 0; j < got.size(); ++j) {
+            if (cases[i].sums && !exact_sums) close_f64(static_cast<double>(got[j]), static_cast<double>(cases[i].want[j]), 0.0, false);
+            else assert(got[j] == cases[i].want[j]);
+        }
+    }
+    int32_t order[N]{};
+    assert(api->read_bytes(ctx, slots - 1, reinterpret_cast<uint8_t *>(order), sizeof(order)) == HE_OK);
+    for (uint64_t i = 0; i < N; ++i) assert(rank[order[i]] == static_cast<int>(N - 1 - i));
+    api->close(ctx);
+}
+
+// Long rows, which GPUs split over many lanes: sum, argmax, top 3, and 5 sums over scattered elements.
+template <class T>
+void check_long_rows(const HemeApi *api, uint32_t dtype, T base, uint64_t N) {
+    constexpr uint64_t BINS = 5;
+    std::vector<T> x(N);
+    std::vector<int32_t> bin(N);
+    T zeros[BINS]{}, sums[BINS]{}, total = 0, got_sums[BINS]{}, got_total{};
+    int32_t top[3]{}, best = -1;
+    for (uint64_t i = 0; i < N; ++i) {
+        const uint64_t rank = i * 7919 % N; // every number below N once
+        x[i] = static_cast<T>(base + static_cast<T>(rank));
+        bin[i] = static_cast<int32_t>(i * i % BINS);
+        total = static_cast<T>(total + x[i]);
+        sums[bin[i]] = static_cast<T>(sums[bin[i]] + x[i]);
+        if (rank + 3 >= N) top[N - 1 - rank] = static_cast<int32_t>(i);
+    }
+    HemeSpec s[7]{};
+    s[0].count = s[1].count = N; s[2].count = BINS;
+    s[0].dtype = s[2].dtype = s[3].dtype = s[6].dtype = dtype;
+    s[1].dtype = s[4].dtype = s[5].dtype = HE_DTYPE_I32;
+    for (int i = 3; i < 7; ++i) { s[i].rows = s[i].inner = s[i].count = 1; s[i].cols = N; }
+    s[3].op = HE_SUM; s[4].op = HE_ARGMAX; s[5].op = HE_TOPK_INDICES; s[6].op = HE_INDEX_ADD;
+    s[5].count = s[5].left[0] = 3; s[5].flags = 1;
+    s[6].a = 2; s[6].b = 1; s[6].c = 0; s[6].count = s[6].left[0] = BINS;
+    void *ctx = nullptr;
+    assert(api->open(0, 7, &ctx) == HE_OK);
+    assert(api->append_typed(ctx, &s[0], reinterpret_cast<const uint8_t *>(x.data()), N * sizeof(T)) == HE_OK);
+    assert(api->append_typed(ctx, &s[1], reinterpret_cast<const uint8_t *>(bin.data()), N * sizeof(int32_t)) == HE_OK);
+    assert(api->append_typed(ctx, &s[2], reinterpret_cast<const uint8_t *>(zeros), sizeof(zeros)) == HE_OK);
+    for (int i = 3; i < 7; ++i) assert(api->append_typed(ctx, &s[i], nullptr, 0) == HE_OK);
+    assert(api->forward(ctx, 7) == HE_OK);
+    int32_t got_top[3]{};
+    assert(api->read_bytes(ctx, 3, reinterpret_cast<uint8_t *>(&got_total), sizeof(T)) == HE_OK);
+    assert(api->read_bytes(ctx, 4, reinterpret_cast<uint8_t *>(&best), sizeof(best)) == HE_OK);
+    assert(api->read_bytes(ctx, 5, reinterpret_cast<uint8_t *>(got_top), sizeof(got_top)) == HE_OK);
+    assert(api->read_bytes(ctx, 6, reinterpret_cast<uint8_t *>(got_sums), sizeof(got_sums)) == HE_OK);
+    assert(got_total == total && best == top[0]);
+    for (int i = 0; i < 3; ++i) assert(got_top[i] == top[i]);
+    for (uint64_t i = 0; i < BINS; ++i) assert(got_sums[i] == sums[i]);
+    api->close(ctx);
+}
+
+// Functions of integers, NaN, and indices that are not whole numbers.
+void test_special_values(const HemeApi *api) {
+    const float x[4] = {2.25f, NAN, 9.0f, -1.0f}, at[4] = {1.5f, 2.0f, 4.0f, 3.0f};
+    const float power[4] = {0.0f, 0.0f, 0.0f, INFINITY};
+    const int32_t n[4] = {0, 4, 9, 100}, three[4] = {3, 3, 3, 3};
+    struct Case { uint64_t op, a, b, count; uint32_t dtype; double want[4]; };
+    const Case cases[] = {
+        {HE_RELU, 0, 0, 4, HE_DTYPE_F32, {2.25, NAN, 9, 0}},
+        {HE_SIGN, 0, 0, 4, HE_DTYPE_F32, {1, NAN, 1, -1}},
+        {HE_NE, 0, 0, 4, HE_DTYPE_F32, {0, 1, 0, 0}},
+        {HE_CAST, 0, 0, 4, HE_DTYPE_BOOL, {1, 1, 1, 1}},
+        {HE_ARGMAX, 0, 0, 1, HE_DTYPE_I32, {2}},
+        {HE_REDUCE_MAX, 0, 0, 1, HE_DTYPE_F32, {NAN}},
+        {HE_GATHER_AXIS, 0, 1, 4, HE_DTYPE_F32, {0, 9, 0, -1}},
+        {HE_SQRT, 2, 0, 4, HE_DTYPE_I32, {0, 2, 3, 10}},
+        {HE_POW, 2, 3, 4, HE_DTYPE_I32, {0, 64, 729, 1000000}},
+        {HE_POW, 0, 4, 4, HE_DTYPE_F64, {1, 1, 1, 1}},
+    };
+    const uint64_t slots = 5 + sizeof(cases) / sizeof(cases[0]);
+    void *ctx = nullptr;
+    assert(api->open(0, slots, &ctx) == HE_OK);
+    HemeSpec l{}; l.op = HE_LEAF; l.count = 4;
+    assert(api->append(ctx, &l, x, 4) == HE_OK && api->append(ctx, &l, at, 4) == HE_OK);
+    l.dtype = HE_DTYPE_I32;
+    for (const int32_t *v : {n, three}) assert(api->append_typed(ctx, &l, reinterpret_cast<const uint8_t *>(v), sizeof(n)) == HE_OK);
+    l.dtype = HE_DTYPE_F32;
+    assert(api->append(ctx, &l, power, 4) == HE_OK);
+    for (const Case &c : cases) {
+        HemeSpec s{}; s.op = c.op; s.a = c.a; s.b = c.b; s.count = c.count; s.dtype = c.dtype;
+        if (heme::is_reduce_op(c.op) || c.op == HE_GATHER_AXIS) { s.rows = s.inner = 1; s.cols = 4; }
+        if (c.op == HE_GATHER_AXIS) s.left[0] = 4;
+        if (heme::is_binary_op(c.op)) { s.rank = 1; s.dims[0] = 4; s.left[0] = s.right[0] = 1; }
+        assert(api->append_typed(ctx, &s, nullptr, 0) == HE_OK);
+    }
+    assert(api->forward(ctx, slots) == HE_OK);
+    for (uint64_t i = 5; i < slots; ++i) {
+        const Case &c = cases[i - 5];
+        uint8_t raw[32]{};
+        assert(api->read_bytes(ctx, i, raw, c.count * (c.dtype == HE_DTYPE_BOOL ? 1 : c.dtype == HE_DTYPE_F64 ? 8 : 4)) == HE_OK);
+        for (uint64_t j = 0; j < c.count; ++j) {
+            const double got = heme::load_scalar_as_f64(raw, c.dtype, j);
+            assert(std::isnan(c.want[j]) ? std::isnan(got) : got == c.want[j]);
+        }
+    }
+    api->close(ctx);
+
+    // A NaN early in a long row does not hide the best element.
+    std::vector<double> row(3000, 1.0);
+    row[5] = NAN; row[261] = 2.0;
+    HemeSpec lr{}; lr.op = HE_LEAF; lr.count = row.size(); lr.dtype = HE_DTYPE_F64;
+    HemeSpec am{}; am.op = HE_ARGMAX; am.rows = am.inner = am.count = 1; am.cols = row.size(); am.dtype = HE_DTYPE_I32;
+    int32_t best = -1;
+    assert(api->open(0, 2, &ctx) == HE_OK);
+    assert(api->append_typed(ctx, &lr, reinterpret_cast<const uint8_t *>(row.data()), row.size() * sizeof(double)) == HE_OK);
+    assert(api->append_typed(ctx, &am, nullptr, 0) == HE_OK && api->forward(ctx, 2) == HE_OK);
+    assert(api->read_bytes(ctx, 1, reinterpret_cast<uint8_t *>(&best), sizeof(best)) == HE_OK && best == 261);
+    api->close(ctx);
+}
+
+// A long chain of ops whose operands all need a conversion.
+void test_many_mixed_index_adds(const HemeApi *api) {
+    constexpr uint64_t OPS = 96;
+    const float a[2] = {0.5f, 2.0f};
+    const int32_t at[3] = {1, 0, 1}, add[3] = {1, 2, 3};
+    HemeSpec l{}; l.op = HE_LEAF; l.count = 2;
+    void *ctx = nullptr;
+    assert(api->open(0, OPS + 3, &ctx) == HE_OK && api->append(ctx, &l, a, 2) == HE_OK);
+    l.count = 3; l.dtype = HE_DTYPE_I32;
+    for (const int32_t *v : {at, add}) assert(api->append_typed(ctx, &l, reinterpret_cast<const uint8_t *>(v), sizeof(at)) == HE_OK);
+    HemeSpec s{}; s.op = HE_INDEX_ADD; s.b = 1; s.c = 2; s.rows = s.inner = 1; s.cols = 3; s.count = s.left[0] = 2;
+    for (uint64_t i = 0; i < OPS; ++i) {
+        s.a = i ? i + 2 : 0;
+        assert(api->append_typed(ctx, &s, nullptr, 0) == HE_OK);
+    }
+    float got[2]{};
+    assert(api->forward(ctx, OPS + 3) == HE_OK && api->read(ctx, OPS + 2, got, 2) == HE_OK);
+    assert(got[0] == 0.5f + 2 * OPS && got[1] == 2.0f + 4 * OPS);
+    api->close(ctx);
+}
+
+void test_exact_moves_casts_and_round(const HemeApi *api, bool exact_f64) {
+    check_moves<int32_t>(api, HE_DTYPE_I32, 1 << 29, 1, true);
+    check_moves<int64_t>(api, HE_DTYPE_I64, -(int64_t(1) << 61), 1, true);
+    check_moves<uint64_t>(api, HE_DTYPE_U64, uint64_t(1) << 62, 1, true);
+    check_moves<double>(api, HE_DTYPE_F64, 1.0, 0x1p-50, exact_f64);
+    for (const uint64_t n : {3000u, 20000u}) {
+        check_long_rows<int32_t>(api, HE_DTYPE_I32, 0, n);
+        check_long_rows<int64_t>(api, HE_DTYPE_I64, int64_t(1) << 40, n);
+        if (exact_f64 || n == 3000) check_long_rows<double>(api, HE_DTYPE_F64, 0.0, n); // the sum fits in F32
+    }
+    test_special_values(api);
+    test_many_mixed_index_adds(api);
+
+    const double big[4] = {16777217.0, -2147483647.0, 3.9999999999, -5.0};
+    const int32_t whole[4] = {16777217, -2147483647, 3, -5};
+    const float halves[4] = {0.5f, 2.5f, -0.5f, -2.5f}, away[4] = {1.0f, 3.0f, -1.0f, -3.0f};
+    HemeSpec sd{}; sd.op = HE_LEAF; sd.count = 4; sd.dtype = HE_DTYPE_F64;
+    HemeSpec sf{}; sf.op = HE_LEAF; sf.count = 4;
+    HemeSpec to_int{}; to_int.op = HE_CAST; to_int.a = 0; to_int.count = 4; to_int.dtype = HE_DTYPE_I32;
+    HemeSpec to_f64{}; to_f64.op = HE_CAST; to_f64.a = 2; to_f64.count = 4; to_f64.dtype = HE_DTYPE_F64;
+    HemeSpec sr{}; sr.op = HE_ROUND; sr.a = 1; sr.count = 4;
+    void *ctx = nullptr;
+    assert(api->open(0, 5, &ctx) == HE_OK);
+    assert(api->append_typed(ctx, &sd, reinterpret_cast<const uint8_t *>(big), sizeof(big)) == HE_OK);
+    assert(api->append(ctx, &sf, halves, 4) == HE_OK);
+    for (const HemeSpec *s : {&to_int, &to_f64, &sr}) assert(api->append_typed(ctx, s, nullptr, 0) == HE_OK);
+    assert(api->forward(ctx, 5) == HE_OK);
+    int32_t ints[4]{};
+    double doubles[4]{};
+    float rounded[4]{};
+    assert(api->read_bytes(ctx, 2, reinterpret_cast<uint8_t *>(ints), sizeof(ints)) == HE_OK);
+    assert(api->read_bytes(ctx, 3, reinterpret_cast<uint8_t *>(doubles), sizeof(doubles)) == HE_OK);
+    assert(api->read(ctx, 4, rounded, 4) == HE_OK);
+    for (int i = 0; i < 4; ++i) assert(ints[i] == whole[i] && doubles[i] == whole[i] && rounded[i] == away[i]);
+    api->close(ctx);
+}
+
+void test_exact_f64_and_integer_dtypes(const HemeApi *api, bool exact_f64) {
     // 1. Exact I64 arithmetic beyond 2^53 (would lose low bits if truncated through f32/f64).
     {
         void *ctx = nullptr;
@@ -646,16 +868,38 @@ void test_exact_f64_and_integer_dtypes(const HemeApi *api, uint32_t kind) {
         for (int pass = 0; pass < 2; ++pass) { // the second run replays the cached schedule
             assert(api->forward(ctx, 7) == HE_OK);
             for (uint64_t slot : {5, 6}) {
-                if (slot == 6 && !mixed_matmul) continue;
                 double got[B * M * N]{};
                 assert(api->read_bytes(ctx, slot, reinterpret_cast<uint8_t *>(got), sizeof(got)) == HE_OK);
-                for (size_t i = 0; i < B * M * N; ++i) close_f64(got[i], ref[i], 1e-8, exact_matmul);
+                for (size_t i = 0; i < B * M * N; ++i) close_f64(got[i], ref[i], 1e-8, exact_f64);
             }
         }
         api->close(ctx);
     }
 
-    // 4. Relaxed train objective (F16 and F64) + allreduce_mean on F16.
+    // 4. F32 matmul plus an F64 bias, which a backend may fuse into one operation.
+    {
+        const float a[4] = {1.0f, 2.0f, 3.0f, 4.0f}, b[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        const double bias[2] = {10.0, 20.0};
+        HemeSpec sa{}; sa.op = HE_LEAF; sa.count = 4;
+        HemeSpec sc{}; sc.op = HE_LEAF; sc.count = 2; sc.dtype = HE_DTYPE_F64;
+        HemeSpec sm{}; sm.op = HE_MATMUL; sm.a = 0; sm.b = 1; sm.rows = sm.cols = sm.inner = 2; sm.count = 4;
+        HemeSpec sp{}; sp.op = HE_ADD; sp.a = 3; sp.b = 2; sp.count = 4; sp.rank = 2;
+        sp.dims[0] = sp.dims[1] = 2; sp.left[0] = 2; sp.left[1] = sp.right[1] = 1;
+        void *ctx = nullptr;
+        assert(api->open(0, 5, &ctx) == HE_OK);
+        assert(api->append(ctx, &sa, a, 4) == HE_OK);
+        assert(api->append(ctx, &sa, b, 4) == HE_OK);
+        assert(api->append_typed(ctx, &sc, reinterpret_cast<const uint8_t *>(bias), sizeof(bias)) == HE_OK);
+        assert(api->append(ctx, &sm, nullptr, 0) == HE_OK);
+        assert(api->append(ctx, &sp, nullptr, 0) == HE_OK);
+        assert(api->forward(ctx, 5) == HE_OK);
+        float got[4]{};
+        assert(api->read(ctx, 4, got, 4) == HE_OK);
+        for (int i = 0; i < 4; ++i) close(got[i], a[i] + static_cast<float>(bias[i % 2]));
+        api->close(ctx);
+    }
+
+    // 5. Relaxed train objective (F16 and F64) + allreduce_mean on F16.
     {
         void *c0 = nullptr, *c1 = nullptr;
         assert(api->open(0, 4, &c0) == HE_OK);
@@ -750,9 +994,11 @@ int main(int argc, char **argv) {
     assert(api->device_info(0, &info) == HE_OK);
     if (std::strstr(path, "heme_cpu")) assert(info.kind == HE_KIND_CPU);
     if (std::strstr(path, "heme_reference")) assert(info.kind == HE_KIND_REFERENCE);
-    test_device_discovery_and_large_gemm(api, info.kind != HE_KIND_METAL);
+    const bool exact_f64 = info.kind != HE_KIND_METAL && info.kind != HE_KIND_WEBGPU;
+    test_device_discovery_and_large_gemm(api, exact_f64);
     test_native_storage_and_cast(api);
-    test_exact_f64_and_integer_dtypes(api, info.kind);
+    test_exact_f64_and_integer_dtypes(api, exact_f64);
+    test_exact_moves_casts_and_round(api, exact_f64);
     test_qmatmul(api);
     test_conv3d_moe_paged_attn_custom(api);
     test_collectives_local_and_multirank(api, info.kind != HE_KIND_REFERENCE);
