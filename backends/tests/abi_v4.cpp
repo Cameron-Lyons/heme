@@ -717,6 +717,58 @@ void test_many_mixed_index_adds(const HemeApi *api) {
     api->close(ctx);
 }
 
+// An F64 index that is not a whole number is skipped, also if it would be one as an F32.
+void test_index_adds_with_f64_indices(const HemeApi *api) {
+    const float a[2] = {0.5f, 2.0f}, add[3] = {1.0f, 2.0f, 4.0f};
+    const double at[3] = {1.0, 1.0 + 0x1p-40, 0.0};
+    HemeSpec l{}; l.op = HE_LEAF; l.count = 2;
+    HemeSpec s{}; s.a = 0; s.b = 1; s.c = 2; s.rows = s.inner = 1; s.cols = 3; s.count = s.left[0] = 2;
+    void *ctx = nullptr;
+    assert(api->open(0, 5, &ctx) == HE_OK && api->append(ctx, &l, a, 2) == HE_OK);
+    l.count = 3; l.dtype = HE_DTYPE_F64;
+    assert(api->append_typed(ctx, &l, reinterpret_cast<const uint8_t *>(at), sizeof(at)) == HE_OK);
+    l.dtype = HE_DTYPE_F32;
+    assert(api->append(ctx, &l, add, 3) == HE_OK);
+    for (const uint64_t op : {HE_INDEX_ADD, HE_SCATTER_ADD}) {
+        s.op = op;
+        assert(api->append(ctx, &s, nullptr, 0) == HE_OK);
+    }
+    assert(api->forward(ctx, 5) == HE_OK);
+    for (const uint64_t slot : {3, 4}) {
+        float got[2]{};
+        assert(api->read(ctx, slot, got, 2) == HE_OK && got[0] == 4.5f && got[1] == 3.0f);
+    }
+    api->close(ctx);
+}
+
+// Sessions on several threads, each with its own kind of operation.
+void test_parallel_sessions(const HemeApi *api) {
+    constexpr uint64_t N = 1 << 16;
+    std::vector<std::thread> threads;
+    for (const uint64_t op : {HE_SQRT, HE_MATMUL, HE_SUM, HE_LOG_SOFTMAX}) {
+        threads.emplace_back([api, op] {
+            std::vector<float> x(N);
+            for (uint64_t i = 0; i < N; ++i) x[i] = static_cast<float>(i % 13);
+            HemeSpec l{}; l.op = HE_LEAF; l.count = N;
+            HemeSpec s{}; s.op = op; s.count = op == HE_SUM ? N / 64 : N;
+            if (op != HE_SQRT) { s.cols = 64; s.inner = 1; }
+            if (op == HE_MATMUL) { s.rows = s.inner = 64; s.rank = 1; s.dims[0] = 16; s.left[0] = s.right[0] = 1; }
+            void *ctx = nullptr;
+            assert(api->open(0, 2, &ctx) == HE_OK);
+            assert(api->append(ctx, &l, x.data(), N) == HE_OK && api->append(ctx, &s, nullptr, 0) == HE_OK);
+            std::vector<float> first(s.count), got(s.count);
+            for (int i = 0; i < 20; ++i) {
+                assert(api->write(ctx, 0, x.data(), N) == HE_OK && api->forward(ctx, 2) == HE_OK);
+                assert(api->read(ctx, 1, got.data(), got.size()) == HE_OK);
+                if (i == 0) first = got;
+                assert(got == first);
+            }
+            api->close(ctx);
+        });
+    }
+    for (std::thread &t : threads) t.join();
+}
+
 void test_exact_moves_casts_and_round(const HemeApi *api, bool exact_f64) {
     check_moves<int32_t>(api, HE_DTYPE_I32, 1 << 29, 1, true);
     check_moves<int64_t>(api, HE_DTYPE_I64, -(int64_t(1) << 61), 1, true);
@@ -729,6 +781,7 @@ void test_exact_moves_casts_and_round(const HemeApi *api, bool exact_f64) {
     }
     test_special_values(api);
     test_many_mixed_index_adds(api);
+    test_index_adds_with_f64_indices(api);
 
     const double big[4] = {16777217.0, -2147483647.0, 3.9999999999, -5.0};
     const int32_t whole[4] = {16777217, -2147483647, 3, -5};
@@ -1001,6 +1054,7 @@ int main(int argc, char **argv) {
     test_exact_moves_casts_and_round(api, exact_f64);
     test_qmatmul(api);
     test_conv3d_moe_paged_attn_custom(api);
+    test_parallel_sessions(api);
     test_collectives_local_and_multirank(api, info.kind != HE_KIND_REFERENCE);
     test_dtype_validation_rejections(api);
     test_flash_attn_varlen(api);

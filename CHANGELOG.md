@@ -131,10 +131,14 @@ releases may introduce breaking changes).
   like the CPU.
 - `round` takes halves away from zero on OpenCL, WebGPU, ROCm and for `F64` on
   Vulkan, like the other backends. It rounded them to even.
-- The WebGPU backend works with wgpu-native 0.18 to 22. Its shader did not compile,
-  two structs did not match the library's, small negative `I64` values loaded as 0,
-  an operation that wrote to one of its inputs ended the process, and freeing a
-  buffer also freed its DLPack imports.
+- The WebGPU backend works with wgpu-native 27 and later, and with Dawn. It was
+  written for an older C API, and its shader did not compile with any version. Small
+  negative `I64` values also loaded as 0, an operation that wrote to one of its inputs
+  ended the process, and freeing a buffer also freed its DLPack imports.
+- The CPU backend no longer hangs when several threads run different operations at
+  once, or in batched matmuls of certain sizes, such as 64 batches of 256x8 by 8x16.
+- Vulkan devices without 64-bit floats add floats at the right place when an index
+  is above 2^24, or is an `F64` that is not a whole number. They rounded the index.
 - OpenCL and WebGPU eager operations use the input each operand names. They took
   the inputs in list order, so `b - a` returned `a - b`.
 - OpenCL and WebGPU IPC handles report their full 64 bytes, like the other backends.
