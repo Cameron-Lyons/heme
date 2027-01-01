@@ -3214,7 +3214,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         };
         need(p.stage_a, has_a ? slots[s.a].spec.count : 0u);
         need(has_b && b_dt != p.dt && !p.raw_index, has_b ? slots[s.b].spec.count : 0u);
-        need(has_c && c_dt != p.dt, has_c ? slots[s.c].spec.count : 0u);
+        need(has_c && (c_dt != p.dt || p.raw_index), has_c ? slots[s.c].spec.count : 0u);
         need(o_dt != p.dt, s.count);
         return p;
     }
@@ -3452,7 +3452,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         };
         HE_TRY(stage(plan.stage_a, 0, a_slot, ra, ta));
         HE_TRY(stage(has_b && b_dt != dt && !plan.raw_index, 1, b_slot, rb, tb));
-        HE_TRY(stage(has_c && c_dt != dt, 2, s.c, rcr, tc));
+        HE_TRY(stage(has_c && (c_dt != dt || plan.raw_index), 2, s.c, rcr, tc)); // c may be the output too
         if (o_dt != dt) tout = make_tmp_ref(3, s.count * scalar_width(dt));
         if (dt == HE_DTYPE_F64) {
             VkOpSpec sp{};
