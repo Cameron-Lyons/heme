@@ -2169,6 +2169,36 @@ void exercise_pillar4_cuda_upgrades() {
         });
         assert(isum == 1000000012367LL);
 
+        // Exact matmul: wrapping I64, and a batched F64 x F32 with a shared right operand.
+        const int64_t ma[4] = {(1LL << 58) + 3, (1LL << 58) + 11, -1000000000003LL, 7LL};
+        const int64_t mb[4] = {5LL, -4LL, 1000000000000LL, 9LL};
+        int64_t mm[4]{};
+        HemeSpec msp{};
+        msp.op = HE_MATMUL; msp.count = 4; msp.rows = msp.cols = msp.inner = 2; msp.dtype = HE_DTYPE_I64;
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::matmul_exact_kernel(msp, HE_DTYPE_I64, HE_DTYPE_I64, HE_DTYPE_I64, ma, mb, mm);
+        });
+        for (int r = 0; r < 2; ++r) {
+            for (int c = 0; c < 2; ++c) {
+                const uint64_t want = uint64_t(ma[r * 2]) * uint64_t(mb[c]) +
+                                      uint64_t(ma[r * 2 + 1]) * uint64_t(mb[2 + c]);
+                assert(uint64_t(mm[r * 2 + c]) == want);
+            }
+        }
+
+        const double fa[4] = {1e6 + 1e-3, 2.0, 3.0, 1e6 - 1e-3}; // 2 batches of 1x2
+        const float fb[4] = {0.5f, -1.0f, 2.0f, 0.25f};          // one shared 2x2
+        double fm[4]{};
+        msp.rows = 1; msp.rank = 1; msp.dims[0] = 2; msp.left[0] = 1; msp.dtype = HE_DTYPE_F64;
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::matmul_exact_kernel(msp, HE_DTYPE_F64, HE_DTYPE_F32, HE_DTYPE_F64, fa, fb, fm);
+        });
+        for (int b = 0; b < 2; ++b) {
+            for (int c = 0; c < 2; ++c) {
+                assert(fm[b * 2 + c] == fa[b * 2] * double(fb[c]) + fa[b * 2 + 1] * double(fb[2 + c]));
+            }
+        }
+
         // Exact I64 <-> F64 cast & F64 finiteness + pack_validation_typed_kernel.
         double d_from_i64[4]{};
         int64_t i64_rt[4]{};

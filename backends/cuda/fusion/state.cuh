@@ -242,6 +242,8 @@ struct ScheduleState {
                                               !uses_a && mm_batches <= static_cast<uint64_t>(INT_MAX) / sp.rows);
                         const bool lt_ok =
                             lt != nullptr &&
+                            !is_exact_matmul(slots[eff_a[j]].dtype, slots[eff_b[j]].dtype,
+                                             slots[j].dtype) &&
                             (mm_batches == 1 || flat_sh ||
                              (layout == BatchLayout::Paired && mm_batches <= static_cast<uint64_t>(INT_MAX)));
                         if (!lt_ok) ok = false;

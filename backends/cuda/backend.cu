@@ -973,6 +973,12 @@ struct Cuda {
                                   static_cast<const double *>(slots[b_slot].raw()),
                                   static_cast<double *>(dst.raw()));
             }
+            if (is_exact_matmul(slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype)) {
+                matmul_exact_kernel<<<grid_size((s.count + block_size - 1) / block_size), block_size, 0, st>>>(
+                    s, slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype,
+                    slots[a_slot].raw(), slots[b_slot].raw(), dst.raw());
+                return status(cudaGetLastError());
+            }
             return launch_matmul_typed(st, st_idx, s,
                                        slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype,
                                        slots[a_slot].raw(), slots[b_slot].raw(), dst.raw());
@@ -1336,6 +1342,7 @@ struct Cuda {
             if (slots[j].dtype != HE_DTYPE_F32) has_typed_out = true;
             const auto &s = slots[j].spec;
             if (s.op == HE_MATMUL) {
+                if (is_exact_matmul(slots[s.a].dtype, slots[s.b].dtype, slots[j].dtype)) continue;
                 const uint64_t dst_size = s.rows * s.cols;
                 const uint64_t batches = s.count / dst_size;
                 const size_t a_need = static_cast<size_t>(batches * s.rows * s.inner);

@@ -10,6 +10,12 @@
 
 namespace heme {
 
+// cuBLASLt only computes F32 and narrower types, so F64 and integer matmuls must not reach it.
+inline bool is_exact_matmul(uint32_t a_dtype, uint32_t b_dtype, uint32_t out_dtype) {
+    return is_int_dtype(out_dtype) || a_dtype == HE_DTYPE_F64 || b_dtype == HE_DTYPE_F64 ||
+           out_dtype == HE_DTYPE_F64;
+}
+
 inline int matmul(cublasHandle_t blas, const HemeSpec &s, const float *a, const float *b,
                   float *out, bool trans_a = false, bool trans_b = false) {
     const int m = static_cast<int>(s.rows);

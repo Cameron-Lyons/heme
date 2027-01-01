@@ -500,7 +500,10 @@ void test_dtype_validation_rejections(const HemeApi *api) {
     api->close(ctx);
 }
 
-void test_exact_f64_and_integer_dtypes(const HemeApi *api, bool exact_f64) {
+void test_exact_f64_and_integer_dtypes(const HemeApi *api, uint32_t kind) {
+    const bool exact_f64 = kind != HE_KIND_METAL;
+    // OpenCL computes F64 matmuls in F32, and Vulkan does not compute ones that mix F64 with another type.
+    const bool exact_matmul = exact_f64 && kind != HE_KIND_OPENCL, mixed_matmul = kind != HE_KIND_VULKAN;
     // 1. Exact I64 arithmetic beyond 2^53 (would lose low bits if truncated through f32/f64).
     {
         void *ctx = nullptr;
@@ -569,7 +572,61 @@ void test_exact_f64_and_integer_dtypes(const HemeApi *api, bool exact_f64) {
         api->close(ctx);
     }
 
-    // 3. Relaxed train objective (F16 and F64) + allreduce_mean on F16.
+    // 3. Batched F64 matmul through transposes, and F64 mixed with F32, both beyond F16 range.
+    {
+        constexpr uint64_t B = 2, M = 2, N = 2, K = 3;
+        double a_t[B * K * M], b_t[B * N * K], ref[B * M * N]{};
+        float bf[B * K * N];
+        for (size_t i = 0; i < B * K * M; ++i) a_t[i] = 1e6 + 1e-3 * static_cast<double>(i);
+        for (size_t i = 0; i < B * N * K; ++i) b_t[i] = 0.125 * static_cast<double>(i) + 0.5;
+        for (uint64_t b = 0; b < B; ++b) {
+            for (uint64_t n = 0; n < N; ++n) {
+                for (uint64_t k = 0; k < K; ++k) {
+                    const double bv = b_t[(b * N + n) * K + k];
+                    bf[(b * K + k) * N + n] = static_cast<float>(bv);
+                    for (uint64_t m = 0; m < M; ++m)
+                        ref[(b * M + m) * N + n] += a_t[(b * K + k) * M + m] * bv;
+                }
+            }
+        }
+        auto transpose = [](uint64_t src, uint64_t rows, uint64_t cols) {
+            HemeSpec s{}; s.op = HE_GATHER; s.a = src; s.count = B * rows * cols; s.rank = 3;
+            s.dims[0] = B; s.dims[1] = rows; s.dims[2] = cols;
+            s.left[0] = rows * cols; s.left[1] = 1; s.left[2] = rows; s.dtype = HE_DTYPE_F64;
+            return s;
+        };
+        auto matmul = [](uint64_t a, uint64_t b) {
+            HemeSpec s{}; s.op = HE_MATMUL; s.a = a; s.b = b; s.rows = M; s.cols = N; s.inner = K;
+            s.count = B * M * N; s.rank = 1; s.dims[0] = B; s.left[0] = s.right[0] = 1;
+            s.dtype = HE_DTYPE_F64;
+            return s;
+        };
+        HemeSpec sa{}; sa.op = HE_LEAF; sa.count = B * K * M; sa.dtype = HE_DTYPE_F64;
+        HemeSpec sb{}; sb.op = HE_LEAF; sb.count = B * N * K; sb.dtype = HE_DTYPE_F64;
+        HemeSpec sf{}; sf.op = HE_LEAF; sf.count = B * K * N; sf.dtype = HE_DTYPE_F32;
+        const HemeSpec sat = transpose(0, M, K), sbt = transpose(1, K, N);
+        const HemeSpec both = matmul(3, 4), mixed = matmul(3, 2);
+        void *ctx = nullptr;
+        assert(api->open(0, 7, &ctx) == HE_OK);
+        assert(api->append_typed(ctx, &sa, reinterpret_cast<const uint8_t *>(a_t), sizeof(a_t)) == HE_OK);
+        assert(api->append_typed(ctx, &sb, reinterpret_cast<const uint8_t *>(b_t), sizeof(b_t)) == HE_OK);
+        assert(api->append_typed(ctx, &sf, reinterpret_cast<const uint8_t *>(bf), sizeof(bf)) == HE_OK);
+        for (const HemeSpec *s : {&sat, &sbt, &both, &mixed}) {
+            assert(api->append_typed(ctx, s, nullptr, 0) == HE_OK);
+        }
+        for (int pass = 0; pass < 2; ++pass) { // the second run replays the cached schedule
+            assert(api->forward(ctx, 7) == HE_OK);
+            for (uint64_t slot : {5, 6}) {
+                if (slot == 6 && !mixed_matmul) continue;
+                double got[B * M * N]{};
+                assert(api->read_bytes(ctx, slot, reinterpret_cast<uint8_t *>(got), sizeof(got)) == HE_OK);
+                for (size_t i = 0; i < B * M * N; ++i) close_f64(got[i], ref[i], 1e-8, exact_matmul);
+            }
+        }
+        api->close(ctx);
+    }
+
+    // 4. Relaxed train objective (F16 and F64) + allreduce_mean on F16.
     {
         void *c0 = nullptr, *c1 = nullptr;
         assert(api->open(0, 4, &c0) == HE_OK);
@@ -664,14 +721,13 @@ int main(int argc, char **argv) {
     assert(api->device_info(0, &info) == HE_OK);
     if (std::strstr(path, "heme_cpu")) assert(info.kind == HE_KIND_CPU);
     if (std::strstr(path, "heme_reference")) assert(info.kind == HE_KIND_REFERENCE);
-    const bool exact_f64 = info.kind != HE_KIND_METAL;
-    test_device_discovery_and_large_gemm(api, exact_f64);
+    test_device_discovery_and_large_gemm(api, info.kind != HE_KIND_METAL);
     test_native_storage_and_cast(api);
+    test_exact_f64_and_integer_dtypes(api, info.kind);
     test_qmatmul(api);
     test_conv3d_moe_paged_attn_custom(api);
     test_collectives_local_and_multirank(api, info.kind != HE_KIND_REFERENCE);
     test_dtype_validation_rejections(api);
-    test_exact_f64_and_integer_dtypes(api, exact_f64);
     test_flash_attn_varlen(api);
     int32_t dl_device_type = -1;
     if (info.kind == HE_KIND_CPU || info.kind == HE_KIND_REFERENCE) dl_device_type = kDLCPU;

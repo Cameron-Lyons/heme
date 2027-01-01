@@ -24,6 +24,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
     const uint32_t a_dt = st.slots[a_slot].dtype;
     const uint32_t b_dt = st.slots[b_slot].dtype;
     const uint32_t out_dt = st.slots[i].dtype;
+    if (is_exact_matmul(a_dt, b_dt, out_dt)) return false;
     const bool all_f32 = (a_dt == HE_DTYPE_F32 && b_dt == HE_DTYPE_F32 && out_dt == HE_DTYPE_F32);
 
     const uint64_t M = s.rows, N = s.cols, K = s.inner;

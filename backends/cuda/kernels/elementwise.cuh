@@ -1041,6 +1041,38 @@ __global__ void map_int_kernel(HemeSpec spec, uint32_t a_dt, uint32_t b_dt, uint
     }
 }
 
+// Exact matmul for integer operands, and for F64 mixed with another float type.
+__global__ void matmul_exact_kernel(HemeSpec spec, uint32_t a_dt, uint32_t b_dt, uint32_t dst_dt,
+                                    const void * __restrict__ a,
+                                    const void * __restrict__ b,
+                                    void * __restrict__ out) {
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    const uint64_t dst_size = spec.rows * spec.cols;
+    const bool ints = is_int_dtype(dst_dt);
+    for (uint64_t i = tid; i < spec.count; i += stride) {
+        const uint64_t batch = i / dst_size;
+        const uint64_t row = (i / spec.cols) % spec.rows, col = i % spec.cols;
+        const uint64_t lhs = (offset(spec, batch, spec.left) * spec.rows + row) * spec.inner;
+        const uint64_t rhs = offset(spec, batch, spec.right) * spec.inner * spec.cols + col;
+        if (ints) {
+            uint64_t acc = 0;
+            for (uint64_t k = 0; k < spec.inner; ++k) {
+                acc += static_cast<uint64_t>(load_scalar_as_i64(a, a_dt, lhs + k)) *
+                       static_cast<uint64_t>(load_scalar_as_i64(b, b_dt, rhs + k * spec.cols));
+            }
+            store_i64_as_scalar(out, dst_dt, i, static_cast<int64_t>(acc));
+        } else {
+            double acc = 0.0;
+            for (uint64_t k = 0; k < spec.inner; ++k) {
+                acc += load_scalar_as_f64(a, a_dt, lhs + k) *
+                       load_scalar_as_f64(b, b_dt, rhs + k * spec.cols);
+            }
+            store_f64_as_scalar(out, dst_dt, i, acc);
+        }
+    }
+}
+
 // Native FP8 (E4M3FN / E5M2) flat elementwise kernel (zero F32 staging buffers!).
 template <bool IsE5m2>
 __global__ void flat_map_fp8_kernel(uint64_t op, uint64_t count, FlatMode mode,

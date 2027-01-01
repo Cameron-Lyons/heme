@@ -86,6 +86,8 @@ releases may introduce breaking changes).
   longer crashes.
 - The Python package finds the library that `make c-bindings` builds on macOS
   without setting `HEME_C_LIB`.
+- CUDA computes `F64` and integer matmuls exactly. They went through a path that
+  converted the inputs to `F16`, which lost precision and overflowed above 65504.
 
 ### Changed
 
