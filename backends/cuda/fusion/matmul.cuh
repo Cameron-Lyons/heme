@@ -166,7 +166,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
 
             // C1: Matmul -> RowBias -> [Residual | ReLU | GELU | SiLU]
             if (n1 < st.count && is_row_bcast_2d(st.slots[n1].spec, HE_ADD, uint64_t(eff_M), N) &&
-                st.eff_a[n1] == i && st.slots[n1].dtype == out_dt) {
+                st.eff_a[n1] == i && st.eff_b[n1] != i && st.slots[n1].dtype == out_dt) {
                 const uint64_t bias_slot = st.eff_b[n1];
                 const uint32_t bias_dt = st.slots[bias_slot].dtype;
                 const void *pbias = st.slots[bias_slot].raw();
@@ -178,7 +178,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                     (st.eff_a[n2] == n1 || st.eff_b[n2] == n1) &&
                     st.dead_after(i, n2) && st.dead_after(n1, n2)) {
                     const uint64_t res_slot = (st.eff_a[n2] == n1) ? st.eff_b[n2] : st.eff_a[n2];
-                    if (res_slot != n1 && st.slots[res_slot].dtype == out_dt &&
+                    if (res_slot != n1 && res_slot != i && st.slots[res_slot].dtype == out_dt &&
                         st.slots[res_slot].raw() != st.slots[n2].raw() &&
                         lt->supports_gemm_typed(eff_M, eff_N, eff_K, 1, trans_a, trans_b,
                                                 LT_EPI_BIAS, pbias, a_dt, b_dt, out_dt,

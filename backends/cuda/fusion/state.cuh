@@ -333,6 +333,7 @@ struct ScheduleState {
                 continue;
             }
             const uint64_t scale_slot = eff_b[n_sc];
+            if (!is_external(scale_slot, i)) continue;
 
             uint64_t cur = next_op(n_sc + 1);
             if (cur >= count) continue;
@@ -343,6 +344,7 @@ struct ScheduleState {
                 slots[cur].spec.count == s_sc.count) {
                 const auto &sm = slots[cur].spec;
                 const uint64_t cur_b = eff_b[cur];
+                if (!is_external(cur_b, i)) continue;
                 if (sm.rank == 2 && sm.left[0] == sm.dims[1] && sm.left[1] == 1 &&
                     sm.right[0] == 0 && sm.right[1] == 1 && sm.dims[1] % Tk == 0) {
                     mask_rows = sm.dims[1] / Tk;
@@ -378,6 +380,7 @@ struct ScheduleState {
                 continue;
             }
             const uint64_t v_slot = eff_b[hd_slot];
+            if (!is_external(v_slot, i)) continue;
 
             bool matched_fwd_only = false;
             if (!training) {
@@ -518,7 +521,7 @@ struct ScheduleState {
                     continue;
                 }
                 // Find the matching backward block starting at b0: dP = dO @ V^T.
-                for (uint64_t b0 = next_op(hd_slot + 1); b0 < count; b0 = next_op(b0 + 1)) {
+                for (uint64_t b0 = next_any_op(hd_slot + 1); b0 < count; b0 = next_any_op(b0 + 1)) {
                     if (flash_bwd_match_idx[b0] >= 0) continue;
                     const auto &sp_b0 = slots[b0].spec;
                     if (sp_b0.op != HE_MATMUL || sp_b0.rows != Tq || sp_b0.cols != Tk ||
@@ -668,11 +671,23 @@ struct ScheduleState {
         }
     }
 
-    uint64_t next_op(uint64_t pos) const {
+    uint64_t next_any_op(uint64_t pos) const {
         while (pos < count && (slots[pos].spec.op == HE_LEAF || elide_transpose[pos] || elide_op[pos]))
             ++pos;
-        // A matched GLU product reads an elided activation, so no other fused step may include it.
-        return pos < count && glu_match_idx[pos] >= 0 ? count : pos;
+        return pos;
+    }
+
+    // The next op of a fused step. The head of a matched GLU or attention step is never part of
+    // another step, because it reads elided slots.
+    uint64_t next_op(uint64_t pos) const {
+        pos = next_any_op(pos);
+        return pos < count && (glu_match_idx[pos] >= 0 || flash_match_idx[pos] >= 0 ||
+                               flash_bwd_match_idx[pos] >= 0) ? count : pos;
+    }
+
+    // Whether a fused step that starts at `start` can read the slot: it exists before the step runs.
+    bool is_external(uint64_t slot_id, uint64_t start) const {
+        return slot_id < start || slots[slot_id].spec.op == HE_LEAF;
     }
 
     bool dead_after(uint64_t slot_id, uint64_t end_slot) const {
@@ -700,6 +715,23 @@ struct ScheduleState {
         for (uint64_t r : task.reads)
             if (r == s) return;
         task.reads.push_back(s);
+    }
+
+    // Whether the tasks from `first` on, of a fused step that starts at `start`, read only slots
+    // that hold a value by then. An attention-backward step also reads the row sums that the forward
+    // step left in an elided slot.
+    bool reads_ready(size_t first, uint64_t start) const {
+        const bool may_read_elided = flash_bwd_match_idx[start] >= 0;
+        for (size_t t = first; t < tasks.size(); ++t) {
+            for (uint64_t r : tasks[t].reads) {
+                bool ready = r < start;
+                for (size_t p = first; p < t && !ready; ++p) {
+                    for (uint64_t w : tasks[p].writes) ready = ready || w == r;
+                }
+                if (!ready || (elided_slots[r] && !may_read_elided)) return false;
+            }
+        }
+        return true;
     }
 
     static bool ranges_overlap(const Slot &a, const Slot &b) {

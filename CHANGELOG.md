@@ -134,11 +134,24 @@ releases may introduce breaking changes).
 - The WebGPU backend works with wgpu-native 27 and later, and with Dawn. It was
   written for an older C API, and its shader did not compile with any version. Small
   negative `I64` values also loaded as 0, an operation that wrote to one of its inputs
-  ended the process, and freeing a buffer also freed its DLPack imports.
+  ended the process, and freeing a buffer also freed its DLPack imports. It also runs
+  operations on more than 16.7 million elements, allows buffers as large as the GPU
+  does, and returns an error code if an operation fails or the device is lost.
 - The CPU backend no longer hangs when several threads run different operations at
   once, or in batched matmuls of certain sizes, such as 64 batches of 256x8 by 8x16.
 - Vulkan devices without 64-bit floats add floats at the right place when an index
   is above 2^24, or is an `F64` that is not a whole number. They rounded the index.
+- Fused steps on Vulkan, CUDA and ROCm no longer read values that no operation has
+  written. This gave wrong results for `f(x) * f(x)`, and a sum or difference of the
+  same value, such as `tanh(x) * tanh(x)` on Vulkan and CUDA, or
+  `log_softmax(x) * log_softmax(x)`. On CUDA also for a LayerNorm or RMSNorm scaled by
+  its own deviation, `softmax(m + m)`, `(m + bias) + m` after a matmul `m`, and
+  `silu(a)` or `gelu(a)` times the `positive` of another value. On Vulkan also for a
+  matmul of `f(x)` transposed if `f(x)` has another use.
+- Vulkan, ROCm and Metal no longer return wrong results with the buffer pool on when a
+  fused step reads an input after the pool gave its memory to another operation. With
+  the pool on, the fused attention step is now off on ROCm, and off for training on
+  Vulkan.
 - OpenCL and WebGPU eager operations use the input each operand names. They took
   the inputs in list order, so `b - a` returned `a - b`.
 - OpenCL and WebGPU IPC handles report their full 64 bytes, like the other backends.

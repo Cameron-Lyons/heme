@@ -773,7 +773,8 @@ struct VkScheduleState {
     // The next op of a fusion chain. The fused shaders read and write only F32, so any other op ends it.
     uint64_t next_op(uint64_t pos) const {
         const uint64_t j = next_any_op(pos);
-        return (j < count && is_f32_op(j)) ? j : count;
+        // The head of a matched attention step reads an elided slot, so it is never part of another step.
+        return j < count && is_f32_op(j) && flash_match_idx[j] < 0 && flash_bwd_match_idx[j] < 0 ? j : count;
     }
 
     bool is_external(uint64_t slot_id, uint64_t start) const {
@@ -5575,6 +5576,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
             !st.dead_after(idx[5], idx[6])) return false;
 
         const uint64_t y_slot = s0.a, tgt_slot = s0.b, seed_slot = s3.a, inv_slot = s3.b;
+        if (!st.is_external(seed_slot, i) || !st.is_external(inv_slot, i)) return false; // such as the loss
         if (st.slots[y_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32 ||
             st.slots[seed_slot].dtype != HE_DTYPE_F32 || st.slots[inv_slot].dtype != HE_DTYPE_F32 ||
             st.slots[idx[2]].dtype != HE_DTYPE_F32 || st.slots[idx[6]].dtype != HE_DTYPE_F32) return false;

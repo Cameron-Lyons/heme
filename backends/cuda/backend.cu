@@ -1407,14 +1407,8 @@ struct Cuda {
         HE_TRY(ensure_scratch_for(slots, count, has_typed));
 
         const bool allow_full_fusion = !pool_active && !has_typed;
-        const bool allow_typed_fusion = !pool_active && has_typed;
-        const bool allow_pool_fusion = pool_active && !has_typed;
-        const bool allow_pool_typed_fusion = pool_active && has_typed;
-        const bool eff_elide =
-            (allow_full_fusion || allow_typed_fusion || allow_pool_fusion || allow_pool_typed_fusion) &&
-            elide_dead;
 
-        ScheduleState state(slots, count, training, eff_elide, updates, changes, objective,
+        ScheduleState state(slots, count, training, elide_dead, updates, changes, objective,
                             blas, &lt, reduce_scratch, invalid, allow_full_fusion, pool_active);
 
         if (training && allow_full_fusion && math_mode == HE_MATH_PEDANTIC_F32) {
@@ -1466,15 +1460,15 @@ struct Cuda {
                 ++i;
                 continue;
             }
-            auto try_pooled_fuse = [&](auto &&fuse_fn) -> bool {
+            auto try_fuse = [&](auto &&fuse_fn) -> bool {
                 const uint64_t saved_i = i;
                 const size_t saved_tasks = state.tasks.size();
                 if (!fuse_fn(state, i)) return false;
-                bool safe = true;
+                bool safe = state.reads_ready(saved_tasks, saved_i);
                 for (size_t tk = saved_tasks; tk < state.tasks.size() && safe; ++tk) {
                     if (!state.pool_task_safe(state.tasks[tk])) safe = false;
                 }
-                for (size_t t1 = saved_tasks; t1 < state.tasks.size() && safe; ++t1) {
+                for (size_t t1 = saved_tasks; pool_active && t1 < state.tasks.size() && safe; ++t1) {
                     for (size_t t2 = t1 + 1; t2 < state.tasks.size() && safe; ++t2) {
                         for (uint64_t w : state.tasks[t1].writes) {
                             if (state.elided_slots[w]) continue;
@@ -1489,26 +1483,17 @@ struct Cuda {
                     }
                 }
                 if (safe) return true;
-                // Roll back unsafe pooled fusion (buffer overlap detected) and emit op unfused.
-                for (size_t tk = saved_tasks; tk < state.tasks.size(); ++tk) {
-                    for (uint64_t w : state.tasks[tk].writes) {
-                        state.elided_slots[w] = 0;
-                        state.checked[w] = 0;
-                    }
+                // Undo the fused step, such as a norm scaled by its own deviation, and emit the op alone.
+                // (The matmul matcher checks its reads itself: a matmul with elided transposes cannot run alone.)
+                for (uint64_t w = saved_i; w < i; ++w) {
+                    if (!state.elide_transpose[w] && !state.elide_op[w]) state.elided_slots[w] = 0;
+                    state.checked[w] = 0;
                 }
                 state.tasks.resize(saved_tasks);
                 i = saved_i;
                 return false;
             };
-            if (allow_full_fusion) {
-                if (try_fuse_next(state, i)) continue;
-            } else if (allow_typed_fusion) {
-                if (try_fuse_typed_next(state, i)) continue;
-            } else if (allow_pool_fusion) {
-                if (try_pooled_fuse(try_fuse_next)) continue;
-            } else if (allow_pool_typed_fusion) {
-                if (try_pooled_fuse(try_fuse_typed_next)) continue;
-            }
+            if (has_typed ? try_fuse(try_fuse_typed_next) : try_fuse(try_fuse_next)) continue;
 
             FusedTask task;
             const bool has_a = ScheduleState::has_a(s);
@@ -1531,7 +1516,7 @@ struct Cuda {
             ++i;
         }
 
-        if (!training && eff_elide) record_forward_mask(count, fwd_phase, state.elided_slots);
+        if (!training && elide_dead) record_forward_mask(count, fwd_phase, state.elided_slots);
 
         if (training) {
             for (size_t u = 0; u < changes; ++u) {

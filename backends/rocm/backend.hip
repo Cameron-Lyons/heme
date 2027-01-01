@@ -6050,8 +6050,10 @@ struct RocmScheduleState {
             return raw_uses[j] > 0 && j + 1 < count;
         };
 
+        // The pre-passes read some slots later than the graph does. Not with the pool, which may have
+        // given their memory away by then.
         // Pre-pass 1: forward positive(pre_relu), CSE duplicate exp(log_softmax), cancel double transposes.
-        {
+        if (!pool_active) {
             std::vector<uint64_t> relu_of(count, count);
             std::vector<uint64_t> exp_of(count, count);
             std::vector<uint64_t> alias_of(count, count);
@@ -6110,6 +6112,8 @@ struct RocmScheduleState {
                 ++use_count[c];
             }
         }
+
+        if (pool_active) return;
 
         // Pre-pass 2: elide 2D / batched-2D transposes consumed exclusively by compatible matmuls.
         for (uint64_t t = 0; t < count; ++t) {
@@ -6329,7 +6333,7 @@ struct RocmScheduleState {
                     !dead_after(ls_slot, exp_slot) || !can_elide_slot(exp_slot)) {
                     continue;
                 }
-                for (uint64_t b0 = next_op(hd_slot + 1); b0 < count; b0 = next_op(b0 + 1)) {
+                for (uint64_t b0 = next_any_op(hd_slot + 1); b0 < count; b0 = next_any_op(b0 + 1)) {
                     if (flash_bwd_match_idx[b0] >= 0) continue;
                     const auto &sp_b0 = slots[b0].spec;
                     if (sp_b0.op != HE_MATMUL || sp_b0.rows != Tq || sp_b0.cols != Tk ||
@@ -6499,11 +6503,19 @@ struct RocmScheduleState {
         }
     }
 
-    uint64_t next_op(uint64_t pos) const {
+    uint64_t next_any_op(uint64_t pos) const {
         while (pos < count && (slots[pos].spec.op == HE_LEAF || elide_transpose[pos] || elide_op[pos])) {
             ++pos;
         }
         return pos;
+    }
+
+    // The next op of a fused step. The head of a matched SwiGLU or attention step is never part of
+    // another step, because it reads elided slots.
+    uint64_t next_op(uint64_t pos) const {
+        pos = next_any_op(pos);
+        return pos < count && (swiglu_match_idx[pos] >= 0 || flash_match_idx[pos] >= 0 ||
+                               flash_bwd_match_idx[pos] >= 0) ? count : pos;
     }
 
     bool is_external(uint64_t slot, uint64_t match_start) const {
@@ -7524,7 +7536,7 @@ inline bool try_fuse_swiglu(RocmScheduleState &st, uint64_t &i) {
     if (!is_flat_op(s0, HE_SILU, s0.count)) return false;
     const uint64_t n = s0.count;
     const uint64_t n1 = st.next_op(i + 1);
-    if (n1 >= st.count || st.swiglu_match_idx[n1] >= 0) return false;
+    if (n1 >= st.count) return false;
     const auto &s1 = st.slots[n1].spec;
     if (!is_flat_op(s1, HE_MUL, n)) return false;
     uint64_t up_slot = 0;
@@ -7621,7 +7633,7 @@ inline bool try_fuse_relu_bwd(RocmScheduleState &st, uint64_t &i) {
     const uint64_t n = s0.count;
     if (!is_flat_op(s0, HE_POSITIVE, n)) return false;
     const uint64_t n1 = st.next_op(i + 1);
-    if (n1 >= st.count || st.swiglu_match_idx[n1] >= 0) return false;
+    if (n1 >= st.count) return false;
     const auto &s1 = st.slots[n1].spec;
     if (!is_flat_op(s1, HE_MUL, n)) return false;
     uint64_t dy_slot = 0;
@@ -7706,10 +7718,7 @@ inline bool try_fuse_flat_pair(RocmScheduleState &st, uint64_t &i) {
     if (!s0_un && !s0_bin) return false;
 
     const uint64_t n1 = st.next_op(i + 1);
-    if (n1 >= st.count || st.flash_match_idx[n1] >= 0 || st.flash_bwd_match_idx[n1] >= 0 ||
-        st.swiglu_match_idx[n1] >= 0 || !st.dead_after(i, n1)) {
-        return false;
-    }
+    if (n1 >= st.count || !st.dead_after(i, n1)) return false;
     const auto &s1 = st.slots[n1].spec;
     if (s1.count != n) return false;
 
@@ -10683,7 +10692,7 @@ struct Rocm {
         rocm_dev::RocmGemmEpilogue epi = rocm_dev::kRocmEpiNone;
 
         if (sm.cols > 0 && is_row_bcast_2d(s1, HE_ADD, sm.count / sm.cols, sm.cols) &&
-            state.eff_a[n1] == i && state.dead_after(i, n1)) {
+            state.eff_a[n1] == i && state.eff_b[n1] != i && state.dead_after(i, n1)) {
             bias_slot = state.eff_b[n1];
             end_slot = n1;
             epi = rocm_dev::kRocmEpiBias;
