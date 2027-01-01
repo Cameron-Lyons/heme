@@ -39,7 +39,8 @@ struct RefIpcRegistry {
     std::atomic<uint64_t> next_id{1};
 
     static RefIpcRegistry &instance() {
-        static RefIpcRegistry reg;
+        // Never destroyed: buffers may be freed after static destructors run.
+        static RefIpcRegistry &reg = *new RefIpcRegistry;
         return reg;
     }
 };

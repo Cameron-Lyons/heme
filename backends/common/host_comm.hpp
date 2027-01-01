@@ -457,7 +457,8 @@ struct HostCommRegistry {
     }
 
     static HostCommRegistry &instance() {
-        static HostCommRegistry reg;
+        // Never destroyed: communicators may be destroyed after static destructors run.
+        static HostCommRegistry &reg = *new HostCommRegistry;
         return reg;
     }
 };

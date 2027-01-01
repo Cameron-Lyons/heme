@@ -24,6 +24,35 @@ void close_f64(double got, double expected, double tol, bool exact) {
     assert(std::fabs(got - expected) < (exact ? tol : 1e-5 * std::fabs(expected)));
 }
 
+// Frees objects after the library's own static objects are destroyed, as cuda/bridge.c does.
+struct ExitGuard {
+    void *lib = nullptr;
+    const HemeApi *api = nullptr;
+    void *buf = nullptr;
+    void *comm = nullptr;
+    ~ExitGuard() {
+        if (comm) api->comm_destroy(comm);
+        if (buf) api->buf_free(buf);
+        close_lib(lib);
+    }
+} exit_guard;
+
+void leave_objects_open(const HemeApi *api, void *lib, bool host_comm) {
+    exit_guard.lib = lib;
+    exit_guard.api = api;
+    assert(api->buf_alloc(0, 4, HE_DTYPE_F32, &exit_guard.buf) == HE_OK);
+    uint8_t handle[HEME_IPC_HANDLE_SIZE]{};
+    size_t len = sizeof(handle);
+    assert(api->ipc_export_handle(exit_guard.buf, handle, &len) == HE_OK);
+    if (!host_comm) return;
+    void *ctx = nullptr;
+    len = sizeof(handle);
+    assert(api->open(0, 1, &ctx) == HE_OK);
+    assert(api->comm_unique_id(handle, &len) == HE_OK);
+    assert(api->comm_init_rank(ctx, 1, 0, handle, len, &exit_guard.comm) == HE_OK);
+    api->close(ctx);
+}
+
 void test_device_discovery_and_large_gemm(const HemeApi *api, bool exact_f64) {
     int32_t count = 0;
     assert(api->device_count(&count) == HE_OK && count >= 1);
@@ -733,7 +762,7 @@ int main(int argc, char **argv) {
     if (info.kind == HE_KIND_CPU || info.kind == HE_KIND_REFERENCE) dl_device_type = kDLCPU;
     if (info.kind == HE_KIND_METAL) dl_device_type = kDLMetal;
     test_trailing_abi_extensions(api, dl_device_type);
-    close_lib(lib);
+    leave_objects_open(api, lib, info.kind != HE_KIND_CUDA && info.kind != HE_KIND_ROCM);
     std::puts("Passed ABI v4 backend parity, GEMM, typed storage, custom op, collectives, exact dtypes, varlen attn, and trailing extension tests.");
     return 0;
 }

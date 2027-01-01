@@ -1450,7 +1450,8 @@ struct VkPersistentBufRegistry {
     std::atomic<uint64_t> next_ipc_id{1};
 
     static VkPersistentBufRegistry &get() {
-        static VkPersistentBufRegistry reg;
+        // Never destroyed: buffers may be freed after static destructors run.
+        static VkPersistentBufRegistry &reg = *new VkPersistentBufRegistry;
         return reg;
     }
 };

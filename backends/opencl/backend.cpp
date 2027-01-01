@@ -356,7 +356,8 @@ struct ClDeviceRegistry {
     std::atomic<uint64_t> next_va{0x400000000000ULL};
 
     static ClDeviceRegistry &get() {
-        static ClDeviceRegistry reg;
+        // Never destroyed: buffers may be freed after static destructors run.
+        static ClDeviceRegistry &reg = *new ClDeviceRegistry;
         return reg;
     }
 

@@ -88,6 +88,9 @@ releases may introduce breaking changes).
   without setting `HEME_C_LIB`.
 - CUDA computes `F64` and integer matmuls exactly. They went through a path that
   converted the inputs to `F16`, which lost precision and overflowed above 65504.
+- A program no longer crashes at exit when device buffers or communicators are
+  still open. The Metal, CPU, Vulkan, OpenCL, WebGPU and reference backends used
+  registries that had already been destroyed.
 
 ### Changed
 

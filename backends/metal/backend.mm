@@ -163,7 +163,8 @@ struct MetalDeviceBufRegistry {
     std::vector<MetalDeviceBuf *> entries;
 
     static MetalDeviceBufRegistry &instance() {
-        static MetalDeviceBufRegistry reg;
+        // Never destroyed, like the statics below: buffers may be freed after static destructors run.
+        static MetalDeviceBufRegistry &reg = *new MetalDeviceBufRegistry;
         return reg;
     }
 
@@ -7312,8 +7313,8 @@ struct Metal {
     // --- ABI v4.1 Persistent Device Buffers, Eager Dispatch, DLPack & Shared-Memory IPC ---
 
     static Metal *eager_runtime_for(int32_t dev) {
-        static std::mutex mu;
-        static std::unordered_map<int32_t, std::unique_ptr<Metal>> runtimes;
+        static std::mutex &mu = *new std::mutex;
+        static auto &runtimes = *new std::unordered_map<int32_t, std::unique_ptr<Metal>>;
         std::lock_guard<std::mutex> lk(mu);
         auto it = runtimes.find(dev);
         if (it != runtimes.end()) return it->second.get();
@@ -7325,7 +7326,7 @@ struct Metal {
     }
 
     static std::mutex &eager_exec_mutex() {
-        static std::mutex mu;
+        static std::mutex &mu = *new std::mutex;
         return mu;
     }
 

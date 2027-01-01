@@ -781,7 +781,8 @@ struct CpuIpcRegistry {
     std::atomic<uint64_t> next_id{1};
 
     static CpuIpcRegistry &instance() {
-        static CpuIpcRegistry reg;
+        // Never destroyed: buffers may be freed after static destructors run.
+        static CpuIpcRegistry &reg = *new CpuIpcRegistry;
         return reg;
     }
 };
@@ -797,7 +798,7 @@ struct CpuBufStorage {
     DLManagedTensor *dl_owner = nullptr;
     uint64_t ipc_id = 0;
     std::string shm_name;
-    bool shm_owner = false;
+    uint64_t shm_pid = 0; // the process that created shm_name
 
     ~CpuBufStorage() {
         if (ipc_id != 0) {
@@ -812,16 +813,14 @@ struct CpuBufStorage {
         if (kind == CpuBufKind::PosixShm) {
 #if defined(__unix__) || defined(__APPLE__)
             if (ptr && mapped_len > 0) munmap(ptr, mapped_len);
-            if (shm_owner && !shm_name.empty()) shm_unlink(shm_name.c_str());
 #endif
             ptr = nullptr;
             return;
         }
-        if (!shm_name.empty()) {
 #if defined(__unix__) || defined(__APPLE__)
-            if (shm_owner) shm_unlink(shm_name.c_str());
+        // A forked child must not remove the name its parent exported.
+        if (shm_pid == static_cast<uint64_t>(getpid())) shm_unlink(shm_name.c_str());
 #endif
-        }
         aligned_free_bytes(ptr);
         ptr = nullptr;
     }
@@ -1306,7 +1305,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
                         std::memcpy(mp, h->storage->ptr, len);
                         munmap(mp, len);
                         h->storage->shm_name = name_buf;
-                        h->storage->shm_owner = true;
+                        h->storage->shm_pid = pid_u64;
                     }
                 }
                 close(fd);
@@ -1374,7 +1373,6 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
                     st->mapped_len = static_cast<size_t>(bytes);
                     st->kind = CpuBufKind::PosixShm;
                     st->shm_name = name_buf;
-                    st->shm_owner = false;
                     auto *h = new (std::nothrow) CpuBufHandle{std::move(st)};
                     if (!h) return HE_ALLOC;
                     *buf_out = h;
