@@ -158,6 +158,8 @@ void test_gemm_register_blocked_and_math_modes(const HemeApi *vk, const HemeApi 
     struct Shape { uint64_t B, M, N, K; };
     const Shape shapes[] = {
         {1, 1, 1, 1},
+        {1, 1, 40, 70}, // at most 4 rows: summed over subgroups
+        {2, 4, 17, 33},
         {1, 17, 33, 19},
         {1, 65, 130, 67},
         {3, 70, 65, 35},
@@ -1207,6 +1209,29 @@ void test_vulkan_v41_features(const HemeApi *vk, const HemeApi *ref) {
         g.forward(10);
         g.check_slot(9, 1, 1e-4f);
         g.check_slot(8, R * C, 1e-4f);
+    }
+
+    // A matmul fused with its bias must not write over its inputs, which share memory with it in the pool.
+    {
+        DualCtx g(vk, ref, 7);
+        g.set_options(HemeSessionOptions{HE_MATH_PEDANTIC_F32, 1, HE_DTYPE_F32});
+        constexpr uint64_t R = 4, C = 462;
+        std::vector<float> x(R * C), w(C * C), b(C), two(1, 2.0f);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i * 7 % 9) - 4) * 0.25f;
+        for (size_t i = 0; i < w.size(); ++i) w[i] = float(int(i * 5 % 11) - 5) * 0.125f;
+        for (size_t i = 0; i < b.size(); ++i) b[i] = float(i % 13);
+        for (const auto *v : {&x, &two, &w, &b}) {
+            HemeSpec l{}; l.op = HE_LEAF; l.count = v->size();
+            g.append(l, v->data(), v->size());
+        }
+        HemeSpec mul{}; mul.op = HE_MUL; mul.a = 0; mul.b = 1; mul.count = R * C;
+        mul.rank = 1; mul.dims[0] = R * C; mul.left[0] = 1;
+        HemeSpec mm{}; mm.op = HE_MATMUL; mm.a = 4; mm.b = 2; mm.rows = R; mm.inner = mm.cols = C; mm.count = R * C;
+        HemeSpec add{}; add.op = HE_ADD; add.a = 5; add.b = 3; add.count = R * C;
+        add.rank = 2; add.dims[0] = R; add.dims[1] = C; add.left[0] = C; add.left[1] = add.right[1] = 1;
+        for (const auto &sp : {mul, mm, add}) g.append(sp);
+        g.forward(7);
+        g.check_slot(6, R * C, 1e-3f);
     }
 
     // 6. Segmented VkCmdCache replay around HE_CUSTOM (5 consecutive runs with mutated input!).

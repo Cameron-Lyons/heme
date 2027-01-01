@@ -6,27 +6,43 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufAF64 { double buf_a64[]; };
+layout(std430, set = 0, binding = 0) readonly buffer BufAF32 { float buf_a32[]; };
 layout(std430, set = 0, binding = 1) readonly buffer BufBF64 { double buf_b64[]; };
 layout(std430, set = 0, binding = 2) readonly buffer BufCF64 { double buf_c64[]; };
 layout(std430, set = 0, binding = 3) buffer BufOutF64 { double buf_o64[]; };
+layout(std430, set = 0, binding = 3) coherent buffer BufOutU { uint buf_out_u[]; };
 
 #include "common.glsl"
 
+bool isnan_d(double x) {
+    uvec2 u = unpackDouble2x32(x);
+    return (u.y & 0x7fffffffu) + (u.x != 0u ? 1u : 0u) > 0x7ff00000u;
+}
+
+double nan_d() { return packDouble2x32(uvec2(0u, 0x7ff80000u)); }
+double copysign_d(double x, double y) {
+    uvec2 u = unpackDouble2x32(x);
+    u.y = (u.y & 0x7fffffffu) | (unpackDouble2x32(y).y & 0x80000000u);
+    return packDouble2x32(u);
+}
+
+// Drivers that emulate F64 lose NaN in sqrt and division, and return numbers for negative roots.
 double apply_unary_d(uint op, double x) {
     switch (op) {
         case OP_COPY:
         case OP_GATHER:   return x;
         case OP_NEG:      return -x;
         case OP_SQUARE:   return x * x;
-        case OP_SQRT:     return sqrt(x);
+        case OP_SQRT:     return isnan_d(x) || x < 0.0lf ? nan_d() : sqrt(x);
         case OP_RELU:     return x < 0.0lf ? 0.0lf : x;
         case OP_POSITIVE: return x > 0.0lf ? 1.0lf : 0.0lf;
         case OP_ABS:      return abs(x);
-        case OP_SIGN:     return x > 0.0lf ? 1.0lf : (x < 0.0lf ? -1.0lf : 0.0lf);
-        case OP_RSQRT:    return 1.0lf / sqrt(x);
+        case OP_SIGN:     return x > 0.0lf ? 1.0lf : (x < 0.0lf ? -1.0lf : (isnan_d(x) ? x : 0.0lf));
+        case OP_RSQRT:    return isnan_d(x) || x < 0.0lf ? nan_d() : 1.0lf / sqrt(x);
         case OP_FLOOR:    return floor(x);
         case OP_CEIL:     return ceil(x);
-        case OP_ROUND:    return round(x);
+        case OP_ROUND: // ties away from 0
+            return isnan_d(x) ? x : copysign_d(abs(x - trunc(x)) >= 0.5lf ? abs(trunc(x)) + 1.0lf : trunc(x), x);
         default:          return double(apply_unary(op, float(x)));
     }
 }
@@ -36,9 +52,9 @@ double apply_binary_d(uint op, double x, double y) {
         case OP_ADD: return x + y;
         case OP_SUB: return x - y;
         case OP_MUL: return x * y;
-        case OP_DIV: return x / y;
-        case OP_MIN: return min(x, y);
-        case OP_MAX: return max(x, y);
+        case OP_DIV: return isnan_d(x) || isnan_d(y) ? nan_d() : x / y;
+        case OP_MIN: return isnan_d(x) ? x : (isnan_d(y) || y < x ? y : x);
+        case OP_MAX: return isnan_d(x) ? x : (isnan_d(y) || y > x ? y : x);
         case OP_EQ:  return x == y ? 1.0lf : 0.0lf;
         case OP_NE:  return x != y ? 1.0lf : 0.0lf;
         case OP_LT:  return x < y  ? 1.0lf : 0.0lf;
@@ -46,6 +62,79 @@ double apply_binary_d(uint op, double x, double y) {
         case OP_GT:  return x > y  ? 1.0lf : 0.0lf;
         case OP_GE:  return x >= y ? 1.0lf : 0.0lf;
         default:     return double(apply_binary(op, float(x), float(y)));
+    }
+}
+
+#define T double
+VkOpSpec ex; // the op being run
+
+double exact_load_a(uint i) { // reductions also read F32
+    return ex.a_dtype == DTYPE_F32 ? double(buf_a32[(ex.a_off.x >> 2u) + i]) : buf_a64[(ex.a_off.x >> 3u) + i];
+}
+double exact_load_b(uint i) { return buf_b64[(ex.b_off.x >> 3u) + i]; }
+double exact_load_c(uint i) { return buf_c64[(ex.c_off.x >> 3u) + i]; }
+void exact_store(uint i, double v) { buf_o64[(ex.out_off.x >> 3u) + i] = v; }
+void exact_store_index(uint i, uint j) { exact_store(i, double(j)); }
+double exact_add(double x, double y) { return x + y; }
+double exact_zero() { return 0.0lf; }
+double exact_one() { return 1.0lf; }
+double exact_fill() { return double(uintBitsToFloat(ex.flags.x)); }
+bool exact_index(uint i, uint limit, out uint j) {
+    double v = exact_load_b(i);
+    j = (v >= 0.0lf && v < double(limit)) ? uint(v) : 0u;
+    return v >= 0.0lf && v < double(limit) && double(j) == v;
+}
+// The lanes of a split slice multiply out of order. They keep a part of the exponent in acc_j, as a count
+// of 2^512, so that no part overflows or reaches 0 when the whole product does not.
+const double TWO_512 = 1.3407807929942597e154lf, TWO_M512 = 7.458340731200207e-155lf;
+void prod_scale(inout double x, inout uint e) {
+    if (abs(x) > 1.157920892373162e77lf) { x *= TWO_M512; e += 1u; } // 2^256
+    else if (x != 0.0lf && abs(x) < 8.636168555094445e-78lf) { x *= TWO_512; e -= 1u; } // 2^-256
+}
+double exact_prod(double acc, uint e) {
+    for (int n = clamp(int(e), -5, 5); n != 0; n -= sign(n)) acc *= n > 0 ? TWO_512 : TWO_M512;
+    return acc;
+}
+// Without an index, NaN wins. With one, it only wins in the first column.
+void exact_reduce_step(uint op, inout double acc, inout uint acc_j, double v, uint j) {
+    bool best = op == OP_REDUCE_MAX || op == OP_ARGMAX ? v > acc : v < acc;
+    if (op == OP_SUM || op == OP_MEAN) acc += v;
+    else if (op == OP_REDUCE_PROD) {
+        if ((ex.aux & 64u) != 0u) {
+            acc_j += j;
+            prod_scale(acc, acc_j);
+            prod_scale(v, acc_j);
+        }
+        acc *= v;
+    } else if (op == OP_ARGMAX || op == OP_ARGMIN
+                   ? best || (v == acc && j < acc_j) || (acc_j != 0u && isnan_d(acc) && !isnan_d(v))
+                   : !isnan_d(acc) && (best || isnan_d(v))) {
+        acc = v;
+        acc_j = j;
+    }
+}
+double exact_mean(double sum, uint n) { return sum / double(n); }
+#include "exact_ops.glsl"
+
+// SCATTER_ADD / INDEX_ADD: the lanes of a workgroup list their updates by target.
+const uint NONE = 0xffffffffu;
+shared uint s_head[256];
+shared uint s_next[256];
+
+// GLSL has no atomic add for doubles. This locks the element: its high word is NONE, which no number
+// and not the NaN of nan_d() has, until the new sum is there.
+void atomic_add_d(uint i, double v) {
+    for (bool done = false; !done;) {
+        uint hi = atomicExchange(buf_out_u[2u * i + 1u], NONE);
+        if (hi != NONE) {
+            memoryBarrierBuffer();
+            double sum = packDouble2x32(uvec2(buf_out_u[2u * i], hi)) + v;
+            uvec2 u = unpackDouble2x32(isnan_d(sum) ? nan_d() : sum);
+            buf_out_u[2u * i] = u.x;
+            memoryBarrierBuffer();
+            atomicExchange(buf_out_u[2u * i + 1u], u.y);
+            done = true;
+        }
     }
 }
 
@@ -59,6 +148,7 @@ void main() {
     uint oc = sp.c_off.x >> 3u;
     uint oo = sp.out_off.x >> 3u;
     uint mode = sp.aux & 15u;
+    bool split = (sp.aux & 64u) != 0u; // one workgroup per slice
     bool trans_a = (sp.aux & 16u) != 0u;
     bool trans_b = (sp.aux & 32u) != 0u;
 
@@ -86,29 +176,44 @@ void main() {
         }
         return;
     }
+    ex = sp;
     if (mode == 3u) {
-        // Row reductions: SUM, MEAN, REDUCE_MAX, REDUCE_MIN, REDUCE_PROD
-        uint cols = sp.cols.x;
-        uint inner = sp.inner.x;
-        for (uint row = gid; row < cnt; row += stride) {
-            uint start = row_start(row, cols, inner);
-            if (sp.op == OP_SUM || sp.op == OP_MEAN) {
-                double acc = 0.0lf;
-                for (uint j = 0u; j < cols; ++j) acc += buf_a64[oa + start + j * inner];
-                buf_o64[oo + row] = (sp.op == OP_MEAN) ? (acc / double(cols)) : acc;
-            } else if (sp.op == OP_REDUCE_PROD) {
-                double acc = 1.0lf;
-                for (uint j = 0u; j < cols; ++j) acc *= buf_a64[oa + start + j * inner];
-                buf_o64[oo + row] = acc;
-            } else {
-                bool is_max = (sp.op == OP_REDUCE_MAX);
-                double best = buf_a64[oa + start];
-                for (uint j = 1u; j < cols; ++j) {
-                    double v = buf_a64[oa + start + j * inner];
-                    if (is_max ? (v > best) : (v < best)) best = v;
+        for (uint i = split ? gl_WorkGroupID.x : gid; i < cnt; i += split ? gl_NumWorkGroups.x : stride) {
+            exact_reduce(sp, sp.op, i, split);
+        }
+        return;
+    }
+    if (mode == 5u) {
+        for (uint i = gid; i < cnt; i += stride) exact_op(sp, sp.op, i);
+        return;
+    }
+    if (mode == 7u && sp.op == OP_COPY) { // before the updates below
+        for (uint i = gid; i < cnt; i += stride) buf_o64[oo + i] = isnan_d(buf_a64[oa + i]) ? nan_d() : buf_a64[oa + i];
+        return;
+    }
+    if (mode == 7u) {
+        uint n = sp.rows.x * sp.cols.x * sp.inner.x, t = gl_LocalInvocationIndex;
+        for (uint first = gl_WorkGroupID.x * WG_SIZE; first < n; first += stride) {
+            uint to = NONE;
+            if (first + t >= n || !exact_target(sp, sp.op, first + t, to)) to = NONE;
+            if (to != NONE) s_best[t] = exact_load_c(first + t);
+            s_best_j[t] = to;
+            s_head[t] = NONE;
+            barrier();
+            if (to != NONE) s_next[t] = atomicExchange(s_head[to & 255u], t);
+            barrier();
+            if (to != NONE) {
+                uint l = s_head[to & 255u];
+                while (s_best_j[l] != to) l = s_next[l];
+                if (l == t) { // the first lane with this target adds for all of them
+                    double sum = s_best[t];
+                    for (l = s_next[t]; l != NONE; l = s_next[l]) {
+                        if (s_best_j[l] == to) sum += s_best[l];
+                    }
+                    atomic_add_d(oo + to, sum);
                 }
-                buf_o64[oo + row] = best;
             }
+            barrier();
         }
         return;
     }

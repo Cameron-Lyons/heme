@@ -68,7 +68,7 @@ constexpr size_t kVkMaxCmdCacheEntries = 32u;
 constexpr uint64_t kVkChunkElems = 1ULL << 28; // 256M elems per chunk (1 GiB F32)
 constexpr size_t kVkSlabBytes = 16u << 20;     // 16 MiB device slab for small/medium buffers
 constexpr size_t kVkSlabMaxAlloc = 2u << 20;   // Sub-allocate buffers <= 2 MiB from slabs
-constexpr size_t kVkReduceScratchBytes = 32u * 64u * sizeof(float); // 8 KiB split-reduce scratch
+constexpr size_t kVkReduceScratchBytes = 64u * 64u * sizeof(double); // 32 KiB split-reduce scratch
 
 // Fused shader sub-opcodes mirroring common.glsl.
 constexpr uint32_t kFusedLayerNormFwd = 1u;
@@ -378,14 +378,14 @@ struct VkScheduleState {
                 const uint64_t k_slot = slots[kt_slot].spec.a;
                 if (slots[kt_slot].dtype != slots[k_slot].dtype) continue;
 
-                const uint64_t n_sc = next_op(i + 1);
+                const uint64_t n_sc = next_any_op(i + 1);
                 if (n_sc >= count) continue;
                 const auto &sp_sc = slots[n_sc].spec;
                 if (!vk_is_right_scalar(sp_sc, HE_MUL, s_sc.count) || sp_sc.a != i) continue;
                 const uint64_t scale_slot = sp_sc.b;
                 if (!is_external(scale_slot, i) || scale_slot == kt_slot) continue;
 
-                uint64_t cur = next_op(n_sc + 1);
+                uint64_t cur = next_any_op(n_sc + 1);
                 if (cur >= count) continue;
                 bool has_mask = false;
                 uint64_t mask_slot = 0, masked_slot = 0, mask_rows = 1;
@@ -405,7 +405,7 @@ struct VkScheduleState {
                     has_mask = true;
                     mask_slot = sm.b;
                     masked_slot = cur;
-                    ls_slot = next_op(cur + 1);
+                    ls_slot = next_any_op(cur + 1);
                 }
                 if (ls_slot >= count) continue;
                 const auto &sp_ls = slots[ls_slot].spec;
@@ -413,8 +413,8 @@ struct VkScheduleState {
                     sp_ls.inner != 1 || sp_ls.cols != Tk || sp_ls.count != s_sc.count) {
                     continue;
                 }
-                const uint64_t exp_slot = next_op(ls_slot + 1);
-                const uint64_t hd_slot = exp_slot < count ? next_op(exp_slot + 1) : count;
+                const uint64_t exp_slot = next_any_op(ls_slot + 1);
+                const uint64_t hd_slot = exp_slot < count ? next_any_op(exp_slot + 1) : count;
                 if (hd_slot >= count) continue;
                 if (!vk_is_flat(slots[exp_slot].spec, HE_EXP, s_sc.count) ||
                     slots[exp_slot].spec.a != ls_slot) {
@@ -454,7 +454,7 @@ struct VkScheduleState {
                     uint32_t B_dim = 1, Hq_dim = static_cast<uint32_t>(batches);
                     uint32_t Hkv_dim = static_cast<uint32_t>(kv_batches);
 
-                    const uint64_t mg_slot = next_op(hd_slot + 1);
+                    const uint64_t mg_slot = next_any_op(hd_slot + 1);
                     if (mg_slot < count) {
                         uint64_t q0, q1, q2, q3, k0, k1, k2, k3, v0, v1, v2, v3, m0, m1, m2, m3;
                         if (vk_match_permute_0213(slots[q_slot].spec, q0, q1, q2, q3) &&
@@ -544,7 +544,7 @@ struct VkScheduleState {
                     dead_after(i, exp_slot) && dead_after(n_sc, exp_slot) &&
                     (!has_mask || dead_after(masked_slot, exp_slot)) &&
                     dead_after(ls_slot, exp_slot) && can_elide(exp_slot)) {
-                    for (uint64_t b0 = next_op(hd_slot + 1); b0 < count; b0 = next_op(b0 + 1)) {
+                    for (uint64_t b0 = next_any_op(hd_slot + 1); b0 < count; b0 = next_any_op(b0 + 1)) {
                         if (flash_bwd_match_idx[b0] >= 0) continue;
                         const auto &sp_b0 = slots[b0].spec;
                         if (sp_b0.op != HE_MATMUL || sp_b0.rows != Tq || sp_b0.cols != Tk ||
@@ -566,13 +566,13 @@ struct VkScheduleState {
                         // Skip optional transpose ops between backward matmuls (pt_slot, qt_slot).
                         auto next_non_trans = [&](uint64_t pos, uint64_t &skipped_t) -> uint64_t {
                             skipped_t = UINT64_MAX;
-                            uint64_t p = next_op(pos);
+                            uint64_t p = next_any_op(pos);
                             if (p < count) {
                                 uint64_t tb0 = 0, tr0 = 0, tc0 = 0;
                                 if (vk_match_transpose(slots[p].spec, tb0, tr0, tc0) &&
                                     use_count[p] == 1 && p + 1 < count) {
                                     skipped_t = p;
-                                    p = next_op(p + 1);
+                                    p = next_any_op(p + 1);
                                 }
                             }
                             return p;
@@ -582,12 +582,12 @@ struct VkScheduleState {
                         if (b[1] >= count) continue;
                         bool seq_ok = true;
                         for (unsigned k = 2; k <= 7; ++k) {
-                            b[k] = next_op(b[k - 1] + 1);
+                            b[k] = next_any_op(b[k - 1] + 1);
                             if (b[k] >= count) { seq_ok = false; break; }
                         }
                         if (!seq_ok) continue;
                         b[8] = next_non_trans(b[7] + 1, qt_slot);
-                        b[9] = b[8] < count ? next_op(b[8] + 1) : count;
+                        b[9] = b[8] < count ? next_any_op(b[8] + 1) : count;
                         if (b[9] >= count) continue;
                         (void)dummy_t;
 
@@ -752,9 +752,23 @@ struct VkScheduleState {
         }
     }
 
-    uint64_t next_op(uint64_t pos) const {
+    uint64_t next_any_op(uint64_t pos) const {
         while (pos < count && (slots[pos].spec.op == HE_LEAF || elide_op[pos])) ++pos;
         return pos;
+    }
+
+    bool is_f32_op(uint64_t j) const {
+        const auto &s = slots[j].spec;
+        return slots[j].dtype == HE_DTYPE_F32 &&
+               (!has_a_operand(s) || slots[s.a].dtype == HE_DTYPE_F32) &&
+               (!has_b_operand(s) || slots[s.b].dtype == HE_DTYPE_F32) &&
+               (!has_c_operand(s) || slots[s.c].dtype == HE_DTYPE_F32);
+    }
+
+    // The next op of a fusion chain. The fused shaders read and write only F32, so any other op ends it.
+    uint64_t next_op(uint64_t pos) const {
+        const uint64_t j = next_any_op(pos);
+        return (j < count && is_f32_op(j)) ? j : count;
     }
 
     bool is_external(uint64_t slot_id, uint64_t start) const {
@@ -2862,6 +2876,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         const bool use_storage16 =
             supports_16bit_storage && pipe_storage16 != VK_NULL_HANDLE &&
             is_dst_16 && !is_quant_dtype(src_dt) &&
+            !(src_dt == HE_DTYPE_F64 && is_int_dtype(dst_dt)) && // storage16.comp reads F64 as F32
             ((src.sub_off & 1u) == 0u) && ((dst.sub_off & 1u) == 0u);
         const VkPipeline cast_pipe = use_storage16 ? pipe_storage16 : pipe_v4_ops;
 
@@ -3106,6 +3121,137 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         return HE_INVALID;
     }
 
+    static uint64_t scalar_width(uint32_t dt) {
+        uint64_t bytes = 0;
+        (void)dtype_byte_size(dt, 1, bytes);
+        return bytes;
+    }
+    static bool is_64bit_int(uint32_t dt) { return dt == HE_DTYPE_I64 || dt == HE_DTYPE_U64; }
+    static bool is_index_op(uint64_t op) {
+        return op == HE_GATHER_AXIS || op == HE_INDEX_SELECT || op == HE_SCATTER_ADD || op == HE_INDEX_ADD;
+    }
+
+    // How encode_slot runs an op that has no shader for its types. Ops with operands that are not all
+    // F32 run exactly in v4_ops.comp, or on copies of the operands converted to F64 or F32.
+    struct TypedPlan {
+        bool all_f32 = false;
+        uint32_t mode = ~0u;        // in v4_ops.comp and f64_ops.comp, ~0 if they lack the op
+        bool exact = false;         // as integers in v4_ops.comp
+        bool is_unsigned = false;   // ... that are all unsigned
+        bool as_bits = false;       // ... which are the bits of floats that only move
+        bool move_then_cast = false;
+        uint32_t dt = HE_DTYPE_F32; // otherwise the type to convert to, F32 or F64
+        bool stage_a = false;
+        uint64_t scratch = 0;       // the most bytes it needs in one of f32_tmp[0..3]
+    };
+
+    TypedPlan plan_typed(const Slot *slots, uint64_t idx) const {
+        const auto &s = slots[idx].spec;
+        const bool has_a = has_a_operand(s), has_b = has_b_operand(s), has_c = has_c_operand(s);
+        const uint32_t a_dt = has_a ? slots[s.a].dtype : static_cast<uint32_t>(HE_DTYPE_F32);
+        const uint32_t b_dt = has_b ? slots[s.b].dtype : static_cast<uint32_t>(HE_DTYPE_F32);
+        const uint32_t c_dt = has_c ? slots[s.c].dtype : static_cast<uint32_t>(HE_DTYPE_F32);
+        const uint32_t o_dt = slots[idx].dtype;
+        TypedPlan p;
+        p.all_f32 = a_dt == HE_DTYPE_F32 && b_dt == HE_DTYPE_F32 && c_dt == HE_DTYPE_F32 && o_dt == HE_DTYPE_F32;
+        if (p.all_f32) return p;
+
+        const bool is_index = is_index_op(s.op);
+        const bool is_add = s.op == HE_SCATTER_ADD || s.op == HE_INDEX_ADD;
+        const bool moves = s.op == HE_GATHER || s.op == HE_SELECT || s.op == HE_SLICE ||
+                           s.op == HE_CONCAT || s.op == HE_PAD || s.op == HE_UNFOLD || (is_index && !is_add);
+        if (is_unary_op(s.op) || s.op == HE_GATHER) p.mode = 0u;
+        else if (is_binary_op(s.op)) p.mode = 1u;
+        else if (s.op == HE_SELECT) p.mode = 2u;
+        else if (is_reduce_op(s.op)) p.mode = 3u;
+        else if (moves || s.op == HE_FOLD || is_index) p.mode = 5u;
+        else if (s.op == HE_TOPK_INDICES) p.mode = 6u;
+
+        // Converting an index to F32 would round it. Elements then move in their own type.
+        const bool fine_index = is_index && (s.left[0] > (1u << 24) || b_dt == HE_DTYPE_F64);
+        p.move_then_cast = fine_index && !is_add && a_dt != o_dt;
+        const uint32_t m_dt = p.move_then_cast ? a_dt : o_dt;
+
+        // Which operands hold values: not the indices of an indexing op, the condition of a select,
+        // or the result of a comparison or arg reduction.
+        const bool is_cmp = s.op >= HE_EQ && s.op <= HE_GE;
+        const bool is_arg = s.op == HE_ARGMAX || s.op == HE_ARGMIN || s.op == HE_TOPK_INDICES;
+        auto any_value = [&](auto pred) {
+            return (!is_cmp && !is_arg && pred(m_dt)) || (has_a && s.op != HE_SELECT && pred(a_dt)) ||
+                   (has_b && !is_index && pred(b_dt)) || (has_c && pred(c_dt));
+        };
+
+        // Integers stay integers, and F64 values that only move are copied as 64-bit integers.
+        // F32 holds the 8- and 16-bit integers, and moves them faster.
+        const bool same_type = moves && !any_value([&](uint32_t dt) { return dt != m_dt; });
+        p.as_bits = same_type && is_float_dtype(m_dt) && (m_dt == HE_DTYPE_F64 || fine_index);
+        const bool narrow = same_type && p.mode == 5u && scalar_width(m_dt) < 4u && !fine_index &&
+                            !(s.op == HE_PAD && m_dt == HE_DTYPE_BOOL); // as an integer, a fill of 0.5 is 0
+        const bool all_int = !any_value([](uint32_t dt) { return is_float_dtype(dt); }) &&
+                             (!is_unary_op(s.op) || is_int_unary_op(s.op));
+        const bool f64_topk = p.mode == 6u && a_dt == HE_DTYPE_F64; // ranks the bits
+        p.exact = p.mode != ~0u && !narrow && (p.as_bits || all_int || f64_topk);
+        if (p.exact) {
+            p.is_unsigned = !any_value([](uint32_t dt) { return is_signed_int_dtype(dt); });
+            if (p.move_then_cast) p.scratch = (s.count * scalar_width(a_dt) + 3u) & ~uint64_t(3u);
+            if (is_add && !is_64bit_int(o_dt)) p.scratch = s.count * sizeof(int64_t);
+            return p;
+        }
+
+        // F64 arithmetic when `shaderFloat64` is supported. F32 cannot add up larger integers.
+        // Without it, F64 values can still move.
+        if (p.mode != ~0u && (supports_f64 || moves) && any_value([&](uint32_t dt) {
+                return dt == HE_DTYPE_F64 ||
+                       (supports_f64 && (fine_index || (is_add && !is_float_dtype(dt) && scalar_width(dt) >= 4u)));
+            })) {
+            p.dt = HE_DTYPE_F64;
+        }
+        p.stage_a = has_a && a_dt != p.dt && !(p.mode == 3u && a_dt == HE_DTYPE_F32); // f64_ops.comp reduces F32
+        auto need = [&](bool staged, uint64_t count) {
+            if (staged) p.scratch = std::max(p.scratch, count * scalar_width(p.dt));
+        };
+        need(p.stage_a, has_a ? slots[s.a].spec.count : 0u);
+        need(has_b && b_dt != p.dt, has_b ? slots[s.b].spec.count : 0u);
+        need(has_c && c_dt != p.dt, has_c ? slots[s.c].spec.count : 0u);
+        need(o_dt != p.dt, s.count);
+        return p;
+    }
+
+    // Exact reduction (mode 3) in v4_ops.comp or f64_ops.comp, where wide_dt is the type it computes in.
+    int encode_exact_reduce(VkRecordCtx &rc, VkPipeline pipe, const HemeSpec &s, VkOpSpec sp, uint32_t wide_dt,
+                            const VkBufRef &a, const VkBufRef &out) {
+        // Long slices get a whole workgroup each: one invocation would take too long and lose the device.
+        const bool split = s.cols > 16384u || (s.cols > 1024u && s.count < 1024u) || (s.cols >= 2048u && s.inner == 1u);
+        sp.aux |= split ? 64u : 0u;
+        sp.rows = vk_u64(1u);
+        sp.right[0] = vk_u64(s.cols);
+        // The partial results below have no room for an index, or for the exponent of an F64 product.
+        const bool one_pass = s.op == HE_ARGMAX || s.op == HE_ARGMIN || (s.op == HE_REDUCE_PROD && wide_dt == HE_DTYPE_F64);
+        if (one_pass || s.cols < 8192u || s.count > 64u) {
+            return record_std_dispatch(rc, pipe, a, a, a, out, sp,
+                                       split ? groups_rows(s.count) : groups_1d(s.count), 1u, 1u, 0x1u, 0x8u);
+        }
+        // A few very long slices: one workgroup for each part of a slice, then reduce the parts.
+        const uint64_t parts = std::min<uint64_t>(64u, s.cols / 2048u);
+        const VkBufRef scratch = make_raw_ref(reduce_scratch_buf, 0u, s.count * parts * sizeof(double));
+        VkOpSpec sp1 = sp;
+        if (s.op == HE_MEAN) {
+            if (sp.op == kOpExactInt) sp1.flags = vk_u64(HE_SUM);
+            else sp1.op = HE_SUM;
+        }
+        sp1.count = vk_u64(s.count * parts);
+        sp1.rows = vk_u64(parts);
+        sp1.out_dtype = wide_dt;
+        sp1.out_off = vk_u64(0u);
+        HE_TRY(record_std_dispatch(rc, pipe, a, a, a, scratch, sp1, groups_rows(s.count * parts), 1u, 1u, 0x1u, 0x8u));
+        sp.aux &= ~64u;
+        sp.cols = vk_u64(parts);
+        sp.inner = vk_u64(1u);
+        sp.a_dtype = wide_dt;
+        sp.a_off = vk_u64(0u);
+        return record_std_dispatch(rc, pipe, scratch, scratch, scratch, out, sp, 1u, 1u, 1u, 0x1u, 0x8u);
+    }
+
     // Encode any ABI v4 typed slot (including HE_CAST, HE_QMATMUL, HE_CONV3D, HE_GROUPED_GEMM,
     // HE_PAGED_ATTN, native-typed HE_MATMUL, and low-precision general ops via F32 staging).
     int encode_slot(VkRecordCtx &rc, const Slot *slots, uint64_t idx,
@@ -3161,14 +3307,32 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
                 return record_std_dispatch(rc, pipe_v4_ops, ra, rb, rcr, rout, sp,
                                            groups_1d(s.count), 1u, 1u, 0x3u, 0x8u);
             }
-            if (a_dt == HE_DTYPE_F64 && b_dt == HE_DTYPE_F64 && o_dt == HE_DTYPE_F64 &&
-                supports_f64 && pipe_f64_ops != VK_NULL_HANDLE) {
-                VkOpSpec sp{};
-                pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
-                          ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
-                sp.aux = 4u | (trans_a ? 16u : 0u) | (trans_b ? 32u : 0u);
-                return record_std_dispatch(rc, pipe_f64_ops, ra, rb, rcr, rout, sp,
-                                           groups_1d(s.count), 1u, 1u, 0x3u, 0x8u);
+            if (a_dt == HE_DTYPE_F64 || b_dt == HE_DTYPE_F64 || o_dt == HE_DTYPE_F64) {
+                // pipe_f64_ops needs every operand in F64, and no matmul shader reads F64 without it.
+                const uint32_t dt = supports_f64 ? HE_DTYPE_F64 : HE_DTYPE_F32;
+                const uint64_t width = supports_f64 ? sizeof(double) : sizeof(float);
+                VkBufRef ta = ra, tb = rb, tout = rout;
+                if (a_dt != dt) {
+                    ta = make_tmp_ref(0, slots[a_slot].spec.count * width);
+                    HE_TRY(encode_cast(rc, a_dt, dt, slots[a_slot].spec.count, ra, ta));
+                }
+                if (b_dt != dt) {
+                    tb = make_tmp_ref(1, slots[b_slot].spec.count * width);
+                    HE_TRY(encode_cast(rc, b_dt, dt, slots[b_slot].spec.count, rb, tb));
+                }
+                if (o_dt != dt) tout = make_tmp_ref(3, s.count * width);
+                if (supports_f64) {
+                    VkOpSpec sp{};
+                    pack_spec(s, math_mode, dt, dt, dt, dt,
+                              ta.sub_off, tb.sub_off, ta.sub_off, tout.sub_off, sp);
+                    sp.aux = 4u | (trans_a ? 16u : 0u) | (trans_b ? 32u : 0u);
+                    HE_TRY(record_std_dispatch(rc, pipe_f64_ops, ta, tb, ta, tout, sp,
+                                               groups_1d(s.count), 1u, 1u, 0x3u, 0x8u));
+                } else {
+                    HE_TRY(dispatch_gemm_core(rc, s, dt, dt, dt, dt, ta, tb, ta, tout,
+                                              trans_a, trans_b, false, 0u));
+                }
+                return o_dt == dt ? HE_OK : encode_cast(rc, dt, o_dt, s.count, tout, rout);
             }
             return dispatch_gemm_core(rc, s, a_dt, b_dt, c_dt, o_dt,
                                       ra, rb, rcr, rout, trans_a, trans_b, false, 0u);
@@ -3226,80 +3390,101 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
                                        clamp_x(s.dims[1]), clamp_y(s.dims[0]), 1u, rmask, 0x8u);
         }
 
-        const bool all_f32 =
-            o_dt == HE_DTYPE_F32 &&
-            (!has_a || a_dt == HE_DTYPE_F32) &&
-            (!has_b || b_dt == HE_DTYPE_F32) &&
-            (!has_c || c_dt == HE_DTYPE_F32);
-        if (all_f32) {
-            return encode_op_f32(rc, s, ra, rb, rcr, rout);
-        }
-
-        // Native exact integer arithmetic path (I8/U8/I16/U16/I32/U32/I64/U64/BOOL, zero f32 truncation!).
-        const bool any_float = is_float_dtype(o_dt) ||
-                               (has_a && is_float_dtype(a_dt)) ||
-                               (has_b && is_float_dtype(b_dt)) ||
-                               (has_c && is_float_dtype(c_dt));
-        if (!any_float && (is_unary_op(s.op) || s.op == HE_GATHER || is_binary_op(s.op) ||
-                           s.op == HE_SELECT || is_reduce_op(s.op))) {
-            const bool any_signed = is_signed_int_dtype(o_dt) ||
-                                    (has_a && is_signed_int_dtype(a_dt)) ||
-                                    (has_b && is_signed_int_dtype(b_dt)) ||
-                                    (has_c && is_signed_int_dtype(c_dt));
-            const uint32_t mode = (is_unary_op(s.op) || s.op == HE_GATHER) ? 0u
-                                  : (is_binary_op(s.op) ? 1u : (s.op == HE_SELECT ? 2u : 3u));
+        const TypedPlan plan = plan_typed(slots, idx);
+        if (plan.all_f32) return encode_op_f32(rc, s, ra, rb, rcr, rout);
+        const uint32_t mode = plan.mode;
+        const bool is_add = s.op == HE_SCATTER_ADD || s.op == HE_INDEX_ADD;
+        const uint64_t work = mode == 6u ? s.rows * s.inner : s.count;
+        const uint64_t add_work = s.rows * s.cols * s.inner;
+        if (plan.exact) {
+            const uint32_t m_dt = plan.move_then_cast ? a_dt : o_dt;
+            const VkBufRef out = plan.move_then_cast || (is_add && !is_64bit_int(o_dt)) ? make_tmp_ref(3, plan.scratch) : rout;
+            auto int_dt = [&](uint32_t dt, bool value) {
+                if (!plan.as_bits || !value) return dt;
+                return static_cast<uint32_t>(dt == HE_DTYPE_F64 ? HE_DTYPE_I64 : dt == HE_DTYPE_F32 ? HE_DTYPE_I32
+                                           : scalar_width(dt) == 2u ? HE_DTYPE_I16 : HE_DTYPE_I8);
+            };
             VkOpSpec sp{};
-            pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
-                      ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
+            pack_spec(s, math_mode, int_dt(a_dt, s.op != HE_SELECT), int_dt(b_dt, !is_index_op(s.op)),
+                      int_dt(c_dt, true), int_dt(m_dt, true),
+                      ra.sub_off, rb.sub_off, rcr.sub_off, out.sub_off, sp);
             sp.op = kOpExactInt;
-            sp.aux = mode | (!any_signed ? 256u : 0u);
+            sp.aux = mode | (plan.is_unsigned ? 256u : 0u);
             sp.flags = vk_u64(s.op);
-            return record_std_dispatch(rc, pipe_v4_ops, ra, rb, rcr, rout, sp,
-                                       groups_1d(s.count), 1u, 1u, rmask, 0x8u);
+            if (s.op == HE_PAD) { // the constant, as the stored type
+                const float fill = bits_to_float(static_cast<uint32_t>(s.flags));
+                uint64_t raw = 0;
+                const uint32_t wide_dt = plan.is_unsigned ? HE_DTYPE_U64 : HE_DTYPE_I64;
+                store_f32_as_scalar(&raw, plan.as_bits ? o_dt : wide_dt, 0, fill);
+                sp.right[0] = vk_u64(raw);
+            }
+            if (mode == 3u) {
+                return encode_exact_reduce(rc, pipe_v4_ops, s, sp, plan.is_unsigned ? HE_DTYPE_U64 : HE_DTYPE_I64, ra, rout);
+            }
+            uint32_t groups = groups_1d(work);
+            if (mode == 6u) {
+                sp.right[0] = vk_u64(s.flags);
+                if (s.cols > 256u) { // one workgroup for each slice, as in encode_exact_reduce
+                    sp.aux |= 64u;
+                    groups = groups_rows(work);
+                }
+            }
+            if (is_add) { // add into a 64-bit copy of a
+                const uint32_t sum_dt = is_64bit_int(o_dt) ? o_dt : static_cast<uint32_t>(HE_DTYPE_I64);
+                HE_TRY(encode_cast(rc, a_dt, sum_dt, s.count, ra, out));
+                sp.aux = 7u;
+                HE_TRY(record_std_dispatch(rc, pipe_v4_ops, ra, rb, rcr, out, sp, groups_1d(add_work), 1u, 1u, 0xeu, 0x8u));
+                return sum_dt == o_dt ? static_cast<int>(HE_OK) : encode_cast(rc, sum_dt, o_dt, s.count, out, rout);
+            }
+            HE_TRY(record_std_dispatch(rc, pipe_v4_ops, ra, rb, rcr, out, sp, groups, 1u, 1u, rmask, 0x8u));
+            return plan.move_then_cast ? encode_cast(rc, a_dt, o_dt, s.count, out, rout) : static_cast<int>(HE_OK);
         }
 
-        // Native GPU IEEE-754 F64 path when `shaderFloat64` is supported.
-        const bool all_f64 =
-            o_dt == HE_DTYPE_F64 &&
-            (!has_a || a_dt == HE_DTYPE_F64) &&
-            (!has_b || b_dt == HE_DTYPE_F64) &&
-            (!has_c || c_dt == HE_DTYPE_F64);
-        if (all_f64 && supports_f64 && pipe_f64_ops != VK_NULL_HANDLE &&
-            (is_unary_op(s.op) || s.op == HE_GATHER || is_binary_op(s.op) ||
-             s.op == HE_SELECT || s.op == HE_SUM || s.op == HE_MEAN ||
-             s.op == HE_REDUCE_MAX || s.op == HE_REDUCE_MIN || s.op == HE_REDUCE_PROD)) {
-            const uint32_t mode = (is_unary_op(s.op) || s.op == HE_GATHER) ? 0u
-                                  : (is_binary_op(s.op) ? 1u : (s.op == HE_SELECT ? 2u : 3u));
-            VkOpSpec sp{};
-            pack_spec(s, math_mode, a_dt, b_dt, c_dt, o_dt,
-                      ra.sub_off, rb.sub_off, rcr.sub_off, rout.sub_off, sp);
-            sp.aux = mode;
-            return record_std_dispatch(rc, pipe_f64_ops, ra, rb, rcr, rout, sp,
-                                       groups_1d(s.count), 1u, 1u, rmask, 0x8u);
-        }
-
-        // Native low-precision general op path: stage operands through reusable f32_tmp[0..3].
+        // Stage operands of any other type through reusable f32_tmp[0..3].
+        const uint32_t dt = plan.dt;
         VkBufRef ta = ra, tb = rb, tc = rcr, tout = rout;
-        if (has_a && a_dt != HE_DTYPE_F32) {
-            ta = make_tmp_ref(0, slots[a_slot].spec.count * sizeof(float));
-            HE_TRY(encode_cast(rc, a_dt, HE_DTYPE_F32, slots[a_slot].spec.count, ra, ta));
+        auto stage = [&](bool needed, int tmp, uint64_t slot, const VkBufRef &src, VkBufRef &ref) {
+            if (!needed) return static_cast<int>(HE_OK);
+            ref = make_tmp_ref(tmp, slots[slot].spec.count * scalar_width(dt));
+            return encode_cast(rc, slots[slot].dtype, dt, slots[slot].spec.count, src, ref);
+        };
+        HE_TRY(stage(plan.stage_a, 0, a_slot, ra, ta));
+        HE_TRY(stage(has_b && b_dt != dt, 1, b_slot, rb, tb));
+        HE_TRY(stage(has_c && c_dt != dt, 2, s.c, rcr, tc));
+        if (o_dt != dt) tout = make_tmp_ref(3, s.count * scalar_width(dt));
+        if (dt == HE_DTYPE_F64) {
+            VkOpSpec sp{};
+            const VkPipeline pipe = supports_f64 ? pipe_f64_ops : pipe_v4_ops;
+            const uint32_t v_dt = supports_f64 ? dt : static_cast<uint32_t>(HE_DTYPE_I64); // moves the bits
+            pack_spec(s, math_mode, supports_f64 && !plan.stage_a ? a_dt : s.op == HE_SELECT ? dt : v_dt,
+                      is_index_op(s.op) ? dt : v_dt, v_dt, v_dt,
+                      ta.sub_off, tb.sub_off, tc.sub_off, tout.sub_off, sp);
+            sp.aux = mode;
+            if (!supports_f64) {
+                sp.op = kOpExactInt;
+                sp.flags = vk_u64(s.op);
+                uint64_t raw = 0;
+                store_f32_as_scalar(&raw, dt, 0, bits_to_float(static_cast<uint32_t>(s.flags)));
+                if (s.op == HE_PAD) sp.right[0] = vk_u64(raw);
+            }
+            if (is_add) { // start from a copy of a
+                sp.op = HE_COPY;
+                sp.aux = 7u;
+            }
+            if (mode == 3u) {
+                HE_TRY(encode_exact_reduce(rc, pipe_f64_ops, s, sp, dt, ta, tout));
+            } else {
+                HE_TRY(record_std_dispatch(rc, pipe, ta, has_b ? tb : ta, has_c ? tc : ta, tout, sp,
+                                           groups_1d(work), 1u, 1u, rmask, 0x8u));
+            }
+            if (is_add) {
+                sp.op = static_cast<uint32_t>(s.op);
+                HE_TRY(record_std_dispatch(rc, pipe_f64_ops, ta, tb, tc, tout, sp, groups_1d(add_work), 1u, 1u, 0xeu, 0x8u));
+            }
+        } else {
+            HE_TRY(encode_op_f32(rc, s, ta, tb, tc, tout));
         }
-        if (has_b && b_dt != HE_DTYPE_F32) {
-            tb = make_tmp_ref(1, slots[b_slot].spec.count * sizeof(float));
-            HE_TRY(encode_cast(rc, b_dt, HE_DTYPE_F32, slots[b_slot].spec.count, rb, tb));
-        }
-        if (has_c && c_dt != HE_DTYPE_F32) {
-            tc = make_tmp_ref(2, slots[s.c].spec.count * sizeof(float));
-            HE_TRY(encode_cast(rc, c_dt, HE_DTYPE_F32, slots[s.c].spec.count, rcr, tc));
-        }
-        if (o_dt != HE_DTYPE_F32) {
-            tout = make_tmp_ref(3, s.count * sizeof(float));
-        }
-        HE_TRY(encode_op_f32(rc, s, ta, tb, tc, tout));
-        if (o_dt != HE_DTYPE_F32) {
-            HE_TRY(encode_cast(rc, HE_DTYPE_F32, o_dt, s.count, tout, rout));
-        }
-        return HE_OK;
+        return o_dt == dt ? static_cast<int>(HE_OK) : encode_cast(rc, dt, o_dt, s.count, tout, rout);
     }
 
     // Execute a host-registered custom op callback (synchronizing GPU & staging non-mapped buffers).
@@ -3630,6 +3815,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
 
         const uint64_t a_slot = st.eff_a[i];
         const uint64_t b_slot = st.eff_b[i];
+        if (st.slots[a_slot].dtype == HE_DTYPE_F64 || st.slots[b_slot].dtype == HE_DTYPE_F64) return false;
         VkBufRef ra{}, rb{}, rcr{}, rout{};
         if (!resolve_slot(st.slots[a_slot], ra) ||
             !resolve_slot(st.slots[b_slot], rb) ||
@@ -3638,6 +3824,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         }
         rcr = ra;
         if (has_bias && !resolve_slot(st.slots[bias_slot], rcr)) return false;
+        if (!st.pool_fusion_safe({a_slot, b_slot, has_bias ? bias_slot : a_slot}, {cur_out})) return false;
 
         st.elided_slots[i] = 1;
         if (has_bias && bias_op != cur_out) st.elided_slots[bias_op] = 1;
@@ -5606,15 +5793,16 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
             if (slots[j].dtype != HE_DTYPE_F32) has_typed_out = true;
             const auto &s = slots[j].spec;
             if (s.op == HE_CUSTOM) has_custom_out = true;
-            if (has_typed_out && s.op != HE_LEAF && s.op < HE_CAST &&
-                s.op != HE_COPY && s.op != HE_MATMUL) {
-                if (s.count > max_tmp) max_tmp = static_cast<size_t>(s.count);
-                if (has_a_operand(s) && slots[s.a].spec.count > max_tmp)
-                    max_tmp = static_cast<size_t>(slots[s.a].spec.count);
-                if (has_b_operand(s) && slots[s.b].spec.count > max_tmp)
-                    max_tmp = static_cast<size_t>(slots[s.b].spec.count);
-                if (has_c_operand(s) && slots[s.c].spec.count > max_tmp)
-                    max_tmp = static_cast<size_t>(slots[s.c].spec.count);
+            if (!has_typed_out || s.op == HE_LEAF || s.op >= HE_CAST || s.op == HE_COPY) continue;
+            if (s.op != HE_MATMUL) {
+                max_tmp = std::max(max_tmp, static_cast<size_t>(plan_typed(slots, j).scratch / sizeof(float)));
+                continue;
+            }
+            const int f64s = (slots[j].dtype == HE_DTYPE_F64) + (slots[s.a].dtype == HE_DTYPE_F64) +
+                             (slots[s.b].dtype == HE_DTYPE_F64);
+            if (f64s != 0 && (f64s != 3 || !supports_f64)) { // the shaders read the other types directly
+                const uint64_t most = std::max({s.count, slots[s.a].spec.count, slots[s.b].spec.count});
+                max_tmp = std::max(max_tmp, static_cast<size_t>(most) * (supports_f64 ? 2u : 1u));
             }
         }
         if (max_tmp > 0) HE_TRY(ensure_f32_tmp(max_tmp));
@@ -5722,7 +5910,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
                 HE_TRY(finish_and_submit_ctx(rc));
                 HE_TRY(sync());
                 HE_TRY(execute_custom_op(slots, i));
-                HE_TRY(begin_transient_ctx(rc, static_cast<size_t>(count - i) * 5u + changes + 16u,
+                HE_TRY(begin_transient_ctx(rc, static_cast<size_t>(count - i) * 6u + changes + 16u,
                                            static_cast<size_t>(count - i) * 16u + 256u));
                 ++i;
                 continue;
@@ -5739,9 +5927,11 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
             const bool slot_is_f32 = (slots[i].dtype == HE_DTYPE_F32);
             if (allow_full_fusion && slot_is_f32) {
                 int ferr = HE_OK;
-                if (try_fuse_mlp2_train(rc, st, i, ferr) ||
-                    try_fuse_conv2d_implicit(rc, st, i, ferr) ||
+                const bool f32_in = st.is_f32_op(i);
+                if ((f32_in && (try_fuse_mlp2_train(rc, st, i, ferr) ||
+                                try_fuse_conv2d_implicit(rc, st, i, ferr))) ||
                     try_fuse_gemm_epilogue(rc, st, i, ferr) ||
+                    (f32_in && (
                     (!pool_active && try_fuse_residual_layernorm(rc, st, i, ferr)) ||
                     (!pool_active && try_fuse_residual_rmsnorm(rc, st, i, ferr)) ||
                     (!pool_active && try_fuse_layernorm_fwd(rc, st, i, ferr)) ||
@@ -5763,7 +5953,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
                     (!pool_active && try_fuse_rmsprop_step(rc, st, i, ferr)) ||
                     (!pool_active && try_fuse_adagrad_step(rc, st, i, ferr)) ||
                     (!pool_active && try_fuse_sgd_multi(rc, st, i, ferr)) ||
-                    try_fuse_flat_pair(rc, st, i, ferr)) {
+                    try_fuse_flat_pair(rc, st, i, ferr)))) {
                     HE_TRY(ferr);
                     continue;
                 }
@@ -5832,7 +6022,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         bool has_typed = false, has_custom = false;
         HE_TRY(prepare_scratch_for(slots, count, has_typed, has_custom));
 
-        const size_t max_dispatches = static_cast<size_t>(count) * 5u + changes + 16u;
+        const size_t max_dispatches = static_cast<size_t>(count) * 6u + changes + 16u;
         const size_t max_opt_scalars = static_cast<size_t>(count) * 16u + 256u;
 
         // Replay already-cached segmented entry for schedules containing device-mapped HE_CUSTOM!

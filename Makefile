@@ -138,6 +138,7 @@ CUDA_HEADERS := \
 
 VULKAN_SHADERS := \
 	$(VULKAN_BACKEND)/shaders/common.glsl \
+	$(VULKAN_BACKEND)/shaders/exact_ops.glsl \
 	$(VULKAN_BACKEND)/shaders/elementwise.comp \
 	$(VULKAN_BACKEND)/shaders/structural.comp \
 	$(VULKAN_BACKEND)/shaders/reduce.comp \
@@ -340,8 +341,9 @@ test-metal: metal build/abi-v4-test build/ipc-process-test
 test-rocm: rocm
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_rocm.so
 
-test-vulkan: vulkan build/libheme_reference.so build/vulkan-v4-test
+test-vulkan: vulkan build/libheme_reference.so build/vulkan-v4-test build/abi-v4-test
 	./build/vulkan-v4-test ./build/libheme_vulkan.so ./build/libheme_reference.so
+	./build/abi-v4-test ./build/libheme_vulkan.so
 	blood run $(BLOOD_FLAGS) demo.parity.main -- ./build/libheme_vulkan.so
 
 # --- Quality, budget, sanitizer, and multi-arch CUDA checks ---

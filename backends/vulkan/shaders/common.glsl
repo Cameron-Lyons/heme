@@ -4,6 +4,12 @@
 
 const uint WG_SIZE = 256u;
 
+// Real subgroup size and position in the workgroup, for shaders that reduce over 32 lanes.
+// gl_SubgroupSize is only what the device reports: Intel says 32 and may run 16. How
+// gl_LocalInvocationID is split into subgroups is up to the driver.
+#define HEME_SG_SIZE (WG_SIZE / gl_NumSubgroups)
+#define HEME_SG_TID (gl_SubgroupID * HEME_SG_SIZE + gl_SubgroupInvocationID)
+
 // Opcodes mirroring HemeOp in cuda/api.h.
 const uint OP_COPY          = 1u;
 const uint OP_GATHER        = 2u;
@@ -439,6 +445,15 @@ float nf4_dequant_nibble(uint q) {
     }
 }
 
+float u64_to_f32(uvec2 v) {
+    if (v.y == 0u) return float(v.x);
+    // Keeps the top 32 bits, with the lowest one set if any bit below them is, so it rounds once.
+    uint s = uint(findMSB(v.y)) + 1u;
+    uint top = u64_shr(v, s).x;
+    if ((v.x << (32u - s)) != 0u) top |= 1u;
+    return float(top) * uintBitsToFloat((127u + s) << 23u);
+}
+
 float i64_to_f32(uvec2 v) {
     bool neg = (v.y & 0x80000000u) != 0u;
     uvec2 mag = v;
@@ -447,7 +462,7 @@ float i64_to_f32(uvec2 v) {
         uint hi = (~v.y) + ((lo == 0u) ? 1u : 0u);
         mag = uvec2(lo, hi);
     }
-    float res = float(mag.y) * 4294967296.0 + float(mag.x);
+    float res = u64_to_f32(mag);
     return neg ? -res : res;
 }
 
@@ -492,7 +507,16 @@ float f64_bits_to_f32(uvec2 bits) {
     if (exp64 == 0u) return uintBitsToFloat(sign);
     int exp32 = int(exp64) - 1023 + 127;
     if (exp32 >= 255) return uintBitsToFloat(sign | 0x7f800000u);
-    if (exp32 <= 0) return uintBitsToFloat(sign);
+    if (exp32 <= 0) { // subnormal: fewer bits
+        uint shift = uint(1 - exp32);
+        if (shift > 24u) return uintBitsToFloat(sign);
+        uint sig = 0x00800000u | (m_hi << 3u) | (m_lo >> 29u);
+        uint mant = sig >> shift;
+        uint half_ulp = 1u << shift;
+        uint lost = ((sig & (half_ulp - 1u)) << 1u) | uint((m_lo & 0x1fffffffu) != 0u); // in half bits of sig
+        if (lost > half_ulp || (lost == half_ulp && (mant & 1u) != 0u)) ++mant;
+        return uintBitsToFloat(sign | mant);
+    }
     uint mant23 = (m_hi << 3u) | (m_lo >> 29u);
     uint rem = m_lo & 0x1fffffffu;
     if (rem > 0x10000000u || (rem == 0x10000000u && (mant23 & 1u) != 0u)) {
@@ -528,10 +552,6 @@ uvec2 f32_to_f64_bits(float x) {
     return uvec2(mant << 29u, sign | (exp64 << 20u) | (mant >> 3u));
 }
 
-float u64_to_f32(uvec2 v) {
-    return float(v.y) * 4294967296.0 + float(v.x);
-}
-
 uvec2 f32_to_u64(float x) {
     if (!heme_isfinite(x) || x <= 0.0) return uvec2(0u, 0u);
     float hi_f = floor(x * 2.3283064365386963e-10);
@@ -544,6 +564,48 @@ uvec2 i64_neg(uvec2 v) {
     uint lo = (~v.x) + 1u;
     uint hi = (~v.y) + ((lo == 0u) ? 1u : 0u);
     return uvec2(lo, hi);
+}
+
+uvec2 u64_shl(uvec2 a, uint s) {
+    if (s == 0u) return a;
+    if (s < 32u) return uvec2(a.x << s, (a.y << s) | (a.x >> (32u - s)));
+    return uvec2(0u, a.x << (s - 32u));
+}
+
+// 64-bit integer to the bits of the nearest F64.
+uvec2 int64_to_f64_bits(uvec2 v, bool is_unsigned) {
+    if (v.x == 0u && v.y == 0u) return uvec2(0u, 0u);
+    uint sign = is_unsigned ? 0u : (v.y & 0x80000000u);
+    if (sign != 0u) v = i64_neg(v);
+    uint msb = v.y != 0u ? 32u + uint(findMSB(v.y)) : uint(findMSB(v.x));
+    uvec2 m;
+    if (msb <= 52u) {
+        m = u64_shl(v, 52u - msb);
+    } else {
+        uint s = msb - 52u; // 1..11, so the lost bits are all in v.x
+        m = u64_shr(v, s);
+        uint lost = v.x & ((1u << s) - 1u);
+        uint half_ulp = 1u << (s - 1u);
+        if (lost > half_ulp || (lost == half_ulp && (m.x & 1u) != 0u)) m = u64_add(m, uvec2(1u, 0u));
+    }
+    // Adding the exponent lets a mantissa that rounded up to 2^53 carry into it.
+    return uvec2(m.x, sign | (m.y + ((msb + 1022u) << 20u)));
+}
+
+// F64 bits to a 64-bit integer, rounding toward zero. Out of range gives the closest value, NaN gives 0.
+uvec2 f64_bits_to_int64(uvec2 bits, bool is_unsigned) {
+    bool neg = (bits.y & 0x80000000u) != 0u;
+    uint e = (bits.y >> 20u) & 0x7ffu;
+    uvec2 m = uvec2(bits.x, (bits.y & 0x000fffffu) | 0x00100000u);
+    if (e < 1023u || (neg && is_unsigned)) return uvec2(0u, 0u);
+    if (e == 0x7ffu && (m.x != 0u || m.y != 0x00100000u)) return uvec2(0u, 0u);
+    e -= 1023u;
+    if (e >= (is_unsigned ? 64u : 63u)) {
+        if (is_unsigned) return uvec2(0xffffffffu, 0xffffffffu);
+        return neg ? uvec2(0u, 0x80000000u) : uvec2(0xffffffffu, 0x7fffffffu);
+    }
+    m = e >= 52u ? u64_shl(m, e - 52u) : u64_shr(m, 52u - e);
+    return neg ? i64_neg(m) : m;
 }
 
 bool i64_lt(uvec2 a, uvec2 b) {
