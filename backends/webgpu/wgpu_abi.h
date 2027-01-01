@@ -1,25 +1,23 @@
 #pragma once
-// Self-contained WebGPU C ABI header (`webgpu.h` compatible with Dawn, wgpu-native, and Emscripten).
-// When compiling with `-DHEME_WEBGPU_STATIC_LINK` against a system/Emscripten `webgpu.h`,
-// includes the platform header directly; otherwise declares the standard C ABI so
-// `backends/webgpu/backend.cpp` compiles cleanly on any host and dynamically loads
-// `libwgpu_native.so` / `libwebgpu_dawn.so` (or `.dylib` / `.dll`) at runtime.
+// The part of the standard WebGPU C API (`webgpu.h`, https://github.com/webgpu-native/webgpu-headers)
+// that `backend.cpp` uses, so that it builds without the header and loads the library at run time.
+// Matches wgpu-native 27 and later, and Dawn. `-DHEME_WEBGPU_STATIC_LINK` uses the library's own header.
+
+#if defined(HEME_WEBGPU_STATIC_LINK)
+#include <webgpu/webgpu.h>
+#else
 
 #include <stddef.h>
 #include <stdint.h>
-
-#if defined(HEME_WEBGPU_STATIC_LINK) && __has_include(<webgpu/webgpu.h>)
-#include <webgpu/webgpu.h>
-#elif defined(HEME_WEBGPU_STATIC_LINK) && __has_include(<webgpu.h>)
-#include <webgpu.h>
-#else
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#define WGPU_STRLEN SIZE_MAX // the length of a null-terminated string
+
 typedef uint32_t WGPUBool;
-typedef uint32_t WGPUFlags;
+typedef uint64_t WGPUFlags;
 
 typedef struct WGPUInstanceImpl *WGPUInstance;
 typedef struct WGPUAdapterImpl *WGPUAdapter;
@@ -36,109 +34,106 @@ typedef struct WGPUComputePassEncoderImpl *WGPUComputePassEncoder;
 typedef struct WGPUCommandBufferImpl *WGPUCommandBuffer;
 
 typedef enum WGPUSType {
-    WGPUSType_Invalid = 0x00000000,
-    WGPUSType_ShaderModuleWGSLDescriptor = 0x00000006,
+    WGPUSType_ShaderSourceWGSL = 0x00000002,
     WGPUSType_Force32 = 0x7FFFFFFF
 } WGPUSType;
 
+typedef enum WGPUStatus {
+    WGPUStatus_Success = 0x00000001,
+    WGPUStatus_Force32 = 0x7FFFFFFF
+} WGPUStatus;
+
 typedef enum WGPURequestAdapterStatus {
-    WGPURequestAdapterStatus_Success = 0x00000000,
-    WGPURequestAdapterStatus_Unavailable = 0x00000001,
-    WGPURequestAdapterStatus_Error = 0x00000002,
-    WGPURequestAdapterStatus_Unknown = 0x00000003,
+    WGPURequestAdapterStatus_Success = 0x00000001,
     WGPURequestAdapterStatus_Force32 = 0x7FFFFFFF
 } WGPURequestAdapterStatus;
 
 typedef enum WGPURequestDeviceStatus {
-    WGPURequestDeviceStatus_Success = 0x00000000,
-    WGPURequestDeviceStatus_Error = 0x00000001,
-    WGPURequestDeviceStatus_Unknown = 0x00000002,
+    WGPURequestDeviceStatus_Success = 0x00000001,
     WGPURequestDeviceStatus_Force32 = 0x7FFFFFFF
 } WGPURequestDeviceStatus;
 
-typedef enum WGPUBufferMapAsyncStatus {
-    WGPUBufferMapAsyncStatus_Success = 0x00000000,
-    WGPUBufferMapAsyncStatus_ValidationError = 0x00000001,
-    WGPUBufferMapAsyncStatus_Unknown = 0x00000002,
-    WGPUBufferMapAsyncStatus_Force32 = 0x7FFFFFFF
-} WGPUBufferMapAsyncStatus;
+typedef enum WGPUMapAsyncStatus {
+    WGPUMapAsyncStatus_Success = 0x00000001,
+    WGPUMapAsyncStatus_Force32 = 0x7FFFFFFF
+} WGPUMapAsyncStatus;
 
 typedef enum WGPUQueueWorkDoneStatus {
-    WGPUQueueWorkDoneStatus_Success = 0x00000000,
-    WGPUQueueWorkDoneStatus_Error = 0x00000001,
-    WGPUQueueWorkDoneStatus_Unknown = 0x00000002,
+    WGPUQueueWorkDoneStatus_Success = 0x00000001,
     WGPUQueueWorkDoneStatus_Force32 = 0x7FFFFFFF
 } WGPUQueueWorkDoneStatus;
 
+typedef enum WGPUCallbackMode {
+    WGPUCallbackMode_AllowProcessEvents = 0x00000002,
+    WGPUCallbackMode_Force32 = 0x7FFFFFFF
+} WGPUCallbackMode;
+
 typedef enum WGPUPowerPreference {
-    WGPUPowerPreference_Undefined = 0x00000000,
-    WGPUPowerPreference_LowPower = 0x00000001,
     WGPUPowerPreference_HighPerformance = 0x00000002,
     WGPUPowerPreference_Force32 = 0x7FFFFFFF
 } WGPUPowerPreference;
 
 typedef enum WGPUBufferBindingType {
-    WGPUBufferBindingType_Undefined = 0x00000000,
-    WGPUBufferBindingType_Uniform = 0x00000001,
-    WGPUBufferBindingType_Storage = 0x00000002,
-    WGPUBufferBindingType_ReadOnlyStorage = 0x00000003,
+    WGPUBufferBindingType_Uniform = 0x00000002,
+    WGPUBufferBindingType_Storage = 0x00000003,
+    WGPUBufferBindingType_ReadOnlyStorage = 0x00000004,
     WGPUBufferBindingType_Force32 = 0x7FFFFFFF
 } WGPUBufferBindingType;
 
-typedef enum WGPUBufferUsage {
-    WGPUBufferUsage_None = 0x00000000,
-    WGPUBufferUsage_MapRead = 0x00000001,
-    WGPUBufferUsage_MapWrite = 0x00000002,
-    WGPUBufferUsage_CopySrc = 0x00000004,
-    WGPUBufferUsage_CopyDst = 0x00000008,
-    WGPUBufferUsage_Uniform = 0x00000040,
-    WGPUBufferUsage_Storage = 0x00000080,
-    WGPUBufferUsage_Force32 = 0x7FFFFFFF
-} WGPUBufferUsage;
+typedef WGPUFlags WGPUBufferUsage;
+static const WGPUBufferUsage WGPUBufferUsage_MapRead = 0x01;
+static const WGPUBufferUsage WGPUBufferUsage_CopySrc = 0x04;
+static const WGPUBufferUsage WGPUBufferUsage_CopyDst = 0x08;
+static const WGPUBufferUsage WGPUBufferUsage_Uniform = 0x40;
+static const WGPUBufferUsage WGPUBufferUsage_Storage = 0x80;
 
-typedef enum WGPUMapMode {
-    WGPUMapMode_None = 0x00000000,
-    WGPUMapMode_Read = 0x00000001,
-    WGPUMapMode_Write = 0x00000002,
-    WGPUMapMode_Force32 = 0x7FFFFFFF
-} WGPUMapMode;
+typedef WGPUFlags WGPUMapMode;
+static const WGPUMapMode WGPUMapMode_Read = 0x01;
 
-typedef enum WGPUShaderStage {
-    WGPUShaderStage_None = 0x00000000,
-    WGPUShaderStage_Compute = 0x00000004,
-    WGPUShaderStage_Force32 = 0x7FFFFFFF
-} WGPUShaderStage;
+typedef WGPUFlags WGPUShaderStage;
+static const WGPUShaderStage WGPUShaderStage_Compute = 0x04;
+
+typedef struct WGPUStringView {
+    const char *data;
+    size_t length;
+} WGPUStringView;
 
 typedef struct WGPUChainedStruct {
-    const struct WGPUChainedStruct *next;
+    struct WGPUChainedStruct *next;
     WGPUSType sType;
 } WGPUChainedStruct;
 
-typedef struct WGPUInstanceDescriptor {
-    const WGPUChainedStruct *nextInChain;
-} WGPUInstanceDescriptor;
+typedef struct WGPUFuture {
+    uint64_t id;
+} WGPUFuture;
+
+typedef struct WGPUInstanceDescriptor WGPUInstanceDescriptor; // only null is passed
 
 typedef struct WGPURequestAdapterOptions {
-    const WGPUChainedStruct *nextInChain;
-    void *compatibleSurface;
+    WGPUChainedStruct *nextInChain;
+    uint32_t featureLevel;
     WGPUPowerPreference powerPreference;
-    uint32_t backendType;
     WGPUBool forceFallbackAdapter;
+    uint32_t backendType;
+    void *compatibleSurface;
 } WGPURequestAdapterOptions;
 
 typedef struct WGPUAdapterInfo {
     WGPUChainedStruct *nextInChain;
-    const char *vendor;
-    const char *architecture;
-    const char *device;
-    const char *description;
+    WGPUStringView vendor;
+    WGPUStringView architecture;
+    WGPUStringView device;
+    WGPUStringView description;
     uint32_t backendType;
     uint32_t adapterType;
     uint32_t vendorID;
     uint32_t deviceID;
+    uint32_t subgroupMinSize;
+    uint32_t subgroupMaxSize;
 } WGPUAdapterInfo;
 
 typedef struct WGPULimits {
+    WGPUChainedStruct *nextInChain;
     uint32_t maxTextureDimension1D;
     uint32_t maxTextureDimension2D;
     uint32_t maxTextureDimension3D;
@@ -161,7 +156,6 @@ typedef struct WGPULimits {
     uint64_t maxBufferSize;
     uint32_t maxVertexAttributes;
     uint32_t maxVertexBufferArrayStride;
-    uint32_t maxInterStageShaderComponents;
     uint32_t maxInterStageShaderVariables;
     uint32_t maxColorAttachments;
     uint32_t maxColorAttachmentBytesPerSample;
@@ -171,96 +165,132 @@ typedef struct WGPULimits {
     uint32_t maxComputeWorkgroupSizeY;
     uint32_t maxComputeWorkgroupSizeZ;
     uint32_t maxComputeWorkgroupsPerDimension;
+    uint32_t maxImmediateSize;
 } WGPULimits;
 
-typedef struct WGPUSupportedLimits {
+typedef void (*WGPURequestAdapterCallback)(WGPURequestAdapterStatus status, WGPUAdapter adapter,
+                                           WGPUStringView message, void *userdata1, void *userdata2);
+typedef void (*WGPURequestDeviceCallback)(WGPURequestDeviceStatus status, WGPUDevice device,
+                                          WGPUStringView message, void *userdata1, void *userdata2);
+typedef void (*WGPUBufferMapCallback)(WGPUMapAsyncStatus status, WGPUStringView message,
+                                      void *userdata1, void *userdata2);
+typedef void (*WGPUQueueWorkDoneCallback)(WGPUQueueWorkDoneStatus status, WGPUStringView message,
+                                          void *userdata1, void *userdata2);
+
+typedef struct WGPURequestAdapterCallbackInfo {
     WGPUChainedStruct *nextInChain;
-    WGPULimits limits;
-} WGPUSupportedLimits;
+    WGPUCallbackMode mode;
+    WGPURequestAdapterCallback callback;
+    void *userdata1;
+    void *userdata2;
+} WGPURequestAdapterCallbackInfo;
+
+typedef struct WGPURequestDeviceCallbackInfo {
+    WGPUChainedStruct *nextInChain;
+    WGPUCallbackMode mode;
+    WGPURequestDeviceCallback callback;
+    void *userdata1;
+    void *userdata2;
+} WGPURequestDeviceCallbackInfo;
+
+typedef struct WGPUBufferMapCallbackInfo {
+    WGPUChainedStruct *nextInChain;
+    WGPUCallbackMode mode;
+    WGPUBufferMapCallback callback;
+    void *userdata1;
+    void *userdata2;
+} WGPUBufferMapCallbackInfo;
+
+typedef struct WGPUQueueWorkDoneCallbackInfo {
+    WGPUChainedStruct *nextInChain;
+    WGPUCallbackMode mode;
+    WGPUQueueWorkDoneCallback callback;
+    void *userdata1;
+    void *userdata2;
+} WGPUQueueWorkDoneCallbackInfo;
 
 typedef struct WGPUQueueDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
 } WGPUQueueDescriptor;
 
 typedef struct WGPUDeviceDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
     size_t requiredFeatureCount;
     const uint32_t *requiredFeatures;
-    const void *requiredLimits;
+    const WGPULimits *requiredLimits;
     WGPUQueueDescriptor defaultQueue;
-    void *deviceLostCallback;
-    void *deviceLostUserdata;
-    void *uncapturedErrorCallbackInfo[3];
+    void *deviceLostCallbackInfo[5];
+    void *uncapturedErrorCallbackInfo[4];
 } WGPUDeviceDescriptor;
 
 typedef struct WGPUBufferDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
-    WGPUFlags usage;
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
+    WGPUBufferUsage usage;
     uint64_t size;
     WGPUBool mappedAtCreation;
 } WGPUBufferDescriptor;
 
-typedef struct WGPUShaderModuleWGSLDescriptor {
+typedef struct WGPUShaderSourceWGSL {
     WGPUChainedStruct chain;
-    const char *code;
-} WGPUShaderModuleWGSLDescriptor;
+    WGPUStringView code;
+} WGPUShaderSourceWGSL;
 
 typedef struct WGPUShaderModuleDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
-    size_t hintCount;
-    const void *hints;
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
 } WGPUShaderModuleDescriptor;
 
 typedef struct WGPUBufferBindingLayout {
-    const WGPUChainedStruct *nextInChain;
+    WGPUChainedStruct *nextInChain;
     WGPUBufferBindingType type;
     WGPUBool hasDynamicOffset;
     uint64_t minBindingSize;
 } WGPUBufferBindingLayout;
 
 typedef struct WGPUBindGroupLayoutEntry {
-    const WGPUChainedStruct *nextInChain;
+    WGPUChainedStruct *nextInChain;
     uint32_t binding;
-    WGPUFlags visibility;
+    WGPUShaderStage visibility;
+    uint32_t bindingArraySize;
     WGPUBufferBindingLayout buffer;
-    uint8_t other_layouts[64]; // sampler, texture and storageTexture, unused
+    uint64_t other_layouts[8]; // sampler, texture and storageTexture, unused
 } WGPUBindGroupLayoutEntry;
 
 typedef struct WGPUBindGroupLayoutDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
     size_t entryCount;
     const WGPUBindGroupLayoutEntry *entries;
 } WGPUBindGroupLayoutDescriptor;
 
 typedef struct WGPUPipelineLayoutDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
     size_t bindGroupLayoutCount;
     const WGPUBindGroupLayout *bindGroupLayouts;
+    uint32_t immediateSize;
 } WGPUPipelineLayoutDescriptor;
 
-typedef struct WGPUProgrammableStageDescriptor {
-    const WGPUChainedStruct *nextInChain;
+typedef struct WGPUComputeState {
+    WGPUChainedStruct *nextInChain;
     WGPUShaderModule module;
-    const char *entryPoint;
+    WGPUStringView entryPoint;
     size_t constantCount;
     const void *constants;
-} WGPUProgrammableStageDescriptor;
+} WGPUComputeState;
 
 typedef struct WGPUComputePipelineDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
     WGPUPipelineLayout layout;
-    WGPUProgrammableStageDescriptor compute;
+    WGPUComputeState compute;
 } WGPUComputePipelineDescriptor;
 
 typedef struct WGPUBindGroupEntry {
-    const WGPUChainedStruct *nextInChain;
+    WGPUChainedStruct *nextInChain;
     uint32_t binding;
     WGPUBuffer buffer;
     uint64_t offset;
@@ -270,46 +300,28 @@ typedef struct WGPUBindGroupEntry {
 } WGPUBindGroupEntry;
 
 typedef struct WGPUBindGroupDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
+    WGPUChainedStruct *nextInChain;
+    WGPUStringView label;
     WGPUBindGroupLayout layout;
     size_t entryCount;
     const WGPUBindGroupEntry *entries;
 } WGPUBindGroupDescriptor;
 
-typedef struct WGPUCommandEncoderDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
-} WGPUCommandEncoderDescriptor;
+typedef struct WGPUCommandEncoderDescriptor WGPUCommandEncoderDescriptor; // only null is passed
+typedef struct WGPUComputePassDescriptor WGPUComputePassDescriptor;       // only null is passed
+typedef struct WGPUCommandBufferDescriptor WGPUCommandBufferDescriptor;   // only null is passed
 
-typedef struct WGPUComputePassDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
-    const void *timestampWrites;
-} WGPUComputePassDescriptor;
-
-typedef struct WGPUCommandBufferDescriptor {
-    const WGPUChainedStruct *nextInChain;
-    const char *label;
-} WGPUCommandBufferDescriptor;
-
-typedef void (*WGPURequestAdapterCallback)(WGPURequestAdapterStatus status, WGPUAdapter adapter,
-                                           const char *message, void *userdata);
-typedef void (*WGPURequestDeviceCallback)(WGPURequestDeviceStatus status, WGPUDevice device,
-                                          const char *message, void *userdata);
-typedef void (*WGPUBufferMapCallback)(WGPUBufferMapAsyncStatus status, void *userdata);
-typedef void (*WGPUQueueWorkDoneCallback)(WGPUQueueWorkDoneStatus status, void *userdata);
-
-#if defined(HEME_WEBGPU_STATIC_LINK)
 WGPUInstance wgpuCreateInstance(const WGPUInstanceDescriptor *descriptor);
 void wgpuInstanceRelease(WGPUInstance instance);
-void wgpuInstanceRequestAdapter(WGPUInstance instance, const WGPURequestAdapterOptions *options,
-                                WGPURequestAdapterCallback callback, void *userdata);
+WGPUFuture wgpuInstanceRequestAdapter(WGPUInstance instance, const WGPURequestAdapterOptions *options,
+                                      WGPURequestAdapterCallbackInfo callbackInfo);
 void wgpuInstanceProcessEvents(WGPUInstance instance);
 void wgpuAdapterRelease(WGPUAdapter adapter);
-void wgpuAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor *descriptor,
-                              WGPURequestDeviceCallback callback, void *userdata);
-WGPUBool wgpuAdapterGetLimits(WGPUAdapter adapter, WGPUSupportedLimits *limits);
+WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor *descriptor,
+                                    WGPURequestDeviceCallbackInfo callbackInfo);
+WGPUStatus wgpuAdapterGetLimits(WGPUAdapter adapter, WGPULimits *limits);
+WGPUStatus wgpuAdapterGetInfo(WGPUAdapter adapter, WGPUAdapterInfo *info);
+void wgpuAdapterInfoFreeMembers(WGPUAdapterInfo info);
 void wgpuDeviceRelease(WGPUDevice device);
 WGPUQueue wgpuDeviceGetQueue(WGPUDevice device);
 WGPUBuffer wgpuDeviceCreateBuffer(WGPUDevice device, const WGPUBufferDescriptor *descriptor);
@@ -322,12 +334,12 @@ WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice device, const WGPUC
 void wgpuQueueRelease(WGPUQueue queue);
 void wgpuQueueSubmit(WGPUQueue queue, size_t commandCount, const WGPUCommandBuffer *commands);
 void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, uint64_t bufferOffset, const void *data, size_t size);
-void wgpuQueueOnSubmittedWorkDone(WGPUQueue queue, WGPUQueueWorkDoneCallback callback, void *userdata);
+WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue queue, WGPUQueueWorkDoneCallbackInfo callbackInfo);
 void wgpuBufferDestroy(WGPUBuffer buffer);
 void wgpuBufferRelease(WGPUBuffer buffer);
-void wgpuBufferReference(WGPUBuffer buffer);
-void wgpuBufferMapAsync(WGPUBuffer buffer, WGPUFlags mode, size_t offset, size_t size,
-                        WGPUBufferMapCallback callback, void *userdata);
+void wgpuBufferAddRef(WGPUBuffer buffer);
+WGPUFuture wgpuBufferMapAsync(WGPUBuffer buffer, WGPUMapMode mode, size_t offset, size_t size,
+                              WGPUBufferMapCallbackInfo callbackInfo);
 const void *wgpuBufferGetConstMappedRange(WGPUBuffer buffer, size_t offset, size_t size);
 void wgpuBufferUnmap(WGPUBuffer buffer);
 void wgpuShaderModuleRelease(WGPUShaderModule shaderModule);
@@ -351,7 +363,6 @@ void wgpuComputePassEncoderDispatchWorkgroups(WGPUComputePassEncoder computePass
 void wgpuComputePassEncoderEnd(WGPUComputePassEncoder computePassEncoder);
 void wgpuComputePassEncoderRelease(WGPUComputePassEncoder computePassEncoder);
 void wgpuCommandBufferRelease(WGPUCommandBuffer commandBuffer);
-#endif
 
 #ifdef __cplusplus
 }

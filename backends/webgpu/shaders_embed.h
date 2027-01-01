@@ -144,8 +144,9 @@ var<private> NF4_LUT: array<f32, 16> = array<f32, 16>( // not const: Naga indexe
     0.44070982933044434, 0.5626170039176941, 0.7229568362236023, 1.0
 );
 
-fn wg_inf() -> f32 { return bitcast<f32>(0x7f800000u); }
-fn wg_nan() -> f32 { return bitcast<f32>(0x7fc00000u); }
+var<private> wg_inf_bits: u32 = 0x7f800000u; // WGSL has no constant infinity or NaN
+fn wg_inf() -> f32 { return bitcast<f32>(wg_inf_bits); }
+fn wg_nan() -> f32 { return bitcast<f32>(wg_inf_bits | 0x400000u); }
 fn wg_isnan(x: f32) -> bool { return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u; }
 fn wg_isfinite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }
 

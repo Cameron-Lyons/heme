@@ -45,187 +45,64 @@
 namespace heme {
 namespace {
 
+#define HEME_WG_FUNCTIONS(X) \
+    X(wgpuCreateInstance) X(wgpuInstanceRelease) X(wgpuInstanceRequestAdapter) \
+    X(wgpuInstanceProcessEvents) X(wgpuAdapterRelease) X(wgpuAdapterRequestDevice) \
+    X(wgpuAdapterGetLimits) X(wgpuAdapterGetInfo) X(wgpuAdapterInfoFreeMembers) X(wgpuDeviceRelease) \
+    X(wgpuDeviceGetQueue) X(wgpuDeviceCreateBuffer) X(wgpuDeviceCreateShaderModule) \
+    X(wgpuDeviceCreateBindGroupLayout) X(wgpuDeviceCreatePipelineLayout) \
+    X(wgpuDeviceCreateComputePipeline) X(wgpuDeviceCreateBindGroup) X(wgpuDeviceCreateCommandEncoder) \
+    X(wgpuQueueRelease) X(wgpuQueueSubmit) X(wgpuQueueWriteBuffer) X(wgpuQueueOnSubmittedWorkDone) \
+    X(wgpuBufferDestroy) X(wgpuBufferRelease) X(wgpuBufferAddRef) X(wgpuBufferMapAsync) \
+    X(wgpuBufferGetConstMappedRange) X(wgpuBufferUnmap) X(wgpuShaderModuleRelease) \
+    X(wgpuBindGroupLayoutRelease) X(wgpuPipelineLayoutRelease) X(wgpuComputePipelineRelease) \
+    X(wgpuBindGroupRelease) X(wgpuCommandEncoderBeginComputePass) \
+    X(wgpuCommandEncoderCopyBufferToBuffer) X(wgpuCommandEncoderFinish) X(wgpuCommandEncoderRelease) \
+    X(wgpuComputePassEncoderSetPipeline) X(wgpuComputePassEncoderSetBindGroup) \
+    X(wgpuComputePassEncoderDispatchWorkgroups) X(wgpuComputePassEncoderEnd) \
+    X(wgpuComputePassEncoderRelease) X(wgpuCommandBufferRelease)
+
 struct WgpuApi {
     void *lib = nullptr;
-    bool loaded = false;
-
-    WGPUInstance (*wgpuCreateInstance)(const WGPUInstanceDescriptor *) = nullptr;
-    void (*wgpuInstanceRelease)(WGPUInstance) = nullptr;
-    void (*wgpuInstanceRequestAdapter)(WGPUInstance, const WGPURequestAdapterOptions *,
-                                       WGPURequestAdapterCallback, void *) = nullptr;
-    void (*wgpuInstanceProcessEvents)(WGPUInstance) = nullptr;
-    void (*wgpuAdapterRelease)(WGPUAdapter) = nullptr;
-    void (*wgpuAdapterRequestDevice)(WGPUAdapter, const WGPUDeviceDescriptor *,
-                                     WGPURequestDeviceCallback, void *) = nullptr;
-    WGPUBool (*wgpuAdapterGetLimits)(WGPUAdapter, WGPUSupportedLimits *) = nullptr;
-    void (*wgpuAdapterGetInfo)(WGPUAdapter, WGPUAdapterInfo *) = nullptr;
-    void (*wgpuDeviceRelease)(WGPUDevice) = nullptr;
-    WGPUQueue (*wgpuDeviceGetQueue)(WGPUDevice) = nullptr;
-    WGPUBuffer (*wgpuDeviceCreateBuffer)(WGPUDevice, const WGPUBufferDescriptor *) = nullptr;
-    WGPUShaderModule (*wgpuDeviceCreateShaderModule)(WGPUDevice, const WGPUShaderModuleDescriptor *) = nullptr;
-    WGPUBindGroupLayout (*wgpuDeviceCreateBindGroupLayout)(WGPUDevice, const WGPUBindGroupLayoutDescriptor *) = nullptr;
-    WGPUPipelineLayout (*wgpuDeviceCreatePipelineLayout)(WGPUDevice, const WGPUPipelineLayoutDescriptor *) = nullptr;
-    WGPUComputePipeline (*wgpuDeviceCreateComputePipeline)(WGPUDevice, const WGPUComputePipelineDescriptor *) = nullptr;
-    WGPUBindGroup (*wgpuDeviceCreateBindGroup)(WGPUDevice, const WGPUBindGroupDescriptor *) = nullptr;
-    WGPUCommandEncoder (*wgpuDeviceCreateCommandEncoder)(WGPUDevice, const WGPUCommandEncoderDescriptor *) = nullptr;
-    void (*wgpuDevicePoll)(WGPUDevice, WGPUBool, const void *) = nullptr;
-    void (*wgpuQueueRelease)(WGPUQueue) = nullptr;
-    void (*wgpuQueueSubmit)(WGPUQueue, size_t, const WGPUCommandBuffer *) = nullptr;
-    void (*wgpuQueueWriteBuffer)(WGPUQueue, WGPUBuffer, uint64_t, const void *, size_t) = nullptr;
-    void (*wgpuQueueOnSubmittedWorkDone)(WGPUQueue, WGPUQueueWorkDoneCallback, void *) = nullptr;
-    void (*wgpuBufferDestroy)(WGPUBuffer) = nullptr;
-    void (*wgpuBufferRelease)(WGPUBuffer) = nullptr;
-    void (*wgpuBufferReference)(WGPUBuffer) = nullptr;
-    void (*wgpuBufferMapAsync)(WGPUBuffer, WGPUFlags, size_t, size_t, WGPUBufferMapCallback, void *) = nullptr;
-    const void *(*wgpuBufferGetConstMappedRange)(WGPUBuffer, size_t, size_t) = nullptr;
-    void (*wgpuBufferUnmap)(WGPUBuffer) = nullptr;
-    void (*wgpuShaderModuleRelease)(WGPUShaderModule) = nullptr;
-    void (*wgpuBindGroupLayoutRelease)(WGPUBindGroupLayout) = nullptr;
-    void (*wgpuPipelineLayoutRelease)(WGPUPipelineLayout) = nullptr;
-    void (*wgpuComputePipelineRelease)(WGPUComputePipeline) = nullptr;
-    void (*wgpuBindGroupRelease)(WGPUBindGroup) = nullptr;
-    WGPUComputePassEncoder (*wgpuCommandEncoderBeginComputePass)(WGPUCommandEncoder, const WGPUComputePassDescriptor *) = nullptr;
-    void (*wgpuCommandEncoderCopyBufferToBuffer)(WGPUCommandEncoder, WGPUBuffer, uint64_t, WGPUBuffer, uint64_t, uint64_t) = nullptr;
-    WGPUCommandBuffer (*wgpuCommandEncoderFinish)(WGPUCommandEncoder, const WGPUCommandBufferDescriptor *) = nullptr;
-    void (*wgpuCommandEncoderRelease)(WGPUCommandEncoder) = nullptr;
-    void (*wgpuComputePassEncoderSetPipeline)(WGPUComputePassEncoder, WGPUComputePipeline) = nullptr;
-    void (*wgpuComputePassEncoderSetBindGroup)(WGPUComputePassEncoder, uint32_t, WGPUBindGroup, size_t, const uint32_t *) = nullptr;
-    void (*wgpuComputePassEncoderDispatchWorkgroups)(WGPUComputePassEncoder, uint32_t, uint32_t, uint32_t) = nullptr;
-    void (*wgpuComputePassEncoderEnd)(WGPUComputePassEncoder) = nullptr;
-    void (*wgpuComputePassEncoderRelease)(WGPUComputePassEncoder) = nullptr;
-    void (*wgpuCommandBufferRelease)(WGPUCommandBuffer) = nullptr;
-
-    static void *sym(void *h, const char *name) {
-#if defined(_WIN32)
-        return reinterpret_cast<void *>(GetProcAddress(static_cast<HMODULE>(h), name));
-#else
-        return dlsym(h, name);
-#endif
-    }
+#define HEME_WG_DECLARE(fn) decltype(&::fn) fn = nullptr;
+    HEME_WG_FUNCTIONS(HEME_WG_DECLARE)
+#undef HEME_WG_DECLARE
+    WGPUBool (*wgpuDevicePoll)(WGPUDevice, WGPUBool, const void *) = nullptr; // only in wgpu-native
 
     bool init() {
-        if (loaded) return lib != nullptr;
-        loaded = true;
 #if defined(HEME_WEBGPU_STATIC_LINK)
-        // Direct link against standard WebGPU C API (<webgpu/webgpu.h> / Dawn / wgpu-native / Emscripten).
-        lib = reinterpret_cast<void *>(1);
-#define HEME_BIND_WG(fn) fn = &::fn;
-        HEME_BIND_WG(wgpuCreateInstance)
-        HEME_BIND_WG(wgpuInstanceRelease)
-        HEME_BIND_WG(wgpuInstanceRequestAdapter)
-        HEME_BIND_WG(wgpuInstanceProcessEvents)
-        HEME_BIND_WG(wgpuAdapterRelease)
-        HEME_BIND_WG(wgpuAdapterRequestDevice)
-        HEME_BIND_WG(wgpuAdapterGetLimits)
-        HEME_BIND_WG(wgpuDeviceRelease)
-        HEME_BIND_WG(wgpuDeviceGetQueue)
-        HEME_BIND_WG(wgpuDeviceCreateBuffer)
-        HEME_BIND_WG(wgpuDeviceCreateShaderModule)
-        HEME_BIND_WG(wgpuDeviceCreateBindGroupLayout)
-        HEME_BIND_WG(wgpuDeviceCreatePipelineLayout)
-        HEME_BIND_WG(wgpuDeviceCreateComputePipeline)
-        HEME_BIND_WG(wgpuDeviceCreateBindGroup)
-        HEME_BIND_WG(wgpuDeviceCreateCommandEncoder)
-        HEME_BIND_WG(wgpuQueueRelease)
-        HEME_BIND_WG(wgpuQueueSubmit)
-        HEME_BIND_WG(wgpuQueueWriteBuffer)
-        HEME_BIND_WG(wgpuQueueOnSubmittedWorkDone)
-        HEME_BIND_WG(wgpuBufferDestroy)
-        HEME_BIND_WG(wgpuBufferRelease)
-        HEME_BIND_WG(wgpuBufferReference)
-        HEME_BIND_WG(wgpuBufferMapAsync)
-        HEME_BIND_WG(wgpuBufferGetConstMappedRange)
-        HEME_BIND_WG(wgpuBufferUnmap)
-        HEME_BIND_WG(wgpuShaderModuleRelease)
-        HEME_BIND_WG(wgpuBindGroupLayoutRelease)
-        HEME_BIND_WG(wgpuPipelineLayoutRelease)
-        HEME_BIND_WG(wgpuComputePipelineRelease)
-        HEME_BIND_WG(wgpuBindGroupRelease)
-        HEME_BIND_WG(wgpuCommandEncoderBeginComputePass)
-        HEME_BIND_WG(wgpuCommandEncoderCopyBufferToBuffer)
-        HEME_BIND_WG(wgpuCommandEncoderFinish)
-        HEME_BIND_WG(wgpuCommandEncoderRelease)
-        HEME_BIND_WG(wgpuComputePassEncoderSetPipeline)
-        HEME_BIND_WG(wgpuComputePassEncoderSetBindGroup)
-        HEME_BIND_WG(wgpuComputePassEncoderDispatchWorkgroups)
-        HEME_BIND_WG(wgpuComputePassEncoderEnd)
-        HEME_BIND_WG(wgpuComputePassEncoderRelease)
-        HEME_BIND_WG(wgpuCommandBufferRelease)
-#undef HEME_BIND_WG
+        lib = this;
+#define HEME_WG_BIND(fn) fn = &::fn;
+        HEME_WG_FUNCTIONS(HEME_WG_BIND)
+#undef HEME_WG_BIND
         return true;
 #else
 #if defined(_WIN32)
+        const auto open = [](const char *name) { return LoadLibraryA(name); };
+        const auto sym = [&](const char *name) { return reinterpret_cast<void *>(GetProcAddress(static_cast<HMODULE>(lib), name)); };
         const char *cands[] = {"wgpu_native.dll", "webgpu_dawn.dll", "dawn.dll"};
-        for (const char *c : cands) {
-            lib = static_cast<void *>(LoadLibraryA(c));
-            if (lib) break;
-        }
-#elif defined(__APPLE__)
+#else
+        const auto open = [](const char *name) { return dlopen(name, RTLD_LAZY | RTLD_LOCAL); };
+        const auto sym = [&](const char *name) { return dlsym(lib, name); };
+#if defined(__APPLE__)
         const char *cands[] = {"libwgpu_native.dylib", "libwebgpu_dawn.dylib"};
-        for (const char *c : cands) {
-            lib = dlopen(c, RTLD_LAZY | RTLD_LOCAL);
-            if (lib) break;
-        }
 #else
         const char *cands[] = {"libwgpu_native.so", "libwebgpu_dawn.so", "libwebgpu.so"};
-        for (const char *c : cands) {
-            lib = dlopen(c, RTLD_LAZY | RTLD_LOCAL);
-            if (lib) break;
-        }
 #endif
-        if (!lib) return false;
-#define HEME_LOAD_WG(fn) \
-    fn = reinterpret_cast<decltype(fn)>(sym(lib, #fn)); \
-    if (!fn) { lib = nullptr; return false; }
-        HEME_LOAD_WG(wgpuCreateInstance)
-        HEME_LOAD_WG(wgpuInstanceRelease)
-        HEME_LOAD_WG(wgpuInstanceRequestAdapter)
-        HEME_LOAD_WG(wgpuAdapterRelease)
-        HEME_LOAD_WG(wgpuAdapterRequestDevice)
-        HEME_LOAD_WG(wgpuDeviceRelease)
-        HEME_LOAD_WG(wgpuDeviceGetQueue)
-        HEME_LOAD_WG(wgpuDeviceCreateBuffer)
-        HEME_LOAD_WG(wgpuDeviceCreateShaderModule)
-        HEME_LOAD_WG(wgpuDeviceCreateBindGroupLayout)
-        HEME_LOAD_WG(wgpuDeviceCreatePipelineLayout)
-        HEME_LOAD_WG(wgpuDeviceCreateComputePipeline)
-        HEME_LOAD_WG(wgpuDeviceCreateBindGroup)
-        HEME_LOAD_WG(wgpuDeviceCreateCommandEncoder)
-        HEME_LOAD_WG(wgpuQueueRelease)
-        HEME_LOAD_WG(wgpuQueueSubmit)
-        HEME_LOAD_WG(wgpuQueueWriteBuffer)
-        HEME_LOAD_WG(wgpuBufferDestroy)
-        HEME_LOAD_WG(wgpuBufferRelease)
-        HEME_LOAD_WG(wgpuBufferMapAsync)
-        HEME_LOAD_WG(wgpuBufferGetConstMappedRange)
-        HEME_LOAD_WG(wgpuBufferUnmap)
-        HEME_LOAD_WG(wgpuShaderModuleRelease)
-        HEME_LOAD_WG(wgpuBindGroupLayoutRelease)
-        HEME_LOAD_WG(wgpuPipelineLayoutRelease)
-        HEME_LOAD_WG(wgpuComputePipelineRelease)
-        HEME_LOAD_WG(wgpuBindGroupRelease)
-        HEME_LOAD_WG(wgpuCommandEncoderBeginComputePass)
-        HEME_LOAD_WG(wgpuCommandEncoderCopyBufferToBuffer)
-        HEME_LOAD_WG(wgpuCommandEncoderFinish)
-        HEME_LOAD_WG(wgpuCommandEncoderRelease)
-        HEME_LOAD_WG(wgpuComputePassEncoderSetPipeline)
-        HEME_LOAD_WG(wgpuComputePassEncoderSetBindGroup)
-        HEME_LOAD_WG(wgpuComputePassEncoderDispatchWorkgroups)
-        HEME_LOAD_WG(wgpuComputePassEncoderEnd)
-        HEME_LOAD_WG(wgpuComputePassEncoderRelease)
-        HEME_LOAD_WG(wgpuCommandBufferRelease)
-#undef HEME_LOAD_WG
-        // Optional runtime-specific polling/introspection functions
-        wgpuInstanceProcessEvents = reinterpret_cast<decltype(wgpuInstanceProcessEvents)>(sym(lib, "wgpuInstanceProcessEvents"));
-        wgpuAdapterGetLimits = reinterpret_cast<decltype(wgpuAdapterGetLimits)>(sym(lib, "wgpuAdapterGetLimits"));
-        wgpuAdapterGetInfo = reinterpret_cast<decltype(wgpuAdapterGetInfo)>(sym(lib, "wgpuAdapterGetInfo"));
-        wgpuDevicePoll = reinterpret_cast<decltype(wgpuDevicePoll)>(sym(lib, "wgpuDevicePoll"));
-        wgpuQueueOnSubmittedWorkDone = reinterpret_cast<decltype(wgpuQueueOnSubmittedWorkDone)>(sym(lib, "wgpuQueueOnSubmittedWorkDone"));
-        wgpuBufferReference = reinterpret_cast<decltype(wgpuBufferReference)>(sym(lib, "wgpuBufferReference"));
-        if (!wgpuBufferReference) {
-            wgpuBufferReference = reinterpret_cast<decltype(wgpuBufferReference)>(sym(lib, "wgpuBufferAddRef"));
+#endif
+        for (const char *c : cands) {
+            if ((lib = static_cast<void *>(open(c)))) break;
         }
-        return true;
+        if (!lib) return false;
+        // Before version 27, wgpu-native had other structs and callbacks.
+        const auto version = reinterpret_cast<uint32_t (*)()>(sym("wgpuGetVersion"));
+        bool ok = !version || version() >= 27u << 24;
+#define HEME_WG_LOAD(fn) ok = ok && (fn = reinterpret_cast<decltype(fn)>(sym(#fn)));
+        HEME_WG_FUNCTIONS(HEME_WG_LOAD)
+#undef HEME_WG_LOAD
+        wgpuDevicePoll = reinterpret_cast<decltype(wgpuDevicePoll)>(sym("wgpuDevicePoll"));
+        if (!ok) lib = nullptr;
+        return ok;
 #endif
     }
 
@@ -263,6 +140,8 @@ struct WgOpSpec {
     uint32_t left[16]{};
     uint32_t right[16]{};
 };
+
+inline WGPUStringView wg_str(const char *s) { return {s, WGPU_STRLEN}; }
 
 struct WgSharedDevice {
     int32_t ordinal = 0;
@@ -322,7 +201,7 @@ struct WgSharedDevice {
         auto &wg = WgpuApi::get();
         if (wg.wgpuDevicePoll && device) {
             wg.wgpuDevicePoll(device, 1u, nullptr);
-        } else if (wg.wgpuInstanceProcessEvents && instance) {
+        } else if (instance) {
             wg.wgpuInstanceProcessEvents(instance);
         }
     }
@@ -330,20 +209,16 @@ struct WgSharedDevice {
     int wait_queue_done() const {
         auto &wg = WgpuApi::get();
         if (!queue) return HE_OK;
-        if (!wg.wgpuQueueOnSubmittedWorkDone) {
-            poll_once();
-            return HE_OK;
-        }
         struct DoneState {
             std::atomic<bool> done{false};
             std::atomic<int> rc{HE_OK};
         } st;
-        auto cb = [](WGPUQueueWorkDoneStatus status, void *ud) {
+        auto cb = [](WGPUQueueWorkDoneStatus status, WGPUStringView, void *ud, void *) {
             auto *s = static_cast<DoneState *>(ud);
             s->rc.store(status == WGPUQueueWorkDoneStatus_Success ? HE_OK : HE_DEVICE, std::memory_order_release);
             s->done.store(true, std::memory_order_release);
         };
-        wg.wgpuQueueOnSubmittedWorkDone(queue, cb, &st);
+        wg.wgpuQueueOnSubmittedWorkDone(queue, {nullptr, WGPUCallbackMode_AllowProcessEvents, cb, &st, nullptr});
         while (!st.done.load(std::memory_order_acquire)) {
             poll_once();
             std::this_thread::yield();
@@ -376,12 +251,13 @@ struct WgSharedDevice {
             std::atomic<bool> done{false};
             std::atomic<int> rc{HE_OK};
         } ms;
-        auto cb_map = [](WGPUBufferMapAsyncStatus status, void *ud) {
+        auto cb_map = [](WGPUMapAsyncStatus status, WGPUStringView, void *ud, void *) {
             auto *s = static_cast<MapState *>(ud);
-            s->rc.store(status == WGPUBufferMapAsyncStatus_Success ? HE_OK : HE_DEVICE, std::memory_order_release);
+            s->rc.store(status == WGPUMapAsyncStatus_Success ? HE_OK : HE_DEVICE, std::memory_order_release);
             s->done.store(true, std::memory_order_release);
         };
-        wg.wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, static_cast<size_t>(bd.size), cb_map, &ms);
+        wg.wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, static_cast<size_t>(bd.size),
+                              {nullptr, WGPUCallbackMode_AllowProcessEvents, cb_map, &ms, nullptr});
         while (!ms.done.load(std::memory_order_acquire)) {
             poll_once();
             std::this_thread::yield();
@@ -424,8 +300,7 @@ struct WgSharedDevice {
         if (!wg.lib) return HE_DEVICE;
         ordinal = ord;
 
-        WGPUInstanceDescriptor idesc{};
-        instance = wg.wgpuCreateInstance(&idesc);
+        instance = wg.wgpuCreateInstance(nullptr);
         if (!instance) return HE_DEVICE;
 
         struct AdapterReq {
@@ -436,30 +311,29 @@ struct WgSharedDevice {
         aopt.powerPreference = pref;
         wg.wgpuInstanceRequestAdapter(
             instance, &aopt,
-            [](WGPURequestAdapterStatus st, WGPUAdapter ad, const char *, void *ud) {
-                auto *r = static_cast<AdapterReq *>(ud);
-                if (st == WGPURequestAdapterStatus_Success) r->adapter = ad;
-                r->done.store(true, std::memory_order_release);
-            },
-            &areq);
+            {nullptr, WGPUCallbackMode_AllowProcessEvents,
+             [](WGPURequestAdapterStatus st, WGPUAdapter ad, WGPUStringView, void *ud, void *) {
+                 auto *r = static_cast<AdapterReq *>(ud);
+                 if (st == WGPURequestAdapterStatus_Success) r->adapter = ad;
+                 r->done.store(true, std::memory_order_release);
+             },
+             &areq, nullptr});
         while (!areq.done.load(std::memory_order_acquire)) {
-            if (wg.wgpuInstanceProcessEvents) wg.wgpuInstanceProcessEvents(instance);
+            wg.wgpuInstanceProcessEvents(instance);
             std::this_thread::yield();
         }
         if (!areq.adapter) return HE_DEVICE;
         adapter = areq.adapter;
 
-        if (wg.wgpuAdapterGetLimits) {
-            WGPUSupportedLimits lim{};
-            if (wg.wgpuAdapterGetLimits(adapter, &lim) && lim.limits.maxBufferSize > 0) {
-                mem_bytes = lim.limits.maxBufferSize;
-            }
+        WGPULimits lim{};
+        if (wg.wgpuAdapterGetLimits(adapter, &lim) == WGPUStatus_Success && lim.maxBufferSize > 0) {
+            mem_bytes = lim.maxBufferSize;
         }
-        if (wg.wgpuAdapterGetInfo) {
-            WGPUAdapterInfo ai{};
-            wg.wgpuAdapterGetInfo(adapter, &ai);
-            if (ai.device && ai.device[0]) name = ai.device;
-            else if (ai.description && ai.description[0]) name = ai.description;
+        WGPUAdapterInfo ai{};
+        if (wg.wgpuAdapterGetInfo(adapter, &ai) == WGPUStatus_Success) {
+            const WGPUStringView found = ai.device.length ? ai.device : ai.description;
+            if (found.length) name.assign(found.data, found.length);
+            wg.wgpuAdapterInfoFreeMembers(ai);
         }
 
         struct DeviceReq {
@@ -467,17 +341,18 @@ struct WgSharedDevice {
             WGPUDevice dev = nullptr;
         } dreq;
         WGPUDeviceDescriptor ddesc{};
-        ddesc.label = "heme_webgpu_device";
+        ddesc.label = wg_str("heme_webgpu_device");
         wg.wgpuAdapterRequestDevice(
             adapter, &ddesc,
-            [](WGPURequestDeviceStatus st, WGPUDevice dv, const char *, void *ud) {
-                auto *r = static_cast<DeviceReq *>(ud);
-                if (st == WGPURequestDeviceStatus_Success) r->dev = dv;
-                r->done.store(true, std::memory_order_release);
-            },
-            &dreq);
+            {nullptr, WGPUCallbackMode_AllowProcessEvents,
+             [](WGPURequestDeviceStatus st, WGPUDevice dv, WGPUStringView, void *ud, void *) {
+                 auto *r = static_cast<DeviceReq *>(ud);
+                 if (st == WGPURequestDeviceStatus_Success) r->dev = dv;
+                 r->done.store(true, std::memory_order_release);
+             },
+             &dreq, nullptr});
         while (!dreq.done.load(std::memory_order_acquire)) {
-            if (wg.wgpuInstanceProcessEvents) wg.wgpuInstanceProcessEvents(instance);
+            wg.wgpuInstanceProcessEvents(instance);
             std::this_thread::yield();
         }
         if (!dreq.dev) return HE_DEVICE;
@@ -485,12 +360,12 @@ struct WgSharedDevice {
         queue = wg.wgpuDeviceGetQueue(device);
         if (!queue) return HE_DEVICE;
 
-        WGPUShaderModuleWGSLDescriptor wgsl{};
-        wgsl.chain.sType = WGPUSType_ShaderModuleWGSLDescriptor;
-        wgsl.code = kHemeWebGpuShaderSrc;
+        WGPUShaderSourceWGSL wgsl{};
+        wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+        wgsl.code = wg_str(kHemeWebGpuShaderSrc);
         WGPUShaderModuleDescriptor smd{};
         smd.nextInChain = &wgsl.chain;
-        smd.label = "heme_wgsl";
+        smd.label = wg_str("heme_wgsl");
         shader = wg.wgpuDeviceCreateShaderModule(device, &smd);
         if (!shader) return HE_DEVICE;
 
@@ -516,10 +391,10 @@ struct WgSharedDevice {
 
         auto mk_pipe = [&](const char *entry, WGPUComputePipeline &out) -> bool {
             WGPUComputePipelineDescriptor cpd{};
-            cpd.label = entry;
+            cpd.label = wg_str(entry);
             cpd.layout = pl;
             cpd.compute.module = shader;
-            cpd.compute.entryPoint = entry;
+            cpd.compute.entryPoint = wg_str(entry);
             out = wg.wgpuDeviceCreateComputePipeline(device, &cpd);
             return out != nullptr;
         };
@@ -1108,7 +983,7 @@ struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps>
                 {nullptr, 3, dev->val_buf, 0, 16, nullptr, nullptr},
                 {nullptr, 4, dev->spec_buf, 0, sizeof(WgOpSpec), nullptr, nullptr},
             };
-            WGPUBindGroupDescriptor bgd{nullptr, nullptr, dev->bgl, 5, bge};
+            WGPUBindGroupDescriptor bgd{nullptr, {}, dev->bgl, 5, bge};
             WGPUBindGroup bg = wg.wgpuDeviceCreateBindGroup(dev->device, &bgd);
             if (!bg) return HE_DEVICE;
             WGPUCommandEncoder enc = wg.wgpuDeviceCreateCommandEncoder(dev->device, nullptr);
@@ -1386,33 +1261,20 @@ struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps>
             HE_TRY(WgDeviceRegistry::get().get_device(dev_ord, sd));
             auto *wbuf = static_cast<WGPUBuffer>(t.data);
             auto &wg = WgpuApi::get();
-            if (wg.wgpuBufferReference) {
-                wg.wgpuBufferReference(wbuf);
-                const size_t alloc_sz = std::max<size_t>((static_cast<size_t>(bytes64) + 15u) & ~size_t(15u), 16u);
-                auto st = std::make_shared<WgBufStorage>();
-                st->dev = sd;
-                st->buf = wbuf;
-                st->va = WgDeviceRegistry::get().register_buf(sd, wbuf, static_cast<size_t>(bytes64), alloc_sz, true);
-                st->count = cnt;
-                st->dtype = dt;
-                st->bytes = static_cast<size_t>(bytes64);
-                st->alloc_bytes = alloc_sz;
-                auto *h = new (std::nothrow) WgBufHandle{std::move(st)};
-                if (!h) return HE_ALLOC;
-                if (mt->deleter) mt->deleter(mt);
-                *buf_out = h;
-                *count_out = cnt;
-                *dtype_out = dt;
-                return HE_OK;
-            }
-            void *nb = nullptr;
-            HE_TRY(buf_alloc(dev_ord, cnt, dt, &nb));
-            auto *nh = static_cast<WgBufHandle *>(nb);
-            const int rc = copy_wg_buf(*sd, nh->storage->buf, 0, wbuf, 0,
-                                       static_cast<size_t>((bytes64 + 3ULL) & ~3ULL));
+            wg.wgpuBufferAddRef(wbuf);
+            const size_t alloc_sz = std::max<size_t>((static_cast<size_t>(bytes64) + 15u) & ~size_t(15u), 16u);
+            auto st = std::make_shared<WgBufStorage>();
+            st->dev = sd;
+            st->buf = wbuf;
+            st->va = WgDeviceRegistry::get().register_buf(sd, wbuf, static_cast<size_t>(bytes64), alloc_sz, true);
+            st->count = cnt;
+            st->dtype = dt;
+            st->bytes = static_cast<size_t>(bytes64);
+            st->alloc_bytes = alloc_sz;
+            auto *h = new (std::nothrow) WgBufHandle{std::move(st)};
+            if (!h) return HE_ALLOC;
             if (mt->deleter) mt->deleter(mt);
-            if (rc != HE_OK) { buf_free(nb); return rc; }
-            *buf_out = nb;
+            *buf_out = h;
             *count_out = cnt;
             *dtype_out = dt;
             return HE_OK;

@@ -201,7 +201,7 @@ through `Session.open_hal`, `HalRegistry`, `heme doctor`, or `bindings/{c,python
   make cpu && make test-cpu   # build & test build/libheme_cpu.so (optional USE_CBLAS=1)
   make opencl                 # build build/libheme_opencl.so (dynamic OpenCL ICD loader)
   make webgpu                 # build build/libheme_webgpu.so (or USE_WEBGPU_STATIC=1)
-                              # needs wgpu-native 0.18 to 22: newer C APIs are not supported yet
+                              # needs wgpu-native 27 or later, or Dawn
   ```
 
 ## Cross-platform CMake, C11 bindings, and Python (NumPy & DLPack v1.0)
