@@ -27,6 +27,10 @@ constant uint HEME_RANK_M = 16u;
 constant ulong OP_COPY          = 1ul;
 constant ulong OP_GATHER        = 2ul;
 constant ulong OP_UNFOLD        = 3ul;
+constant ulong OP_SLICE         = 5ul;
+constant ulong OP_CONCAT        = 6ul;
+constant ulong OP_PAD           = 7ul;
+constant ulong OP_SELECT        = 8ul;
 
 constant ulong OP_NEG           = 10ul;
 constant ulong OP_SQUARE        = 11ul;
@@ -74,6 +78,10 @@ constant ulong OP_REDUCE_MIN    = 71ul;
 constant ulong OP_REDUCE_PROD   = 72ul;
 constant ulong OP_ARGMAX        = 73ul;
 constant ulong OP_ARGMIN        = 74ul;
+
+constant ulong OP_GATHER_AXIS   = 80ul;
+constant ulong OP_SCATTER_ADD   = 81ul;
+constant ulong OP_INDEX_SELECT  = 82ul;
 
 constant ulong PAD_CONSTANT     = 0ul;
 constant ulong PAD_REFLECT      = 1ul;
@@ -196,7 +204,7 @@ struct TypedIntParams {
     uint b_dtype;
     uint c_dtype;
     uint out_dtype;
-    uint flags;     // bit 0: trans_a, bit 1: trans_b
+    uint flags;     // MATMUL: bit 0 trans_a, bit 1 trans_b; FOLD: 1 = F64 sums; other ops: 1 = unsigned arithmetic
     uint pad;
 };
 
@@ -759,24 +767,15 @@ inline float f64_bits_to_f32(ulong bits) {
     if (exp64 == 0u) return as_type<float>(sign);
     int exp32 = int(exp64) - 1023 + 127;
     if (exp32 >= 255) return as_type<float>(sign | 0x7f800000u);
-    if (exp32 <= 0) {
-        int shift = 1 - exp32;
-        if (shift > 24) return as_type<float>(sign);
-        ulong sig = (1ul << 52) | frac64;
-        ulong shifted = sig >> (29 + shift);
-        return as_type<float>(sign | uint(shifted));
-    }
-    uint mant = uint(frac64 >> 29);
-    ulong rem = frac64 & 0x1ffffffful;
-    if (rem > 0x10000000ul || (rem == 0x10000000ul && (mant & 1u) != 0u)) {
-        ++mant;
-        if (mant >= 0x00800000u) {
-            mant = 0u;
-            ++exp32;
-            if (exp32 >= 255) return as_type<float>(sign | 0x7f800000u);
-        }
-    }
-    return as_type<float>(sign | (uint(exp32) << 23) | mant);
+    uint shift = exp32 > 0 ? 29u : uint(30 - exp32); // subnormal results keep fewer bits
+    if (shift > 53u) return as_type<float>(sign);
+    ulong sig = (1ul << 52) | frac64;
+    uint mant = uint(sig >> shift);
+    ulong rem = sig & ((1ul << shift) - 1ul);
+    ulong half_ulp = 1ul << (shift - 1u);
+    if (rem > half_ulp || (rem == half_ulp && (mant & 1u) != 0u)) ++mant;
+    // Added, not or-ed: the leading bit of `mant` and a carry both belong to the exponent.
+    return as_type<float>(sign | ((uint(max(exp32, 1) - 1) << 23) + mant));
 }
 
 inline ulong f32_to_f64_bits(float v) {
@@ -797,6 +796,30 @@ inline ulong f32_to_f64_bits(float v) {
         return sign | (ulong(uint(e + 1023)) << 52) | (ulong(m) << 29);
     }
     return sign | (ulong(exp32 + 896u) << 52) | (ulong(frac32) << 29);
+}
+
+inline ulong u64_to_f64_bits(ulong v) {
+    if (v == 0ul) return 0ul;
+    ulong lz = clz(v);
+    ulong m = v << lz;
+    ulong bits = ((1085ul - lz) << 52) + (m >> 11); // the leading bit of `m` adds one to the exponent
+    ulong rem = m & 0x7fful;
+    if (rem > 0x400ul || (rem == 0x400ul && (bits & 1ul) != 0ul)) ++bits;
+    return bits;
+}
+
+inline ulong i64_to_f64_bits(long v) {
+    return v < 0l ? (1ul << 63) | u64_to_f64_bits(0ul - ulong(v)) : u64_to_f64_bits(ulong(v));
+}
+
+// Truncates. The result also holds U64 values.
+inline long f64_bits_to_i64(ulong bits) {
+    int e = int((bits >> 52) & 0x7fful) - 1075;
+    ulong sig = (1ul << 52) | (bits & 0x000ffffffffffffful);
+    ulong mag = 0ul;
+    if (e >= 0 && e < 12) mag = sig << uint(e);
+    else if (e < 0 && e > -53) mag = sig >> uint(-e);
+    return long((bits >> 63) != 0ul ? 0ul - mag : mag);
 }
 
 inline bool is_int_dtype_m(uint dt) {
@@ -843,7 +866,7 @@ inline void store_f32_as_scalar(device uchar *buf, uint dtype, ulong idx, float 
         case DTYPE_U16:     ((device ushort *)buf)[idx] = ushort(v); break;
         case DTYPE_I32:     ((device int *)buf)[idx] = int(v); break;
         case DTYPE_U32:     ((device uint *)buf)[idx] = uint(v); break;
-        case DTYPE_I64:     ((device long *)buf)[idx] = long(v); break;
+        case DTYPE_I64:     ((device long *)buf)[idx] = v >= 0x1p63f ? long(~0ul >> 1) : long(v); break;
         case DTYPE_U64:     ((device ulong *)buf)[idx] = ulong(v); break;
         case DTYPE_I8:      ((device char *)buf)[idx] = char(v); break;
         case DTYPE_U8:      buf[idx] = uchar(v); break;
@@ -889,8 +912,26 @@ inline void store_i64_as_scalar(device uchar *buf, uint dtype, ulong idx, long v
         case DTYPE_I64:  ((device long *)buf)[idx] = v; break;
         case DTYPE_U64:  ((device ulong *)buf)[idx] = ulong(v); break;
         case DTYPE_BOOL: buf[idx] = (v != 0l) ? uchar(1u) : uchar(0u); break;
+        case DTYPE_F64:  ((device ulong *)buf)[idx] = i64_to_f64_bits(v); break;
         default:         store_f32_as_scalar(buf, dtype, idx, float(v)); break;
     }
+}
+
+inline ulong load_scalar_as_f64_bits(device const uchar *buf, uint dtype, ulong idx) {
+    if (dtype == DTYPE_F64) return ((device const ulong *)buf)[idx];
+    if (is_unsigned_dtype_m(dtype)) return u64_to_f64_bits(load_scalar_as_u64(buf, dtype, idx));
+    if (is_int_dtype_m(dtype)) return i64_to_f64_bits(load_scalar_as_i64(buf, dtype, idx));
+    return f32_to_f64_bits(load_scalar_as_f32(buf, dtype, idx));
+}
+
+inline void store_f64_bits_as_scalar(device uchar *buf, uint dtype, ulong idx, ulong bits) {
+    if (dtype == DTYPE_F64) ((device ulong *)buf)[idx] = bits;
+    else if (dtype == DTYPE_BOOL) buf[idx] = (bits << 1) != 0ul ? uchar(1u) : uchar(0u);
+    // 2^63 and 2^64, which the largest integers round up to in F64, go back to the largest integer.
+    else if (dtype == DTYPE_I64 && bits == 0x43e0000000000000ul) ((device ulong *)buf)[idx] = ~0ul >> 1;
+    else if (dtype == DTYPE_U64 && bits == 0x43f0000000000000ul) ((device ulong *)buf)[idx] = ~0ul;
+    else if (is_int_dtype_m(dtype)) store_i64_as_scalar(buf, dtype, idx, f64_bits_to_i64(bits));
+    else store_f32_as_scalar(buf, dtype, idx, f64_bits_to_f32(bits));
 }
 
 inline float4 load_f4_typed(device const uchar *buf, uint dtype, ulong quad_idx) {
@@ -1307,6 +1348,17 @@ inline bool decode_index(float v, ulong limit, thread ulong &out_idx) {
     return true;
 }
 
+// Any index dtype, without the 2^24 limit of F32 indices.
+inline bool load_index(device const uchar *buf, uint dtype, ulong i, ulong limit, thread ulong &out_idx) {
+    if (is_int_dtype_m(dtype)) {
+        out_idx = load_scalar_as_u64(buf, dtype, i); // negative values end up above any limit
+        return out_idx < limit;
+    }
+    ulong bits = load_scalar_as_f64_bits(buf, dtype, i);
+    out_idx = ulong(f64_bits_to_i64(bits));
+    return ((bits << 1) == 0ul || u64_to_f64_bits(out_idx) == bits) && out_idx < limit;
+}
+
 inline ulong strided_offset(constant MetalSpec &s, ulong i, constant ulong *stride) {
     if (s.rank == 0ul) return i;
     if (s.count <= 0xfffffffful) {
@@ -1382,6 +1434,31 @@ inline bool topk_better(float va, ulong ia, float vb, ulong ib, bool largest) {
     return largest ? (va > vb) : (va < vb);
 }
 
+// Integers and F64 compare as 64-bit keys: a larger key is better, and NaN gets the worst one.
+inline bool topk_better(ulong ka, ulong ia, ulong kb, ulong ib, bool) {
+    return ka != kb ? ka > kb : ia < ib;
+}
+
+inline void load_topk(device const uchar *x, constant TypedIntParams &, ulong idx, bool, thread float &v) {
+    v = ((device const float *)x)[idx];
+}
+
+inline void load_topk(device const uchar *x, constant TypedIntParams &p, ulong idx, bool largest, thread ulong &key) {
+    const ulong top = 1ul << 63;
+    if (p.a_dtype == DTYPE_F64) {
+        ulong bits = ((device const ulong *)x)[idx];
+        ulong mag = bits & ~top;
+        if (mag > 0x7ff0000000000000ul) { key = 0ul; return; }
+        key = mag == bits ? top + mag : top - mag; // -0 equals 0
+    } else {
+        key = ulong(load_scalar_as_i64(x, p.a_dtype, idx)) ^ (p.flags != 0u ? 0ul : top);
+    }
+    if (!largest) key = ~key;
+}
+
+inline float shuffle_xor(float v, ushort off) { return simd_shuffle_xor(v, off); }
+inline ulong shuffle_xor(ulong v, ushort off) { return as_type<ulong>(simd_shuffle_xor(as_type<uint2>(v), off)); }
+
 inline int arg_rank(float v, ulong idx) {
     if (isnan(v)) return idx == 0ul ? 2 : 0;
     return 1;
@@ -1451,16 +1528,10 @@ kernel void cast_scalar_kernel(
 {
     ulong i = ulong(gid);
     if (i >= p.count) return;
-    if (p.src_dtype == DTYPE_F64 && p.dst_dtype == DTYPE_F64) {
-        ((device ulong *)dst)[i] = ((device const ulong *)src)[i];
+    if (p.src_dtype == DTYPE_F64 || p.dst_dtype == DTYPE_F64) {
+        store_f64_bits_as_scalar(dst, p.dst_dtype, i, load_scalar_as_f64_bits(src, p.src_dtype, i));
     } else if (is_int_dtype_m(p.src_dtype) && is_int_dtype_m(p.dst_dtype)) {
-        if (is_unsigned_dtype_m(p.src_dtype)) {
-            ulong v = load_scalar_as_u64(src, p.src_dtype, i);
-            store_i64_as_scalar(dst, p.dst_dtype, i, long(v));
-        } else {
-            long v = load_scalar_as_i64(src, p.src_dtype, i);
-            store_i64_as_scalar(dst, p.dst_dtype, i, v);
-        }
+        store_i64_as_scalar(dst, p.dst_dtype, i, long(load_scalar_as_u64(src, p.src_dtype, i)));
     } else {
         float v = load_scalar_as_f32(src, p.src_dtype, i);
         store_f32_as_scalar(dst, p.dst_dtype, i, v);
@@ -2211,13 +2282,39 @@ kernel void window_fold_vec4_kernel(
     out[gid] = sum;
 }
 
+template <typename T> inline T window_load(device const uchar *src, constant TypedIntParams &p, ulong idx);
+template <> inline float window_load<float>(device const uchar *src, constant TypedIntParams &, ulong idx) {
+    return ((device const float *)src)[idx];
+}
+template <> inline ulong window_load<ulong>(device const uchar *src, constant TypedIntParams &p, ulong idx) {
+    return load_scalar_as_u64(src, p.a_dtype, idx);
+}
+
+inline void window_store(device uchar *out, constant TypedIntParams &, ulong idx, float v) {
+    ((device float *)out)[idx] = v;
+}
+inline void window_store(device uchar *out, constant TypedIntParams &p, ulong idx, ulong v) {
+    store_i64_as_scalar(out, p.out_dtype, idx, long(v));
+}
+
+inline float window_sum(constant TypedIntParams &, float x, float y) { return x + y; }
+inline ulong window_sum(constant TypedIntParams &p, ulong x, ulong y) {
+    if (p.flags == 0u) return x + y;
+    // F64 bits add up in F32, but a value that is alone keeps all its bits.
+    if ((y << 1) == 0ul) return x;
+    if ((x << 1) == 0ul) return y;
+    return f32_to_f64_bits(f64_bits_to_f32(x) + f64_bits_to_f32(y));
+}
+
 // NHWC sliding-window unfold/fold matching heme::window_params in backends/common/math.hpp.
+template <typename T>
 kernel void window_kernel(
-    device const float *src [[buffer(0)]],
-    device float *out [[buffer(1)]],
-    constant MetalSpec &spec [[buffer(2)]],
+    device const uchar *src [[buffer(0)]],
+    device uchar *out [[buffer(1)]],
+    constant TypedIntParams &p [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
+    constant MetalSpec &spec = p.spec;
     ulong i = ulong(gid);
     if (i >= spec.count) return;
     uint h = uint(spec.dims[1]);
@@ -2254,15 +2351,16 @@ kernel void window_kernel(
             uint x = col * stride_w + dx * dil_w;
             uint y = row * stride_h + dy * dil_h;
             if (x < pad_w || y < pad_h || (x - pad_w) >= w || (y - pad_h) >= h) {
-                out[ui] = 0.0f;
+                window_store(out, p, ui, T(0));
                 return;
             }
             ulong r = ulong(batch) * ulong(h) + ulong(y - pad_h);
-            out[ui] = src[(r * ulong(w) + ulong(x - pad_w)) * ulong(channels) + ulong(c)];
+            ulong at = (r * ulong(w) + ulong(x - pad_w)) * ulong(channels) + ulong(c);
+            window_store(out, p, ui, window_load<T>(src, p, at));
         } else {
             uint t1 = t / w; uint x = (t - t1 * w) + pad_w;
             uint batch = t1 / h; uint y = (t1 - batch * h) + pad_h;
-            float sum = 0.0f;
+            T sum = T(0);
             for (uint dy = kh; dy-- > 0u;) {
                 uint oy = dy * dil_h;
                 if (oy > y || (y - oy) % stride_h != 0u) continue;
@@ -2274,10 +2372,11 @@ kernel void window_kernel(
                     uint col = (x - ox) / stride_w;
                     if (col >= out_w) continue;
                     ulong patch = (ulong(batch) * ulong(out_h) + ulong(r)) * ulong(out_w) + ulong(col);
-                    sum += src[((patch * ulong(kh) + ulong(dy)) * ulong(kw) + ulong(dx)) * ulong(channels) + ulong(c)];
+                    ulong at = ((patch * ulong(kh) + ulong(dy)) * ulong(kw) + ulong(dx)) * ulong(channels) + ulong(c);
+                    sum = window_sum(p, sum, window_load<T>(src, p, at));
                 }
             }
-            out[ui] = sum;
+            window_store(out, p, ui, sum);
         }
         return;
     }
@@ -2297,17 +2396,18 @@ kernel void window_kernel(
         uint x = col * stride_w + dx * dil_w;
         uint y = row * stride_h + dy * dil_h;
         if (x < pad_w || y < pad_h || (x - pad_w) >= w || (y - pad_h) >= h) {
-            out[idx_orig] = 0.0f;
+            window_store(out, p, idx_orig, T(0));
             return;
         }
         ulong r = batch * ulong(h) + ulong(y - pad_h);
-        out[idx_orig] = src[(r * ulong(w) + ulong(x - pad_w)) * ulong(channels) + ulong(c)];
+        ulong at = (r * ulong(w) + ulong(x - pad_w)) * ulong(channels) + ulong(c);
+        window_store(out, p, idx_orig, window_load<T>(src, p, at));
     } else {
         uint x = uint(t % ulong(w)) + pad_w;
         t /= ulong(w);
         uint y = uint(t % ulong(h)) + pad_h;
         ulong batch = t / ulong(h);
-        float sum = 0.0f;
+        T sum = T(0);
         for (uint dy = kh; dy-- > 0u;) {
             uint oy = dy * dil_h;
             if (oy > y || (y - oy) % stride_h != 0u) continue;
@@ -2319,12 +2419,16 @@ kernel void window_kernel(
                 uint col = (x - ox) / stride_w;
                 if (ulong(col) >= spec.cols) continue;
                 ulong patch = (batch * spec.rows + ulong(r)) * spec.cols + ulong(col);
-                sum += src[((patch * ulong(kh) + ulong(dy)) * ulong(kw) + ulong(dx)) * ulong(channels) + ulong(c)];
+                ulong at = ((patch * ulong(kh) + ulong(dy)) * ulong(kw) + ulong(dx)) * ulong(channels) + ulong(c);
+                sum = window_sum(p, sum, window_load<T>(src, p, at));
             }
         }
-        out[idx_orig] = sum;
+        window_store(out, p, idx_orig, sum);
     }
 }
+
+template [[host_name("window_kernel")]] kernel decltype(window_kernel<float>) window_kernel<float>;
+template [[host_name("window_typed_kernel")]] kernel decltype(window_kernel<ulong>) window_kernel<ulong>;
 
 kernel void slice_kernel(
     device const float *src [[buffer(0)]],
@@ -2747,7 +2851,7 @@ kernel void reduce_small_rows_kernel(
                 best_i = j;
             }
         }
-        out[row] = float(best_i);
+        store_i64_as_scalar((device uchar *)out, uint(spec.dtype), row, long(best_i));
     }
 }
 
@@ -3041,7 +3145,7 @@ kernel void reduce_ext_kernel(
                     rh = true;
                 }
             }
-            out[row] = float(ri);
+            store_i64_as_scalar((device uchar *)out, uint(spec.dtype), row, long(ri));
         }
     }
 }
@@ -3138,21 +3242,23 @@ kernel void index_add_kernel(
     }
 }
 
+template <typename T>
 kernel void topk_indices_kernel(
-    device const float *x [[buffer(0)]],
-    device float *out [[buffer(1)]],
-    constant MetalSpec &spec [[buffer(2)]],
+    device const uchar *x [[buffer(0)]],
+    device uchar *out [[buffer(1)]],
+    constant TypedIntParams &p [[buffer(2)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_id [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float s_f[8];
+    threadgroup T s_f[8];
     threadgroup ulong s_i[8];
     threadgroup uchar s_v[8];
-    threadgroup float prev_v_shared;
+    threadgroup T prev_v_shared;
     threadgroup ulong prev_i_shared;
 
+    constant MetalSpec &spec = p.spec;
     ulong outer = spec.rows;
     ulong cols = spec.cols;
     ulong k_val = spec.left[0];
@@ -3168,13 +3274,14 @@ kernel void topk_indices_kernel(
     ulong dst_start = o * k_val * inner + m;
 
     for (ulong r = 0ul; r < k_val; ++r) {
-        float best_v = 0.0f;
+        T best_v = T(0);
         ulong best_i = 0ul;
         uint has_u = 0u;
-        float pv = (r > 0ul) ? prev_v_shared : 0.0f;
+        T pv = (r > 0ul) ? prev_v_shared : T(0);
         ulong pi = (r > 0ul) ? prev_i_shared : 0ul;
         for (ulong j = ulong(tid); j < cols; j += ulong(TG_SIZE)) {
-            float v = x[src_start + j * inner];
+            T v;
+            load_topk(x, p, src_start + j * inner, largest, v);
             if (r > 0ul && !topk_better(pv, pi, v, j, largest)) continue;
             if (has_u == 0u || topk_better(v, j, best_v, best_i, largest)) {
                 best_v = v;
@@ -3183,9 +3290,8 @@ kernel void topk_indices_kernel(
             }
         }
         for (ushort off = 16u; off > 0u; off >>= 1u) {
-            float ov = simd_shuffle_xor(best_v, off);
-            uint2 ip = as_type<uint2>(best_i);
-            ulong oi = as_type<ulong>(uint2(simd_shuffle_xor(ip.x, off), simd_shuffle_xor(ip.y, off)));
+            T ov = shuffle_xor(best_v, off);
+            ulong oi = shuffle_xor(best_i, off);
             uint oh = simd_shuffle_xor(has_u, off);
             if (oh != 0u && (has_u == 0u || topk_better(ov, oi, best_v, best_i, largest))) {
                 best_v = ov;
@@ -3200,7 +3306,7 @@ kernel void topk_indices_kernel(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
-            float rv = 0.0f;
+            T rv = T(0);
             ulong ri = 0ul;
             bool rh = false;
             for (uint w = 0u; w < 8u; ++w) {
@@ -3212,11 +3318,16 @@ kernel void topk_indices_kernel(
             }
             prev_v_shared = rv;
             prev_i_shared = ri;
-            out[dst_start + r * inner] = float(ri);
+            store_i64_as_scalar(out, p.out_dtype, dst_start + r * inner, long(ri));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+template [[host_name("topk_indices_kernel")]]
+kernel decltype(topk_indices_kernel<float>) topk_indices_kernel<float>;
+template [[host_name("topk_indices_typed_kernel")]]
+kernel decltype(topk_indices_kernel<ulong>) topk_indices_kernel<ulong>;
 
 // --- Apple Silicon Metal 3 simdgroup_matrix Tiled GEMM, Split-K & GEMV ---
 
@@ -11168,17 +11279,10 @@ kernel void cross_entropy_rows_kernel(
 
 // --- Native Exact Integer Kernels (zero f32_tmp truncation for I64/U64/I32/U32/I16/U16/I8/U8/BOOL) ---
 
-inline void m_strided_offsets(constant MetalSpec &s, ulong idx, thread ulong &oa, thread ulong &ob) {
-    if (s.rank == 0ul) { oa = idx; ob = idx; return; }
-    ulong rem = idx;
-    oa = 0ul; ob = 0ul;
-    for (int d = int(s.rank) - 1; d >= 0; --d) {
-        ulong dim = s.dims[d];
-        ulong c = rem % dim;
-        rem /= dim;
-        oa += c * s.left[d];
-        ob += c * s.right[d];
-    }
+inline ulong int_pow(ulong base, ulong exp) {
+    ulong acc = 1ul;
+    for (; exp != 0ul; exp >>= 1, base *= base) if ((exp & 1ul) != 0ul) acc *= base;
+    return acc;
 }
 
 kernel void typed_int_unary_kernel(
@@ -11189,7 +11293,7 @@ kernel void typed_int_unary_kernel(
 {
     ulong i = ulong(gid);
     if (i >= p.spec.count) return;
-    if (is_unsigned_dtype_m(p.a_dtype)) {
+    if (p.flags != 0u) {
         ulong x = load_scalar_as_u64(a, p.a_dtype, i);
         ulong y = x;
         if (p.spec.op == OP_NEG) y = ulong(-long(x));
@@ -11219,8 +11323,8 @@ kernel void typed_int_binary_kernel(
     ulong i = ulong(gid);
     if (i >= p.spec.count) return;
     ulong ia = 0ul, ib = 0ul;
-    m_strided_offsets(p.spec, i, ia, ib);
-    if (is_unsigned_dtype_m(p.a_dtype) && is_unsigned_dtype_m(p.b_dtype)) {
+    strided_offsets(p.spec, i, ia, ib);
+    if (p.flags != 0u) {
         ulong va = load_scalar_as_u64(a, p.a_dtype, ia);
         ulong vb = load_scalar_as_u64(b, p.b_dtype, ib);
         ulong y = 0ul;
@@ -11229,6 +11333,7 @@ kernel void typed_int_binary_kernel(
             case OP_SUB: y = va - vb; break;
             case OP_MUL: y = va * vb; break;
             case OP_DIV: y = vb != 0ul ? (va / vb) : 0ul; break;
+            case OP_POW: y = int_pow(va, vb); break;
             case OP_MAX: y = va > vb ? va : vb; break;
             case OP_MIN: y = va < vb ? va : vb; break;
             case OP_EQ:  y = va == vb ? 1ul : 0ul; break;
@@ -11249,6 +11354,7 @@ kernel void typed_int_binary_kernel(
             case OP_SUB: y = va - vb; break;
             case OP_MUL: y = va * vb; break;
             case OP_DIV: y = vb != 0l ? (va / vb) : 0l; break;
+            case OP_POW: y = vb < 0l ? 0l : long(int_pow(ulong(va), ulong(vb))); break;
             case OP_MAX: y = va > vb ? va : vb; break;
             case OP_MIN: y = va < vb ? va : vb; break;
             case OP_EQ:  y = va == vb ? 1l : 0l; break;
@@ -11263,32 +11369,41 @@ kernel void typed_int_binary_kernel(
     }
 }
 
-kernel void typed_int_select_kernel(
-    device const uchar *a [[buffer(0)]],
-    device const uchar *b [[buffer(1)]],
-    device const uchar *c [[buffer(2)]],
-    device uchar *out [[buffer(3)]],
-    constant TypedIntParams &p [[buffer(4)]],
-    uint gid [[thread_position_in_grid]])
-{
-    ulong i = ulong(gid);
-    if (i >= p.spec.count) return;
-    ulong ia = i, ib = i, ic = i;
-    if (p.spec.rank > 0ul) {
-        ulong rem = i;
-        ia = 0ul; ib = 0ul; ic = 0ul;
-        for (int d = int(p.spec.rank) - 1; d >= 0; --d) {
-            ulong dim = p.spec.dims[d];
-            ulong cc = rem % dim;
-            rem /= dim;
-            ia += cc * p.spec.left[d];
-            ib += cc * p.spec.right[d];
-            ic += cc * p.spec.left[d + 8];
+inline bool int_better(constant TypedIntParams &p, ulong v, ulong best) {
+    ulong sign = p.flags != 0u ? 0ul : 1ul << 63; // flipping the sign bit orders signed values as unsigned ones
+    bool is_max = p.spec.op == OP_REDUCE_MAX || p.spec.op == OP_ARGMAX;
+    return is_max ? (v ^ sign) > (best ^ sign) : (v ^ sign) < (best ^ sign);
+}
+
+// Reduces the columns first, first + step, ... of the row at `start`; `pos` is the first column with the best value.
+inline void int_reduce(device const uchar *a, constant TypedIntParams &p, ulong start, ulong first, ulong step,
+                       thread ulong &acc, thread ulong &pos) {
+    ulong cols = p.spec.cols, inner = p.spec.inner;
+    acc = load_scalar_as_u64(a, p.a_dtype, start + first * inner);
+    pos = first;
+    if (p.spec.op == OP_SUM || p.spec.op == OP_MEAN) {
+        for (ulong j = first + step; j < cols; j += step) acc += load_scalar_as_u64(a, p.a_dtype, start + j * inner);
+    } else if (p.spec.op == OP_REDUCE_PROD) {
+        for (ulong j = first + step; j < cols; j += step) acc *= load_scalar_as_u64(a, p.a_dtype, start + j * inner);
+    } else {
+        for (ulong j = first + step; j < cols; j += step) {
+            ulong v = load_scalar_as_u64(a, p.a_dtype, start + j * inner);
+            if (int_better(p, v, acc)) { acc = v; pos = j; }
         }
     }
-    bool cond = load_scalar_as_i64(a, p.a_dtype, ia) != 0l;
-    long v = cond ? load_scalar_as_i64(b, p.b_dtype, ib) : load_scalar_as_i64(c, p.c_dtype, ic);
-    store_i64_as_scalar(out, p.out_dtype, i, v);
+}
+
+// Not inlined: the compiler would do this slow 64-bit division ahead of the test for MEAN, so for every op.
+__attribute__((noinline)) ulong int_mean(ulong sum, ulong cols, bool is_unsigned) {
+    bool negative = !is_unsigned && long(sum) < 0l;
+    ulong mean = (negative ? 0ul - sum : sum) / cols;
+    return negative ? 0ul - mean : mean;
+}
+
+inline void store_int_reduce(device uchar *out, constant TypedIntParams &p, ulong row, ulong acc, ulong pos) {
+    if (p.spec.op == OP_MEAN) acc = int_mean(acc, p.spec.cols, p.flags != 0u);
+    if (p.spec.op == OP_ARGMAX || p.spec.op == OP_ARGMIN) acc = pos;
+    store_i64_as_scalar(out, p.out_dtype, row, long(acc));
 }
 
 kernel void typed_int_reduce_kernel(
@@ -11297,75 +11412,140 @@ kernel void typed_int_reduce_kernel(
     constant TypedIntParams &p [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    ulong out_idx = ulong(gid);
-    if (out_idx >= p.spec.count) return;
-    ulong cols = p.spec.cols, inner = p.spec.inner;
-    ulong outer = out_idx / inner;
-    ulong ii = out_idx % inner;
-    ulong base = outer * cols * inner + ii;
-
-    if (is_unsigned_dtype_m(p.a_dtype)) {
-        if (p.spec.op == OP_SUM || p.spec.op == OP_MEAN) {
-            ulong acc = 0ul;
-            for (ulong c = 0ul; c < cols; ++c) acc += load_scalar_as_u64(a, p.a_dtype, base + c * inner);
-            store_i64_as_scalar(out, p.out_dtype, out_idx, long(p.spec.op == OP_MEAN ? (acc / cols) : acc));
-            return;
-        }
-        if (p.spec.op == OP_REDUCE_PROD) {
-            ulong acc = 1ul;
-            for (ulong c = 0ul; c < cols; ++c) acc *= load_scalar_as_u64(a, p.a_dtype, base + c * inner);
-            store_i64_as_scalar(out, p.out_dtype, out_idx, long(acc));
-            return;
-        }
-        ulong best = load_scalar_as_u64(a, p.a_dtype, base);
-        ulong bi = 0ul;
-        bool is_max = (p.spec.op == OP_REDUCE_MAX || p.spec.op == OP_ARGMAX);
-        for (ulong c = 1ul; c < cols; ++c) {
-            ulong v = load_scalar_as_u64(a, p.a_dtype, base + c * inner);
-            if ((is_max && v > best) || (!is_max && v < best)) { best = v; bi = c; }
-        }
-        store_i64_as_scalar(out, p.out_dtype, out_idx, long((p.spec.op == OP_ARGMAX || p.spec.op == OP_ARGMIN) ? bi : best));
-        return;
-    }
-
-    if (p.spec.op == OP_SUM || p.spec.op == OP_MEAN) {
-        long acc = 0l;
-        for (ulong c = 0ul; c < cols; ++c) acc += load_scalar_as_i64(a, p.a_dtype, base + c * inner);
-        store_i64_as_scalar(out, p.out_dtype, out_idx, p.spec.op == OP_MEAN ? (acc / long(cols)) : acc);
-        return;
-    }
-    if (p.spec.op == OP_REDUCE_PROD) {
-        long acc = 1l;
-        for (ulong c = 0ul; c < cols; ++c) acc *= load_scalar_as_i64(a, p.a_dtype, base + c * inner);
-        store_i64_as_scalar(out, p.out_dtype, out_idx, acc);
-        return;
-    }
-    long best = load_scalar_as_i64(a, p.a_dtype, base);
-    ulong bi = 0ul;
-    bool is_max = (p.spec.op == OP_REDUCE_MAX || p.spec.op == OP_ARGMAX);
-    for (ulong c = 1ul; c < cols; ++c) {
-        long v = load_scalar_as_i64(a, p.a_dtype, base + c * inner);
-        if ((is_max && v > best) || (!is_max && v < best)) { best = v; bi = c; }
-    }
-    store_i64_as_scalar(out, p.out_dtype, out_idx, (p.spec.op == OP_ARGMAX || p.spec.op == OP_ARGMIN) ? long(bi) : best);
+    ulong row = ulong(gid);
+    if (row >= p.spec.count) return;
+    ulong acc, pos;
+    int_reduce(a, p, row_start(row, p.spec.cols, p.spec.inner), 0ul, 1ul, acc, pos);
+    store_int_reduce(out, p, row, acc, pos);
 }
 
-kernel void typed_int_gather_kernel(
+// The same with one threadgroup per row, for a few rows of at least TG_SIZE columns.
+kernel void typed_int_reduce_long_kernel(
     device const uchar *a [[buffer(0)]],
     device uchar *out [[buffer(1)]],
     constant TypedIntParams &p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup ulong part_acc[TG_SIZE];
+    threadgroup ulong part_pos[TG_SIZE];
+    ulong row = ulong(tgid);
+    if (row >= p.spec.count) return;
+    ulong acc, pos;
+    int_reduce(a, p, row_start(row, p.spec.cols, p.spec.inner), ulong(tid), ulong(TG_SIZE), acc, pos);
+    part_acc[tid] = acc;
+    part_pos[tid] = pos;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u) return;
+    for (uint w = 1u; w < TG_SIZE; ++w) {
+        ulong v = part_acc[w], i = part_pos[w];
+        if (p.spec.op == OP_SUM || p.spec.op == OP_MEAN) acc += v;
+        else if (p.spec.op == OP_REDUCE_PROD) acc *= v;
+        else if (int_better(p, v, acc) || (v == acc && i < pos)) { acc = v; pos = i; }
+    }
+    store_int_reduce(out, p, row, acc, pos);
+}
+
+// Every op that only moves values. The backend passes a float dtype as the unsigned integer of the same size, which
+// keeps all bits, and the value for elements without a source in `spec.flags`.
+kernel void typed_move_kernel(
+    device const uchar *a [[buffer(0)]],
+    device const uchar *b [[buffer(1)]],
+    device const uchar *c [[buffer(2)]],
+    device uchar *out [[buffer(3)]],
+    constant TypedIntParams &p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    constant MetalSpec &s = p.spec;
+    if (ulong(gid) >= s.count) return;
+    device const uchar *src = a;
+    uint dtype = p.a_dtype;
+    ulong pos = ulong(gid);
+    bool found = true;
+    if (s.op == OP_GATHER) {
+        pos = strided_offset(s, pos, s.left);
+    } else if (s.op == OP_SELECT) {
+        bool cond = is_int_dtype_m(p.a_dtype) ? load_scalar_as_u64(a, p.a_dtype, pos) != 0ul
+                                              : (load_scalar_as_f64_bits(a, p.a_dtype, pos) << 1) != 0ul;
+        src = cond ? b : c;
+        dtype = cond ? p.b_dtype : p.c_dtype;
+    } else {
+        // Row `o`, position `j` on the axis, position `k` inside it; `src_axis` is the length of the source's axis.
+        uint inner = uint(s.inner);
+        uint axis = uint(s.op == OP_PAD ? s.cols + s.left[0] + s.left[1] : s.cols);
+        uint t = gid / inner;
+        ulong k = ulong(gid - t * inner);
+        ulong o = ulong(t / axis);
+        ulong j = ulong(t % axis);
+        ulong src_axis = s.left[0];
+        if (s.op == OP_SLICE) {
+            j = s.left[1] + j * s.left[2];
+        } else if (s.op == OP_CONCAT) {
+            if (j >= src_axis) {
+                j -= src_axis;
+                src_axis = s.left[1];
+                src = b;
+                dtype = p.b_dtype;
+            }
+        } else if (s.op == OP_PAD) {
+            ulong before = s.left[0];
+            src_axis = s.cols;
+            if (j >= before && j < before + src_axis) j -= before;
+            else if (s.left[2] == PAD_CONSTANT) found = false;
+            else if (s.left[2] == PAD_REFLECT) j = j < before ? before - j : src_axis - 2ul - (j - before - src_axis);
+            else j = j < before ? 0ul : src_axis - 1ul;
+        } else {
+            found = load_index(b, p.b_dtype, s.op == OP_GATHER_AXIS ? pos : j, src_axis, j);
+        }
+        pos = (o * src_axis + j) * ulong(inner) + k;
+    }
+    store_i64_as_scalar(out, p.out_dtype, gid, long(found ? load_scalar_as_u64(src, dtype, pos) : s.flags));
+}
+
+// SCATTER_ADD and INDEX_ADD into a 32-bit or 64-bit integer buffer, or into F32.
+kernel void typed_add_kernel(
+    device const uchar *index [[buffer(0)]],
+    device const uchar *src [[buffer(1)]],
+    device atomic_uint *out [[buffer(2)]],
+    constant TypedIntParams &p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    constant MetalSpec &s = p.spec;
+    ulong i = ulong(gid);
+    if (i >= s.rows * s.cols * s.inner) return;
+    uint inner = uint(s.inner);
+    uint axis = uint(s.cols);
+    uint t = gid / inner;
+    ulong idx = 0ul;
+    if (!load_index(index, p.b_dtype, s.op == OP_SCATTER_ADD ? i : ulong(t % axis), s.left[0], idx)) return;
+    ulong pos = (ulong(t / axis) * s.left[0] + idx) * s.inner + ulong(gid - t * inner);
+    if (p.out_dtype == DTYPE_F32) {
+        atomic_add_f32(&out[pos], load_scalar_as_f32(src, p.c_dtype, i));
+        return;
+    }
+    uint2 v = as_type<uint2>(load_scalar_as_u64(src, p.c_dtype, i));
+    if (p.out_dtype == DTYPE_I32 || p.out_dtype == DTYPE_U32) {
+        atomic_fetch_add_explicit(&out[pos], v.x, memory_order_relaxed);
+        return;
+    }
+    // No 64-bit atomics: add the low half, then the high half plus the carry. The order does not matter.
+    uint low = atomic_fetch_add_explicit(&out[2ul * pos], v.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(&out[2ul * pos + 1ul], v.y + (low + v.x < low ? 1u : 0u), memory_order_relaxed);
+}
+
+// Last step of a SCATTER_ADD or INDEX_ADD that adds in F32: an element the sum did not change keeps its exact value.
+kernel void merge_f32_sum_kernel(
+    device const uchar *a [[buffer(0)]],
+    device const float *sum [[buffer(1)]],
+    device uchar *out [[buffer(2)]],
+    constant CastParams &p [[buffer(3)]],
     uint gid [[thread_position_in_grid]])
 {
     ulong i = ulong(gid);
-    if (i >= p.spec.count) return;
-    ulong rem = i, src = 0ul;
-    for (int d = int(p.spec.rank) - 1; d >= 0; --d) {
-        ulong dim = p.spec.dims[d];
-        ulong c = rem % dim;
-        rem /= dim;
-        src += c * p.spec.left[d];
-    }
-    store_i64_as_scalar(out, p.out_dtype, i, load_scalar_as_i64(a, p.a_dtype, src));
+    if (i >= p.count) return;
+    bool changed = as_type<uint>(sum[i]) != as_type<uint>(load_scalar_as_f32(a, p.src_dtype, i));
+    store_f64_bits_as_scalar(out, p.dst_dtype, i,
+                             changed ? f32_to_f64_bits(sum[i]) : load_scalar_as_f64_bits(a, p.src_dtype, i));
 }
 
 kernel void typed_int_matmul_kernel(
@@ -11383,7 +11563,7 @@ kernel void typed_int_matmul_kernel(
     ulong rem = i % dst_elems;
     ulong r = rem / N, c = rem % N;
     ulong ab = 0ul, bb = 0ul;
-    if (p.spec.rank > 0ul) m_strided_offsets(p.spec, batch, ab, bb);
+    strided_offsets(p.spec, batch, ab, bb);
     ulong a_base = ab * M * K;
     ulong b_base = bb * K * N;
     bool trans_a = (p.flags & 1u) != 0u;

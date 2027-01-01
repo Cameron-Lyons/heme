@@ -1601,6 +1601,7 @@ struct CompiledMetalPlan {
     bool has_mps = false;
     bool has_custom = false;
     bool skip_initial_invalid_clear = false;
+    bool owns_copies = false; // the plan may be gone before the GPU is done with its buffers
     std::vector<uint8_t> elided_slots;
     std::vector<uint8_t> param_arena;
     std::vector<id<MTLBuffer> __unsafe_unretained> buf_arena;
@@ -1680,6 +1681,7 @@ struct Metal {
     id<MTLComputePipelineState> pso_copy_bytes = nil;
     id<MTLComputePipelineState> pso_zero_bytes = nil;
     id<MTLComputePipelineState> pso_window = nil;
+    id<MTLComputePipelineState> pso_window_typed = nil;
     id<MTLComputePipelineState> pso_window_unfold_vec4 = nil;
     id<MTLComputePipelineState> pso_window_fold_vec4 = nil;
     id<MTLComputePipelineState> pso_slice = nil;
@@ -1705,6 +1707,7 @@ struct Metal {
     id<MTLComputePipelineState> pso_index_select = nil;
     id<MTLComputePipelineState> pso_index_add = nil;
     id<MTLComputePipelineState> pso_topk_indices = nil;
+    id<MTLComputePipelineState> pso_topk_indices_typed = nil;
     id<MTLComputePipelineState> pso_cast_scalar = nil;
     id<MTLComputePipelineState> pso_cast_vec4 = nil;
     id<MTLComputePipelineState> pso_dequant_block = nil;
@@ -1755,9 +1758,11 @@ struct Metal {
     id<MTLComputePipelineState> pso_cross_entropy_rows = nil;
     id<MTLComputePipelineState> pso_typed_int_unary = nil;
     id<MTLComputePipelineState> pso_typed_int_binary = nil;
-    id<MTLComputePipelineState> pso_typed_int_select = nil;
     id<MTLComputePipelineState> pso_typed_int_reduce = nil;
-    id<MTLComputePipelineState> pso_typed_int_gather = nil;
+    id<MTLComputePipelineState> pso_typed_int_reduce_long = nil;
+    id<MTLComputePipelineState> pso_typed_move = nil;
+    id<MTLComputePipelineState> pso_typed_add = nil;
+    id<MTLComputePipelineState> pso_merge_f32_sum = nil;
     id<MTLComputePipelineState> pso_typed_int_matmul = nil;
     id<MTLComputePipelineState> pso_layernorm_fwd_warp = nil;
     id<MTLComputePipelineState> pso_layernorm_fwd_block = nil;
@@ -2045,6 +2050,7 @@ struct Metal {
                 {&pso_copy_bytes,                @"copy_bytes_kernel"},
                 {&pso_zero_bytes,                @"zero_bytes_kernel"},
                 {&pso_window,                    @"window_kernel"},
+                {&pso_window_typed,              @"window_typed_kernel"},
                 {&pso_window_unfold_vec4,        @"window_unfold_vec4_kernel"},
                 {&pso_window_fold_vec4,          @"window_fold_vec4_kernel"},
                 {&pso_slice,                     @"slice_kernel"},
@@ -2070,6 +2076,7 @@ struct Metal {
                 {&pso_index_select,              @"index_select_kernel"},
                 {&pso_index_add,                 @"index_add_kernel"},
                 {&pso_topk_indices,              @"topk_indices_kernel"},
+                {&pso_topk_indices_typed,        @"topk_indices_typed_kernel"},
                 {&pso_cast_scalar,               @"cast_scalar_kernel"},
                 {&pso_cast_vec4,                 @"cast_vec4_kernel"},
                 {&pso_dequant_block,             @"dequant_block_kernel"},
@@ -2137,9 +2144,11 @@ struct Metal {
                 {&pso_cross_entropy_rows,        @"cross_entropy_rows_kernel"},
                 {&pso_typed_int_unary,           @"typed_int_unary_kernel"},
                 {&pso_typed_int_binary,          @"typed_int_binary_kernel"},
-                {&pso_typed_int_select,          @"typed_int_select_kernel"},
                 {&pso_typed_int_reduce,          @"typed_int_reduce_kernel"},
-                {&pso_typed_int_gather,          @"typed_int_gather_kernel"},
+                {&pso_typed_int_reduce_long,     @"typed_int_reduce_long_kernel"},
+                {&pso_typed_move,                @"typed_move_kernel"},
+                {&pso_typed_add,                 @"typed_add_kernel"},
+                {&pso_merge_f32_sum,             @"merge_f32_sum_kernel"},
                 {&pso_typed_int_matmul,          @"typed_int_matmul_kernel"},
             };
             for (const auto &e : entries) {
@@ -2468,20 +2477,24 @@ struct Metal {
                     (hb && slots[s.b].dtype != HE_DTYPE_F32) ||
                     (hc && slots[s.c].dtype != HE_DTYPE_F32);
                 if (any_non_f32) {
-                    if (ha && slots[s.a].dtype != HE_DTYPE_F32) {
-                        const size_t b = static_cast<size_t>(slots[s.a].spec.count) * sizeof(float);
+                    // Mixed F64 ops stage as F64, F32 operands included; BOOL sums need 64 bits.
+                    const auto is_f64 = [&](uint64_t sid) { return slots[sid].dtype == HE_DTYPE_F64; };
+                    const bool f64 = is_f64(j) || (ha && is_f64(s.a)) || (hb && is_f64(s.b)) || (hc && is_f64(s.c));
+                    const size_t width = f64 ? 8 : 4;
+                    if (ha && (f64 || slots[s.a].dtype != HE_DTYPE_F32)) {
+                        const size_t b = static_cast<size_t>(slots[s.a].spec.count) * width;
                         if (b > max_f32_a) max_f32_a = b;
                     }
-                    if (hb && slots[s.b].dtype != HE_DTYPE_F32) {
-                        const size_t b = static_cast<size_t>(slots[s.b].spec.count) * sizeof(float);
+                    if (hb && (f64 || slots[s.b].dtype != HE_DTYPE_F32)) {
+                        const size_t b = static_cast<size_t>(slots[s.b].spec.count) * width;
                         if (b > max_f32_b) max_f32_b = b;
                     }
-                    if (hc && slots[s.c].dtype != HE_DTYPE_F32) {
-                        const size_t b = static_cast<size_t>(slots[s.c].spec.count) * sizeof(float);
+                    if (hc && (f64 || slots[s.c].dtype != HE_DTYPE_F32)) {
+                        const size_t b = static_cast<size_t>(slots[s.c].spec.count) * width;
                         if (b > max_f32_c) max_f32_c = b;
                     }
-                    if (slots[j].dtype != HE_DTYPE_F32) {
-                        const size_t b = static_cast<size_t>(s.count) * sizeof(float);
+                    if (f64 || slots[j].dtype != HE_DTYPE_F32) {
+                        const size_t b = static_cast<size_t>(s.count) * (slots[j].dtype == HE_DTYPE_BOOL ? 8 : width);
                         if (b > max_f32_out) max_f32_out = b;
                     }
                 }
@@ -3097,11 +3110,19 @@ struct Metal {
         return HE_OK;
     }
 
+    void emit_topk(CompiledMetalPlan &plan, id<MTLComputePipelineState> pso, const BufBinding *bs,
+                   const TypedIntParams &tp) {
+        add_compute_grid(plan, pso, bs, 2, &tp, sizeof(tp), 2,
+                         MTLSizeMake(static_cast<NSUInteger>(tp.spec.rows * tp.spec.inner), 1, 1),
+                         MTLSizeMake(kMetalTgSize, 1, 1));
+    }
+
     int emit_op_f32_buffers(CompiledMetalPlan &plan, const HemeSpec &s,
                             id<MTLBuffer> buf_a, NSUInteger off_a,
                             id<MTLBuffer> buf_b, NSUInteger off_b,
                             id<MTLBuffer> buf_c, NSUInteger off_c,
-                            id<MTLBuffer> buf_out, NSUInteger off_out) {
+                            id<MTLBuffer> buf_out, NSUInteger off_out,
+                            uint32_t index_dt = HE_DTYPE_F32) {
         if (s.op == HE_COPY) {
             if (is_aligned16(off_a) && is_aligned16(off_out)) {
                 ElemOpParams ep{s.count, static_cast<uint32_t>(HE_COPY), HE_DTYPE_F32};
@@ -3240,7 +3261,9 @@ struct Metal {
                     return HE_OK;
                 }
             }
-            add_compute_1d(plan, pso_window, bs, 2, &s, sizeof(s), 2, s.count);
+            TypedIntParams tp{};
+            tp.spec = s;
+            add_compute_1d(plan, pso_window, bs, 2, &tp, sizeof(tp), 2, s.count);
             return HE_OK;
         }
         if (s.op == HE_SLICE) {
@@ -3317,10 +3340,12 @@ struct Metal {
                     return HE_OK;
                 }
             }
+            HemeSpec typed = s;
+            typed.dtype = index_dt;
             if (s.cols <= 32 && s.count >= 256) {
-                add_compute_1d(plan, pso_reduce_small_rows, bs, 2, &s, sizeof(s), 2, s.count);
+                add_compute_1d(plan, pso_reduce_small_rows, bs, 2, &typed, sizeof(typed), 2, s.count);
             } else {
-                add_compute_grid(plan, pso_reduce_ext, bs, 2, &s, sizeof(s), 2,
+                add_compute_grid(plan, pso_reduce_ext, bs, 2, &typed, sizeof(typed), 2,
                                  MTLSizeMake(static_cast<NSUInteger>(s.count), 1, 1),
                                  MTLSizeMake(kMetalTgSize, 1, 1));
             }
@@ -3369,11 +3394,11 @@ struct Metal {
             return HE_OK;
         }
         if (s.op == HE_TOPK_INDICES) {
-            const uint64_t slices = s.rows * s.inner;
+            TypedIntParams tp{};
+            tp.spec = s;
+            tp.out_dtype = index_dt;
             BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-            add_compute_grid(plan, pso_topk_indices, bs, 2, &s, sizeof(s), 2,
-                             MTLSizeMake(static_cast<NSUInteger>(slices), 1, 1),
-                             MTLSizeMake(kMetalTgSize, 1, 1));
+            emit_topk(plan, pso_topk_indices, bs, tp);
             return HE_OK;
         }
         return HE_INVALID;
@@ -3766,67 +3791,160 @@ struct Metal {
             }
         }
 
-        // Native exact integer path (zero f32_tmp truncation for I64/U64/I32/U32/I16/U16/I8/U8/BOOL!).
-        const bool a_int = !ha || is_metal_int_dtype(slots[a_slot].dtype);
-        const bool b_int = !hb || is_metal_int_dtype(slots[b_slot].dtype);
-        const bool c_int = !hc || is_metal_int_dtype(slots[c_slot].dtype);
-        const bool out_int = is_metal_int_dtype(dst.dtype);
-        if (a_int && b_int && c_int && out_int) {
-            TypedIntParams tp{};
-            tp.spec = s;
-            tp.a_dtype = ha ? slots[a_slot].dtype : HE_DTYPE_I32;
-            tp.b_dtype = hb ? slots[b_slot].dtype : HE_DTYPE_I32;
-            tp.c_dtype = hc ? slots[c_slot].dtype : HE_DTYPE_I32;
-            tp.out_dtype = dst.dtype;
-            if (is_unary_op(s.op) &&
-                (s.op == HE_NEG || s.op == HE_ABS || s.op == HE_RELU || s.op == HE_POSITIVE ||
-                 s.op == HE_SQUARE || s.op == HE_SIGN)) {
+        const bool is_arg = s.op == HE_ARGMAX || s.op == HE_ARGMIN || s.op == HE_TOPK_INDICES;
+        const bool is_add = s.op == HE_SCATTER_ADD || s.op == HE_INDEX_ADD;
+        const bool is_gather = s.op == HE_GATHER_AXIS || s.op == HE_INDEX_SELECT;
+        const bool is_select = s.op == HE_SELECT;
+        // These kernels read and write in any order, so an input that shares memory with the output is copied first.
+        const bool pointwise = s.rank == 0 && (is_unary_op(s.op) || is_binary_op(s.op) || is_select);
+        const auto unshare = [&](bool used, uint64_t sid, id<MTLBuffer> __strong &buf, NSUInteger &off) -> int {
+            if (!used || !MetalScheduleState::ranges_overlap(dst, slots[sid])) return HE_OK;
+            if (pointwise && slots[sid].raw() == dst.raw() && slots[sid].dtype == dt) return HE_OK;
+            const uint64_t bytes = slots[sid].byte_size;
+            id<MTLBuffer> copy = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+            if (!copy) return HE_ALLOC;
+            plan.owns_copies = true;
+            CountParams cp{bytes, is_aligned16(off) ? 1ULL : 0ULL};
+            BufBinding bs[2] = {{buf, off, 0}, {copy, 0, 1}};
+            add_compute_1d(plan, pso_copy_bytes, bs, 2, &cp, sizeof(cp), 2, (bytes + 15ULL) >> 4);
+            buf = copy;
+            off = 0;
+            return HE_OK;
+        };
+        HE_TRY(unshare(ha, a_slot, buf_a, off_a));
+        HE_TRY(unshare(hb, b_slot, buf_b, off_b));
+        HE_TRY(unshare(hc, c_slot, buf_c, off_c));
+
+        // The value type, by the reference's rule: any F64 means F64, only integers mean 64-bit integers, the rest is
+        // F32. Index operands, the condition of SELECT, and the output of comparisons, ARG* and TOPK do not count.
+        const uint32_t dt_a = ha ? slots[a_slot].dtype : dt;
+        const uint32_t own = (is_arg || (s.op >= HE_EQ && s.op <= HE_GE)) ? dt_a : dt;
+        const uint32_t dt_b = hb ? slots[b_slot].dtype : own;
+        const uint32_t dt_c = hc ? slots[c_slot].dtype : own;
+        const uint32_t values[4] = {is_select ? own : dt_a, (is_add || is_gather) ? own : dt_b, dt_c, own};
+        const auto all = [&](auto pred) { return std::all_of(values, values + 4, pred); };
+        const bool any_f64 = !all([](uint32_t v) { return v != HE_DTYPE_F64; });
+        const bool all_int = all(is_metal_int_dtype);
+
+        TypedIntParams tp{};
+        tp.spec = s;
+        tp.a_dtype = dt_a;
+        tp.b_dtype = dt_b;
+        tp.c_dtype = dt_c;
+        tp.out_dtype = dt;
+        tp.flags = all([](uint32_t v) { return !is_signed_int_dtype(v); }) ? 1u : 0u;
+
+        if (is_add) {
+            // Atomics need 32 or 64 bits, so narrow integers add up in scratch. BOOL takes 64: any bit makes it true.
+            const uint32_t sum_dt = !all_int                          ? HE_DTYPE_F32
+                                    : dt == HE_DTYPE_BOOL             ? HE_DTYPE_I64
+                                    : dst.byte_size < 4ULL * s.count ? HE_DTYPE_I32
+                                                                      : dt;
+            const bool direct = sum_dt == dt && !any_f64;
+            const BufBinding sum = direct ? BufBinding{buf_out, off_out, 2} : BufBinding{f32_tmp_out, 0, 2};
+            emit_cast_buf(plan, dt_a, sum_dt, s.count, buf_a, off_a, sum.buf, sum.offset);
+            tp.out_dtype = sum_dt;
+            BufBinding bs[3] = {{buf_b, off_b, 0}, {buf_c, off_c, 1}, sum};
+            add_compute_1d(plan, pso_typed_add, bs, 3, &tp, sizeof(tp), 3, s.rows * s.cols * s.inner);
+            if (direct) return HE_OK;
+            if (all_int || all(is_native_vec_float)) {
+                emit_cast_buf(plan, sum_dt, dt, s.count, sum.buf, sum.offset, buf_out, off_out);
+            } else {
+                CastParams cp{s.count, dt_a, dt};
+                BufBinding bm[3] = {{buf_a, off_a, 0}, {sum.buf, sum.offset, 1}, {buf_out, off_out, 2}};
+                add_compute_1d(plan, pso_merge_f32_sum, bm, 3, &cp, sizeof(cp), 3, s.count);
+            }
+            return HE_OK;
+        }
+        if (s.op == HE_TOPK_INDICES && (all_int || any_f64)) {
+            BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
+            emit_topk(plan, pso_topk_indices_typed, bs, tp);
+            return HE_OK;
+        }
+        if (all_int) {
+            if (s.op == HE_NEG || s.op == HE_ABS || s.op == HE_RELU || s.op == HE_POSITIVE || s.op == HE_SQUARE ||
+                s.op == HE_SIGN || s.op == HE_FLOOR || s.op == HE_CEIL || s.op == HE_ROUND) {
                 BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
                 add_compute_1d(plan, pso_typed_int_unary, bs, 2, &tp, sizeof(tp), 2, s.count);
                 return HE_OK;
             }
-            if (is_binary_op(s.op) && s.op != HE_POW) {
+            if (is_binary_op(s.op)) {
                 BufBinding bs[3] = {{buf_a, off_a, 0}, {buf_b, off_b, 1}, {buf_out, off_out, 2}};
                 add_compute_1d(plan, pso_typed_int_binary, bs, 3, &tp, sizeof(tp), 3, s.count);
-                return HE_OK;
-            }
-            if (s.op == HE_SELECT) {
-                BufBinding bs[4] = {{buf_a, off_a, 0}, {buf_b, off_b, 1},
-                                    {buf_c, off_c, 2}, {buf_out, off_out, 3}};
-                add_compute_1d(plan, pso_typed_int_select, bs, 4, &tp, sizeof(tp), 4, s.count);
                 return HE_OK;
             }
             if (s.op == HE_SUM || s.op == HE_MEAN ||
                 (s.op >= HE_REDUCE_MAX && s.op <= HE_ARGMIN)) {
                 BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-                add_compute_1d(plan, pso_typed_int_reduce, bs, 2, &tp, sizeof(tp), 2, s.count);
-                return HE_OK;
-            }
-            if (s.op == HE_GATHER) {
-                BufBinding bs[2] = {{buf_a, off_a, 0}, {buf_out, off_out, 1}};
-                add_compute_1d(plan, pso_typed_int_gather, bs, 2, &tp, sizeof(tp), 2, s.count);
+                if (s.cols >= kMetalTgSize && s.count < kMetalTgSize) {
+                    add_compute_grid(plan, pso_typed_int_reduce_long, bs, 2, &tp, sizeof(tp), 2,
+                                     MTLSizeMake(static_cast<NSUInteger>(s.count), 1, 1),
+                                     MTLSizeMake(kMetalTgSize, 1, 1));
+                } else {
+                    add_compute_1d(plan, pso_typed_int_reduce, bs, 2, &tp, sizeof(tp), 2, s.count);
+                }
                 return HE_OK;
             }
         }
 
-        // General FP32 staging fallback for other non-F32 combinations (e.g. FP8/mixed-dtype).
+        // What is left moves values with their bits intact, or computes in F32. Mixed types first meet in F64 or F32.
+        const bool is_window = s.op == HE_UNFOLD || s.op == HE_FOLD;
+        const bool is_move = is_gather || is_select ||
+                             ((all_int || any_f64) && (is_window || s.op == HE_GATHER || s.op == HE_SLICE ||
+                                                       s.op == HE_CONCAT || s.op == HE_PAD));
+        const uint32_t meet = (is_move && any_f64) ? HE_DTYPE_F64 : HE_DTYPE_F32;
+        const bool stage = !is_move || !(all_int || all([&](uint32_t v) { return v == values[0]; }));
         id<MTLBuffer> ea = buf_a, eb = buf_b, ec = buf_c, eo = buf_out;
         NSUInteger eoa = off_a, eob = off_b, eoc = off_c, eoo = off_out;
-        auto stage_in = [&](bool present, uint64_t sid, id<MTLBuffer> __strong &b, NSUInteger &o,
+        auto stage_in = [&](bool value, uint64_t sid, uint32_t &edt, id<MTLBuffer> __strong &b, NSUInteger &o,
                             id<MTLBuffer> tmp) {
-            if (present && slots[sid].dtype != HE_DTYPE_F32) {
-                emit_cast_buf(plan, slots[sid].dtype, HE_DTYPE_F32, slots[sid].spec.count, b, o, tmp, 0);
-                b = tmp; o = 0;
+            if (stage && value && edt != meet) {
+                emit_cast_buf(plan, edt, meet, slots[sid].spec.count, b, o, tmp, 0);
+                b = tmp; o = 0; edt = meet;
             }
         };
-        stage_in(ha, a_slot, ea, eoa, f32_tmp_a);
-        stage_in(hb, b_slot, eb, eob, f32_tmp_b);
-        stage_in(hc, c_slot, ec, eoc, f32_tmp_c);
-        if (dst.dtype != HE_DTYPE_F32) { eo = f32_tmp_out; eoo = 0; }
-        HE_TRY(emit_op_f32_buffers(plan, s, ea, eoa, eb, eob, ec, eoc, eo, eoo));
-        if (dst.dtype != HE_DTYPE_F32) {
-            emit_cast_buf(plan, HE_DTYPE_F32, dst.dtype, s.count, f32_tmp_out, 0, buf_out, off_out);
+        stage_in(ha && !is_select, a_slot, tp.a_dtype, ea, eoa, f32_tmp_a);
+        stage_in(hb && !is_gather, b_slot, tp.b_dtype, eb, eob, f32_tmp_b);
+        stage_in(hc, c_slot, tp.c_dtype, ec, eoc, f32_tmp_c);
+        const bool stage_out = stage && dt != meet && !is_arg;
+        if (stage_out) { eo = f32_tmp_out; eoo = 0; tp.out_dtype = meet; }
+        if (is_move) {
+            const auto as_bits = [](uint32_t &t) {
+                if (t == HE_DTYPE_F64) t = HE_DTYPE_U64;
+                else if (t == HE_DTYPE_F32) t = HE_DTYPE_U32;
+                else if (t == HE_DTYPE_F16 || t == HE_DTYPE_BF16) t = HE_DTYPE_U16;
+                else if (!is_metal_int_dtype(t)) t = HE_DTYPE_U8;
+            };
+            if (!is_select) as_bits(tp.a_dtype);
+            if (!is_gather) as_bits(tp.b_dtype);
+            as_bits(tp.c_dtype);
+            as_bits(tp.out_dtype);
+            tp.flags = any_f64 ? 1u : 0u;
+            tp.spec.flags = 0;
+            if (s.op == HE_PAD) {
+                const float fill = bits_to_float(static_cast<uint32_t>(s.flags));
+                const double fill64 = fill;
+                if (any_f64) std::memcpy(&tp.spec.flags, &fill64, sizeof(fill64));
+                else if (fill < 0.0f) tp.spec.flags = static_cast<uint64_t>(static_cast<int64_t>(fill));
+                else tp.spec.flags = static_cast<uint64_t>(fill);
+            }
+            if (is_window) {
+                BufBinding bs[2] = {{ea, eoa, 0}, {eo, eoo, 1}};
+                add_compute_1d(plan, pso_window_typed, bs, 2, &tp, sizeof(tp), 2, s.count);
+            } else {
+                BufBinding bs[4] = {{ea, eoa, 0}, {hb ? eb : ea, hb ? eob : eoa, 1},
+                                    {hc ? ec : ea, hc ? eoc : eoa, 2}, {eo, eoo, 3}};
+                add_compute_1d(plan, pso_typed_move, bs, 4, &tp, sizeof(tp), 4, s.count);
+            }
+        } else {
+            HE_TRY(emit_op_f32_buffers(plan, s, ea, eoa, eb, eob, ec, eoc, eo, eoo, dt));
         }
+        uint32_t out_dt = meet;
+        if (all_int && dt == HE_DTYPE_BOOL && is_unary_op(s.op)) { // truncated before the test for 0
+            emit_cast_buf(plan, meet, HE_DTYPE_I32, s.count, f32_tmp_out, 0, f32_tmp_out, 0);
+            out_dt = HE_DTYPE_I32;
+        }
+        if (stage_out) emit_cast_buf(plan, out_dt, dt, s.count, f32_tmp_out, 0, buf_out, off_out);
         return HE_OK;
     }
 
@@ -4934,7 +5052,7 @@ struct Metal {
         // Pattern C: matmul [+ RowBias] [+ ReLU / GELU / SiLU] ONLY in the skinny GEMV regime
         // (M <= 8, !trans_a, K >= 16) where gemv_sg_kernel beats MPS. For M > 8, MPS (3.2 TFLOP/s)
         // + broadcast2d_unary_vec4_fc_kernel beats custom simdgroup_matrix GEMM by 3-5x!
-        if (!has_simdgroup_matrix || trans_a || k < 16) return false;
+        if (!has_simdgroup_matrix || trans_a || k < 16 || is_metal_int_dtype(st.slots[i].dtype)) return false;
         const bool regular_batch =
             (batches == 1) ||
             (!trans_a && layout == BatchLayout::SharedRight && batches <= UINT32_MAX / m) ||
@@ -6737,7 +6855,7 @@ struct Metal {
                 }
                 return HE_OK;
             }
-            const bool unretained = !plan.has_mps && !plan.has_custom;
+            const bool unretained = !plan.has_mps && !plan.has_custom && !plan.owns_copies;
             id<MTLComputePipelineState> __unsafe_unretained last_pso = nil;
             bool bound_indirect_res = false;
             const uint8_t *arena = plan.param_arena.data();
