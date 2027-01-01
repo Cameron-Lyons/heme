@@ -412,7 +412,7 @@ inline double load_f64_dt(__global const uchar *base, ulong byte_off, uint dt, u
 inline void store_f64_dt(__global uchar *base, ulong byte_off, uint dt, ulong idx, double v) {
     if (dt == DT_F64) ((__global double *)(base + byte_off))[idx] = v;
     else if (dt == DT_I32) store_i64_dt(base, byte_off, dt, idx, (long)convert_int_sat(v));
-    else if (dt == DT_U32) store_i64_dt(base, byte_off, dt, idx, (long)convert_uint_sat(v));
+    else if (dt == DT_U8 || dt == DT_U16 || dt == DT_U32) store_i64_dt(base, byte_off, dt, idx, (long)convert_uint_sat(v));
     else if (dt == DT_I64) store_i64_dt(base, byte_off, dt, idx, convert_long_sat(v));
     else if (dt == DT_U64) store_i64_dt(base, byte_off, dt, idx, (long)convert_ulong_sat(v));
     else if (dt == DT_BOOL) store_i64_dt(base, byte_off, dt, idx, v != 0.0);
@@ -474,7 +474,7 @@ inline void copy_via_dt(__global uchar *out, ulong out_off, uint out_dt, ulong t
     if (in_dt == DT_F64 && is_int_dt(out_dt)) {
         ulong bits = load_u64_dt(in, in_off, DT_U64, from);
         store_i64_dt(out, out_off, out_dt, to, out_dt == DT_BOOL ? (long)((bits << 1) != 0UL)
-                                                                 : f64_bits_to_int(bits, out_dt == DT_U64));
+                                                                 : f64_bits_to_int(bits, is_unsigned_dt(out_dt)));
         return;
     }
     if (out_dt == DT_F64 && is_int_dt(in_dt)) {
@@ -484,7 +484,7 @@ inline void copy_via_dt(__global uchar *out, ulong out_off, uint out_dt, ulong t
     }
     if (via == VIA_F64 && is_int_dt(in_dt) && is_int_dt(out_dt)) {
         ulong bits = int_to_f64_bits(load_u64_dt(in, in_off, in_dt, from), is_unsigned_dt(in_dt));
-        store_i64_dt(out, out_off, out_dt, to, f64_bits_to_int(bits, out_dt == DT_U64));
+        store_i64_dt(out, out_off, out_dt, to, f64_bits_to_int(bits, is_unsigned_dt(out_dt) && out_dt != DT_BOOL));
         return;
     }
 #endif

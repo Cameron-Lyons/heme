@@ -180,7 +180,9 @@ through `Session.open_hal`, `HalRegistry`, `heme doctor`, or `bindings/{c,python
   (plus FP32, BF16, and FP8), shares buffers between processes through
   owner-only POSIX shared memory, and implements local & multi-rank unified-memory
   collectives. An exported handle works for any process of the same user that holds
-  it, until the exporting process frees the buffer or exits. macOS keeps the memory of
+  it, until the exporting process frees the buffer or exits. Export a buffer before
+  aliasing it into a session: a first export after that, or while a DLPack capsule of
+  the buffer is alive, returns `HE_UNSUPPORTED`. macOS keeps the memory of
   exported buffers until the next reboot if that process crashes or is killed.
 - **AMD ROCm (HIP + rocBLAS + optional hipBLASLt)**:
   ```sh

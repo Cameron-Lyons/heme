@@ -863,13 +863,13 @@ inline void store_f32_as_scalar(device uchar *buf, uint dtype, ulong idx, float 
         case DTYPE_F8_E5M2: buf[idx] = f32_to_f8_e5m2_rne(v); break;
         case DTYPE_F64:     ((device ulong *)buf)[idx] = f32_to_f64_bits(v); break;
         case DTYPE_I16:     ((device short *)buf)[idx] = short(v); break;
-        case DTYPE_U16:     ((device ushort *)buf)[idx] = ushort(v); break;
+        case DTYPE_U16:     ((device ushort *)buf)[idx] = ushort(max(v, 0.0f)); break;
         case DTYPE_I32:     ((device int *)buf)[idx] = int(v); break;
-        case DTYPE_U32:     ((device uint *)buf)[idx] = uint(v); break;
+        case DTYPE_U32:     ((device uint *)buf)[idx] = uint(max(v, 0.0f)); break;
         case DTYPE_I64:     ((device long *)buf)[idx] = v >= 0x1p63f ? long(~0ul >> 1) : long(v); break;
-        case DTYPE_U64:     ((device ulong *)buf)[idx] = ulong(v); break;
+        case DTYPE_U64:     ((device ulong *)buf)[idx] = ulong(max(v, 0.0f)); break;
         case DTYPE_I8:      ((device char *)buf)[idx] = char(v); break;
-        case DTYPE_U8:      buf[idx] = uchar(v); break;
+        case DTYPE_U8:      buf[idx] = uchar(max(v, 0.0f)); break;
         case DTYPE_BOOL:    buf[idx] = (v != 0.0f) ? uchar(1u) : uchar(0u); break;
         default:            break;
     }
@@ -930,6 +930,7 @@ inline void store_f64_bits_as_scalar(device uchar *buf, uint dtype, ulong idx, u
     // 2^63 and 2^64, which the largest integers round up to in F64, go back to the largest integer.
     else if (dtype == DTYPE_I64 && bits == 0x43e0000000000000ul) ((device ulong *)buf)[idx] = ~0ul >> 1;
     else if (dtype == DTYPE_U64 && bits == 0x43f0000000000000ul) ((device ulong *)buf)[idx] = ~0ul;
+    else if (is_unsigned_dtype_m(dtype) && (bits >> 63) != 0ul) store_i64_as_scalar(buf, dtype, idx, 0l); // as from F32
     else if (is_int_dtype_m(dtype)) store_i64_as_scalar(buf, dtype, idx, f64_bits_to_i64(bits));
     else store_f32_as_scalar(buf, dtype, idx, f64_bits_to_f32(bits));
 }
@@ -1335,6 +1336,7 @@ inline bool tg_any_sgs(bool cond, uint simd_lane, uint simd_id, uint num_sgs, th
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint any_v = 0u;
     for (uint s = 0u; s < num_sgs; ++s) any_v |= s_any[s];
+    if (any_v == 0u) threadgroup_barrier(mem_flags::mem_threadgroup); // the caller may skip on and write s_any again
     return any_v != 0u;
 }
 
@@ -6259,7 +6261,7 @@ kernel void paged_attn_gqa_kernel(
                     float sc = sub_simd_sum(dot(qr0, kv_k), lanes_per_tok);
                     float mn = fmax(m0, sc);
                     float al = (m0 == -INFINITY || mn == -INFINITY) ? 0.0f : exp(m0 - mn);
-                    float pv = exp(sc - mn);
+                    float pv = (sc == -INFINITY) ? 0.0f : exp(sc - mn);
                     l0 = l0 * al + pv; m0 = mn;
                     acc0 = fma(float4(pv), kv_v, acc0 * al);
                 }
@@ -6267,7 +6269,7 @@ kernel void paged_attn_gqa_kernel(
                     float sc = sub_simd_sum(dot(qr1, kv_k), lanes_per_tok);
                     float mn = fmax(m1, sc);
                     float al = (m1 == -INFINITY || mn == -INFINITY) ? 0.0f : exp(m1 - mn);
-                    float pv = exp(sc - mn);
+                    float pv = (sc == -INFINITY) ? 0.0f : exp(sc - mn);
                     l1 = l1 * al + pv; m1 = mn;
                     acc1 = fma(float4(pv), kv_v, acc1 * al);
                 }
@@ -6275,7 +6277,7 @@ kernel void paged_attn_gqa_kernel(
                     float sc = sub_simd_sum(dot(qr2, kv_k), lanes_per_tok);
                     float mn = fmax(m2, sc);
                     float al = (m2 == -INFINITY || mn == -INFINITY) ? 0.0f : exp(m2 - mn);
-                    float pv = exp(sc - mn);
+                    float pv = (sc == -INFINITY) ? 0.0f : exp(sc - mn);
                     l2 = l2 * al + pv; m2 = mn;
                     acc2 = fma(float4(pv), kv_v, acc2 * al);
                 }
@@ -6283,7 +6285,7 @@ kernel void paged_attn_gqa_kernel(
                     float sc = sub_simd_sum(dot(qr3, kv_k), lanes_per_tok);
                     float mn = fmax(m3, sc);
                     float al = (m3 == -INFINITY || mn == -INFINITY) ? 0.0f : exp(m3 - mn);
-                    float pv = exp(sc - mn);
+                    float pv = (sc == -INFINITY) ? 0.0f : exp(sc - mn);
                     l3 = l3 * al + pv; m3 = mn;
                     acc3 = fma(float4(pv), kv_v, acc3 * al);
                 }
@@ -6304,20 +6306,16 @@ kernel void paged_attn_gqa_kernel(
                 if (lid < lanes_per_tok) {
                     float m_all = -INFINITY;
                     for (uint s = 0u; s < num_streams; ++s) {
-                        if (sStreamL[s] > 0.0f) m_all = fmax(m_all, sStreamM[s]);
+                        m_all = fmax(m_all, sStreamM[s]);
                     }
                     float l_all = 0.0f;
                     float4 o_all = float4(0.0f);
-                    if (m_all != -INFINITY) {
-                        for (uint s = 0u; s < num_streams; ++s) {
-                            if (sStreamL[s] > 0.0f) {
-                                float sw = exp(sStreamM[s] - m_all);
-                                l_all += sStreamL[s] * sw;
-                                o_all = fma(sStreamO[s * lanes_per_tok + lid], float4(sw), o_all);
-                            }
-                        }
+                    for (uint s = 0u; s < num_streams; ++s) {
+                        float sw = exp(sStreamM[s] - m_all);
+                        l_all += sStreamL[s] * sw;
+                        o_all = fma(sStreamO[s * lanes_per_tok + lid], float4(sw), o_all);
                     }
-                    float4 out_v = (l_all > 0.0f) ? (o_all / l_all) : float4(0.0f);
+                    float4 out_v = (ctx_len == 0u) ? float4(0.0f) : (o_all / l_all);
                     ulong o_q = (ulong(seq) * ulong(p.Hq) + ulong(h0 + g)) * ulong(lanes_per_tok) + ulong(lid);
                     if (out_al16 && (p.out_dtype == DTYPE_F32 || p.out_dtype == DTYPE_F16 || p.out_dtype == DTYPE_BF16)) {
                         store_f4_typed(O, p.out_dtype, o_q, out_v);
@@ -6416,7 +6414,7 @@ kernel void paged_attn_kernel(
                 float score = simd_sum(dot);
                 float m_new = fmax(m_w, score);
                 float al = (m_w == -INFINITY || m_new == -INFINITY) ? 0.0f : exp(m_w - m_new);
-                float pv = exp(score - m_new);
+                float pv = (score == -INFINITY) ? 0.0f : exp(score - m_new);
                 l_w = l_w * al + pv;
                 m_w = m_new;
                 if (kv_f16) {
@@ -6453,20 +6451,16 @@ kernel void paged_attn_kernel(
             if (lid < p.Dh) {
                 float m_all = -INFINITY;
                 for (uint w = 0u; w < 8u; ++w) {
-                    if (sWarpL[w] > 0.0f) m_all = fmax(m_all, sWarpM[w]);
+                    m_all = fmax(m_all, sWarpM[w]);
                 }
                 float l_all = 0.0f;
                 float o_all = 0.0f;
-                if (m_all != -INFINITY) {
-                    for (uint w = 0u; w < 8u; ++w) {
-                        if (sWarpL[w] > 0.0f) {
-                            float scale_w = exp(sWarpM[w] - m_all);
-                            l_all += sWarpL[w] * scale_w;
-                            o_all = fma(sWarpO[w][lid], scale_w, o_all);
-                        }
-                    }
+                for (uint w = 0u; w < 8u; ++w) {
+                    float scale_w = exp(sWarpM[w] - m_all);
+                    l_all += sWarpL[w] * scale_w;
+                    o_all = fma(sWarpO[w][lid], scale_w, o_all);
                 }
-                float out_v = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+                float out_v = (ctx_len == 0u) ? 0.0f : (o_all / l_all);
                 store_f32_as_scalar(O, p.out_dtype, q_base + ulong(lid), out_v);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6474,7 +6468,7 @@ kernel void paged_attn_kernel(
     }
 }
 
-// --- FlashAttention-2 Tiled simdgroup_matrix Forward & Backward (Dh = 32, 64, 128, 256) ---
+// --- FlashAttention-2 Tiled simdgroup_matrix Forward & Backward (Dh = 32, 64, 128) ---
 
 #if HEME_HAS_SIMDGROUP_MATRIX
 
@@ -6724,7 +6718,7 @@ inline void flash_attn_fwd_sg_impl(
                                               : (mask_f16 ? float(mask_h[moff])
                                                           : load_scalar_as_f32(mask, p.mask_dtype, moff));
                             }
-                            sv = (mv != -INFINITY) ? (s_val + mv) : -INFINITY;
+                            sv = s_val + mv;
                         }
                         float m_old = simd_broadcast(m_lane, ushort(r));
                         float l_old = simd_broadcast(l_lane, ushort(r));
@@ -6809,7 +6803,7 @@ inline void flash_attn_fwd_sg_impl(
                         uint qr = q_base + sg_id * 8u + r;
                         if (qr < p.Tq) {
                             float l_val = simd_broadcast(l_lane, ushort(r));
-                            float inv_l = (l_val == 0.0f) ? 0.0f : (1.0f / l_val);
+                            float inv_l = 1.0f / l_val;
                             ulong o_off = q_head_base + ulong(qr) * q_row_stride + ulong(d_off);
                             uint s_row = (sg_id * 8u + r) * KVStride;
                             if (o_vec4) {
@@ -6834,7 +6828,8 @@ inline void flash_attn_fwd_sg_impl(
                 if (save_lse && tx < 8u) {
                     uint qr = q_base + sg_id * 8u + tx;
                     if (qr < p.Tq) {
-                        LSE[bh_tq + ulong(qr)] = (l_lane == 0.0f) ? -INFINITY : (m_lane + log(l_lane));
+                        LSE[2ul * (bh_tq + ulong(qr))] = m_lane;
+                        LSE[2ul * (bh_tq + ulong(qr)) + 1ul] = 1.0f / l_lane;
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6971,7 +6966,6 @@ inline void flash_attn_fwd_sg_f16_impl(
     device const float *scale_ptr,
     device const uchar *mask,
     device uchar *O,
-    device float *LSE,
     constant FlashAttnParams &p,
     uint3 tgid,
     uint3 tid,
@@ -6994,7 +6988,6 @@ inline void flash_attn_fwd_sg_f16_impl(
     float scale = scale_ptr[0];
     bool has_mask = (p.flags & 1u) != 0u;
     bool interleaved = (p.flags & 2u) != 0u;
-    bool save_lse = (p.flags & 4u) != 0u;
     bool qkv_al16 = (p.flags & 8u) != 0u;
     bool out_al16 = (p.flags & 16u) != 0u;
     bool mask_f32 = (p.mask_dtype == DTYPE_F32);
@@ -7118,7 +7111,7 @@ inline void flash_attn_fwd_sg_f16_impl(
                                               : (mask_f16 ? float(mask_h[moff])
                                                           : load_scalar_as_f32(mask, p.mask_dtype, moff));
                             }
-                            sv = (mv != -INFINITY) ? (s_val + mv) : -INFINITY;
+                            sv = s_val + mv;
                         }
                         float m_old = simd_broadcast(m_lane, ushort(r));
                         float l_old = simd_broadcast(l_lane, ushort(r));
@@ -7202,7 +7195,7 @@ inline void flash_attn_fwd_sg_f16_impl(
                         uint qr = q_base + sg_id * 8u + r;
                         if (qr < p.Tq) {
                             float l_val = simd_broadcast(l_lane, ushort(r));
-                            float inv_l = (l_val == 0.0f) ? 0.0f : (1.0f / l_val);
+                            float inv_l = 1.0f / l_val;
                             ulong o_off = q_head_base + ulong(qr) * q_row_stride + ulong(d_sub);
                             uint s_row = (sg_id * 8u + r) * PStride;
                             if (o_vec4) {
@@ -7218,12 +7211,6 @@ inline void flash_attn_fwd_sg_f16_impl(
                         }
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-                if (save_lse && tx < 8u) {
-                    uint qr = q_base + sg_id * 8u + tx;
-                    if (qr < p.Tq) {
-                        LSE[bh_tq + ulong(qr)] = (l_lane == 0.0f) ? -INFINITY : (m_lane + log(l_lane));
-                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -7242,7 +7229,7 @@ kernel void flash_attn_fwd_sg_f16_d32_kernel(
     threadgroup half sKV[32 * 40];
     threadgroup half sPh[32 * 40];
     threadgroup float sFloat[1456];
-    flash_attn_fwd_sg_f16_impl<32u, 32u>(Q, K, V, scale_ptr, mask, O, LSE, p, tgid, tid, ntg, sKV, sPh, sFloat);
+    flash_attn_fwd_sg_f16_impl<32u, 32u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sKV, sPh, sFloat);
 }
 
 kernel void flash_attn_fwd_sg_f16_d64_kernel(
@@ -7256,7 +7243,7 @@ kernel void flash_attn_fwd_sg_f16_d64_kernel(
     threadgroup half sKV[32 * 72];
     threadgroup half sPh[32 * 40];
     threadgroup float sFloat[1456];
-    flash_attn_fwd_sg_f16_impl<64u, 64u>(Q, K, V, scale_ptr, mask, O, LSE, p, tgid, tid, ntg, sKV, sPh, sFloat);
+    flash_attn_fwd_sg_f16_impl<64u, 64u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sKV, sPh, sFloat);
 }
 
 kernel void flash_attn_fwd_sg_f16_d128_kernel(
@@ -7270,7 +7257,7 @@ kernel void flash_attn_fwd_sg_f16_d128_kernel(
     threadgroup half sKV[32 * 72];
     threadgroup half sPh[32 * 40];
     threadgroup float sFloat[1456];
-    flash_attn_fwd_sg_f16_impl<128u, 64u>(Q, K, V, scale_ptr, mask, O, LSE, p, tgid, tid, ntg, sKV, sPh, sFloat);
+    flash_attn_fwd_sg_f16_impl<128u, 64u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sKV, sPh, sFloat);
 }
 
 // FlashAttention-2 Backward Pass 1 (dQ + D_i) with simdgroup_float8x8 for Dh = 32, 64.
@@ -7328,8 +7315,7 @@ inline void flash_attn_bwd_dq_sg_impl(
             ulong bh_tq = (ulong(b) * ulong(p.Hq) + ulong(h)) * ulong(p.Tq);
 
             for (uint q_base = tgid.x * Br; q_base < p.Tq; q_base += ntg.x * Br) {
-                float D_i[8];
-                float lse_i[8];
+                float D_i[8], m_i[8], inv_l[8];
                 // Stage Q*scale into sK, dO into sV temporarily, and compute D_i = dot(dO, O) with 0 barriers!
                 for (uint r = 0u; r < 8u; ++r) {
                     uint lr = sg_id * 8u + r;
@@ -7355,9 +7341,8 @@ inline void flash_attn_bwd_dq_sg_impl(
                     D_i[r] = simd_sum(dot);
                     if (qr < p.Tq) {
                         if (tx == 0u) D_out[bh_tq + ulong(qr)] = D_i[r];
-                        lse_i[r] = lse_in[bh_tq + ulong(qr)];
-                    } else {
-                        lse_i[r] = -INFINITY;
+                        m_i[r] = lse_in[2ul * (bh_tq + ulong(qr))];
+                        inv_l[r] = lse_in[2ul * (bh_tq + ulong(qr)) + 1ul];
                     }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -7432,14 +7417,12 @@ inline void flash_attn_bwd_dq_sg_impl(
                         uint lr = sg_id * 8u + r;
                         uint qr = q_base + lr;
                         float dsv = 0.0f;
-                        if (qr < p.Tq && k_col < p.Tk && lse_i[r] != -INFINITY) {
+                        if (qr < p.Tq && k_col < p.Tk) {
                             float mv = has_mask
                                 ? mask[((bh_tq + ulong(qr)) % ulong(p.mask_rows)) * ulong(p.Tk) + ulong(k_col)]
                                 : 0.0f;
-                            if (mv != -INFINITY) {
-                                float pv = exp((sS[lr * SStride + tx] + mv) - lse_i[r]);
-                                dsv = pv * (sDS[lr * SStride + tx] - D_i[r]) * scale;
-                            }
+                            float pv = exp((sS[lr * SStride + tx] + mv) - m_i[r]) * inv_l[r];
+                            dsv = pv * (sDS[lr * SStride + tx] - D_i[r]) * scale;
                         }
                         sDS[lr * SStride + tx] = dsv;
                     }
@@ -7538,8 +7521,6 @@ inline void flash_attn_bwd_dkv_sg_impl(
     threadgroup float *sdO,
     threadgroup float *sP,
     threadgroup float *sDS,
-    threadgroup float *sLse,
-    threadgroup float *sD,
     threadgroup uint *sAny)
 {
     constexpr uint Bc = 32u;
@@ -7587,7 +7568,7 @@ inline void flash_attn_bwd_dkv_sg_impl(
                 simdgroup_float8x8 k_frag[Dh / 8u], v_frag[Dh / 8u];
                 simdgroup_float8x8 dk_acc[Dh / 8u], dv_acc[Dh / 8u];
                 for (uint d = 0u; d < Dh / 8u; ++d) {
-                    simdgroup_load(k_frag[d], sQ + (sg_id * 8u) * DStride + d * 8u, ulong(DStride));
+                    simdgroup_load(k_frag[d], sQ + (sg_id * 8u) * DStride + d * 8u, ulong(DStride), ulong2(0ul, 0ul), true);
                     simdgroup_load(v_frag[d], sdO + (sg_id * 8u) * DStride + d * 8u, ulong(DStride));
                     dk_acc[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                     dv_acc[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -7616,11 +7597,6 @@ inline void flash_attn_bwd_dkv_sg_impl(
                         }
 
                         uint q_col = q0 + tx;
-                        if (sg_id == 0u) {
-                            sLse[tx] = (q_col < p.Tq) ? lse[bh_tq + ulong(q_col)] : -INFINITY;
-                            sD[tx] = (q_col < p.Tq) ? D[bh_tq + ulong(q_col)] : 0.0f;
-                        }
-
                         // Load Q into sQ and dO into sdO ONCE!
                         for (uint idx = lid; idx < total; idx += 128u) {
                             uint qr = idx / Dh;
@@ -7628,7 +7604,7 @@ inline void flash_attn_bwd_dkv_sg_impl(
                             uint q_idx = q0 + qr;
                             if (q_idx < p.Tq) {
                                 ulong off = q_head_base + ulong(q_idx) * q_row_stride + ulong(d);
-                                sQ[qr * DStride + d] = Q[off];
+                                sQ[qr * DStride + d] = Q[off] * scale;
                                 sdO[qr * DStride + d] = dO[off];
                             } else {
                                 sQ[qr * DStride + d] = 0.0f;
@@ -7637,7 +7613,7 @@ inline void flash_attn_bwd_dkv_sg_impl(
                         }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                        // 1) S = K @ Q^T and dP = V @ dO^T via simdgroup_float8x8.
+                        // 1) S = Q*scale @ K^T as in the forward pass, bit for bit, and dP = V @ dO^T.
                         simdgroup_float8x8 s_acc[4], dp_acc[4];
                         for (uint qb = 0u; qb < 4u; ++qb) {
                             s_acc[qb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -7646,33 +7622,31 @@ inline void flash_attn_bwd_dkv_sg_impl(
                         for (uint d = 0u; d < Dh / 8u; ++d) {
                             for (uint qb = 0u; qb < 4u; ++qb) {
                                 simdgroup_float8x8 qf, dof;
-                                simdgroup_load(qf, sQ + (qb * 8u) * DStride + d * 8u, ulong(DStride), ulong2(0ul, 0ul), true);
+                                simdgroup_load(qf, sQ + (qb * 8u) * DStride + d * 8u, ulong(DStride));
                                 simdgroup_load(dof, sdO + (qb * 8u) * DStride + d * 8u, ulong(DStride), ulong2(0ul, 0ul), true);
-                                simdgroup_multiply_accumulate(s_acc[qb], k_frag[d], qf, s_acc[qb]);
+                                simdgroup_multiply_accumulate(s_acc[qb], qf, k_frag[d], s_acc[qb]);
                                 simdgroup_multiply_accumulate(dp_acc[qb], v_frag[d], dof, dp_acc[qb]);
                             }
                         }
                         for (uint qb = 0u; qb < 4u; ++qb) {
-                            simdgroup_store(s_acc[qb], sP + (sg_id * 8u) * SStride + qb * 8u, ulong(SStride));
+                            simdgroup_store(s_acc[qb], sP + (sg_id * 8u) * SStride + qb * 8u, ulong(SStride), ulong2(0ul, 0ul), true);
                             simdgroup_store(dp_acc[qb], sDS + (sg_id * 8u) * SStride + qb * 8u, ulong(SStride));
                         }
                         simdgroup_barrier(mem_flags::mem_threadgroup);
 
                         // 2) Form P^T and dS^T in sP / sDS.
-                        float lse_q = sLse[tx];
-                        float d_q = sD[tx];
+                        ulong qi = bh_tq + ulong(min(q_col, p.Tq - 1u));
+                        float m_q = lse[2ul * qi], inv_l = lse[2ul * qi + 1ul], d_q = D[qi];
                         for (uint r = 0u; r < 8u; ++r) {
                             uint lr = sg_id * 8u + r;
                             uint kr = k_base + lr;
                             float pv = 0.0f, dsv = 0.0f;
-                            if (kr < p.Tk && q_col < p.Tq && lse_q != -INFINITY) {
+                            if (kr < p.Tk && q_col < p.Tq) {
                                 float mv = has_mask
                                     ? mask[((bh_tq + ulong(q_col)) % ulong(p.mask_rows)) * ulong(p.Tk) + ulong(kr)]
                                     : 0.0f;
-                                if (mv != -INFINITY) {
-                                    pv = exp((sP[lr * SStride + tx] * scale + mv) - lse_q);
-                                    dsv = pv * (sDS[lr * SStride + tx] - d_q) * scale;
-                                }
+                                pv = exp((sP[lr * SStride + tx] + mv) - m_q) * inv_l;
+                                dsv = pv * (sDS[lr * SStride + tx] - d_q); // sQ holds Q*scale
                             }
                             sP[lr * SStride + tx] = pv;
                             sDS[lr * SStride + tx] = dsv;
@@ -7735,10 +7709,8 @@ kernel void flash_attn_bwd_dkv_sg_d32_kernel(
     threadgroup float sdO[32 * 36];
     threadgroup float sP[32 * 36];
     threadgroup float sDS[32 * 36];
-    threadgroup float sLse[32];
-    threadgroup float sD[32];
     threadgroup uint sAny[4];
-    flash_attn_bwd_dkv_sg_impl<32u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sQ, sdO, sP, sDS, sLse, sD, sAny);
+    flash_attn_bwd_dkv_sg_impl<32u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sQ, sdO, sP, sDS, sAny);
 }
 
 kernel void flash_attn_bwd_dkv_sg_d64_kernel(
@@ -7755,13 +7727,11 @@ kernel void flash_attn_bwd_dkv_sg_d64_kernel(
     threadgroup float sdO[32 * 68];
     threadgroup float sP[32 * 36];
     threadgroup float sDS[32 * 36];
-    threadgroup float sLse[32];
-    threadgroup float sD[32];
     threadgroup uint sAny[4];
-    flash_attn_bwd_dkv_sg_impl<64u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sQ, sdO, sP, sDS, sLse, sD, sAny);
+    flash_attn_bwd_dkv_sg_impl<64u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sQ, sdO, sP, sDS, sAny);
 }
 
-// FlashAttention-2 Backward Pass 1 (dQ) with simdgroup_float8x8 for large head dims (Dh = 128, 256).
+// FlashAttention-2 Backward Pass 1 (dQ) with simdgroup_float8x8 for Dh = 128.
 // Streams D in 64-wide chunks through 18.2 KB threadgroup memory (well under Apple GPU's 32 KB limit)
 // with Bc = 16, Br = 32 (4 simdgroups x 8 rows).
 template <uint Dh>
@@ -7803,7 +7773,7 @@ inline void flash_attn_bwd_dq_sg_large_impl(
             ulong bh_tq = (ulong(b) * ulong(p.Hq) + ulong(h)) * ulong(p.Tq);
 
             for (uint q_base = tgid.x * Br; q_base < p.Tq; q_base += ntg.x * Br) {
-                float D_i[8], lse_i[8];
+                float D_i[8], m_i[8], inv_l[8];
                 for (uint r = 0u; r < 8u; ++r) {
                     uint qr = q_base + sg_id * 8u + r;
                     float dot = 0.0f;
@@ -7816,9 +7786,8 @@ inline void flash_attn_bwd_dq_sg_large_impl(
                     D_i[r] = simd_sum(dot);
                     if (qr < p.Tq) {
                         if (tx == 0u) D_out[bh_tq + ulong(qr)] = D_i[r];
-                        lse_i[r] = lse_in[bh_tq + ulong(qr)];
-                    } else {
-                        lse_i[r] = -INFINITY;
+                        m_i[r] = lse_in[2ul * (bh_tq + ulong(qr))];
+                        inv_l[r] = lse_in[2ul * (bh_tq + ulong(qr)) + 1ul];
                     }
                 }
 
@@ -7917,14 +7886,12 @@ inline void flash_attn_bwd_dq_sg_large_impl(
                             uint lr = sg_id * 8u + r;
                             uint qr = q_base + lr;
                             float dsv = 0.0f;
-                            if (qr < p.Tq && k_col < p.Tk && lse_i[r] != -INFINITY) {
+                            if (qr < p.Tq && k_col < p.Tk) {
                                 float mv = has_mask
                                     ? mask[((bh_tq + ulong(qr)) % ulong(p.mask_rows)) * ulong(p.Tk) + ulong(k_col)]
                                     : 0.0f;
-                                if (mv != -INFINITY) {
-                                    float pv = exp((sS[lr * SStride + tx] + mv) - lse_i[r]);
-                                    dsv = pv * (sDS[lr * SStride + tx] - D_i[r]) * scale;
-                                }
+                                float pv = exp((sS[lr * SStride + tx] + mv) - m_i[r]) * inv_l[r];
+                                dsv = pv * (sDS[lr * SStride + tx] - D_i[r]) * scale;
                             }
                             sDS[lr * SStride + tx] = dsv;
                         }
@@ -7999,25 +7966,7 @@ kernel void flash_attn_bwd_dq_sg_d128_kernel(
     flash_attn_bwd_dq_sg_large_impl<128u>(Q, K, V, O, dO, scale_ptr, mask, lse_in, dQ, D_out, p, tgid, tid, ntg, sA, sB, sS, sDS, sAny);
 }
 
-kernel void flash_attn_bwd_dq_sg_d256_kernel(
-    device const float *Q [[buffer(0)]], device const float *K [[buffer(1)]],
-    device const float *V [[buffer(2)]], device const float *O [[buffer(3)]],
-    device const float *dO [[buffer(4)]], device const float *scale_ptr [[buffer(5)]],
-    device const float *mask [[buffer(6)]], device const float *lse_in [[buffer(7)]],
-    device float *dQ [[buffer(8)]], device float *D_out [[buffer(9)]],
-    constant FlashAttnParams &p [[buffer(10)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-    uint3 ntg [[threadgroups_per_grid]])
-{
-    threadgroup float sA[32 * 68];
-    threadgroup float sB[16 * 68];
-    threadgroup float sS[32 * 20];
-    threadgroup float sDS[32 * 20];
-    threadgroup uint sAny[4];
-    flash_attn_bwd_dq_sg_large_impl<256u>(Q, K, V, O, dO, scale_ptr, mask, lse_in, dQ, D_out, p, tgid, tid, ntg, sA, sB, sS, sDS, sAny);
-}
-
-// FlashAttention-2 Backward Pass 2 (dK & dV) with simdgroup_float8x8 for large head dims (Dh = 128, 256).
+// FlashAttention-2 Backward Pass 2 (dK & dV) with simdgroup_float8x8 for Dh = 128.
 // Processes outputs in 128-wide register strips (only 64 accumulator regs/thread, 18.2 KB TG memory -> zero spill!).
 template <uint Dh>
 inline void flash_attn_bwd_dkv_sg_large_impl(
@@ -8028,8 +7977,7 @@ inline void flash_attn_bwd_dkv_sg_large_impl(
     constant FlashAttnParams &p,
     uint3 tgid, uint3 tid, uint3 ntg,
     threadgroup float *sA, threadgroup float *sB,
-    threadgroup float *sP, threadgroup float *sDS,
-    threadgroup float *sLse, threadgroup float *sD, threadgroup uint *sAny)
+    threadgroup float *sP, threadgroup float *sDS, threadgroup uint *sAny)
 {
     constexpr uint Bc = 32u;
     constexpr uint Br = 16u;
@@ -8082,19 +8030,13 @@ inline void flash_attn_bwd_dkv_sg_large_impl(
                                 if (!tg_any_sgs(any_w, tx, sg_id, 4u, sAny)) continue;
                             }
 
-                            if (sg_id == 0u && tx < Br) {
-                                uint q_col = q0 + tx;
-                                sLse[tx] = (q_col < p.Tq) ? lse[bh_tq + ulong(q_col)] : -INFINITY;
-                                sD[tx] = (q_col < p.Tq) ? D[bh_tq + ulong(q_col)] : 0.0f;
-                            }
-
                             simdgroup_float8x8 s_acc[2], dp_acc[2];
                             for (uint qb = 0u; qb < 2u; ++qb) {
                                 s_acc[qb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                                 dp_acc[qb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                             }
 
-                            // 1) Accumulate S = K @ Q^T and dP = V @ dO^T across all 64-wide chunks of Dh
+                            // 1) Accumulate S = Q*scale @ K^T as in the forward pass, bit for bit, and dP = V @ dO^T.
                             for (uint d0 = 0u; d0 < Dh; d0 += Dchunk) {
                                 for (uint idx = lid; idx < Bc * Dchunk; idx += 128u) {
                                     uint kr = idx / Dchunk, ld = idx - kr * Dchunk;
@@ -8107,18 +8049,18 @@ inline void flash_attn_bwd_dkv_sg_large_impl(
                                     uint qr = idx / Dchunk, ld = idx - qr * Dchunk;
                                     uint q_idx = q0 + qr;
                                     sB[qr * AStride + ld] = (q_idx < p.Tq)
-                                        ? Q[q_head_base + ulong(q_idx) * q_row_stride + ulong(d0 + ld)]
+                                        ? (Q[q_head_base + ulong(q_idx) * q_row_stride + ulong(d0 + ld)] * scale)
                                         : 0.0f;
                                 }
                                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                                 for (uint dd = 0u; dd < Dchunk; dd += 8u) {
                                     simdgroup_float8x8 kf;
-                                    simdgroup_load(kf, sA + (sg_id * 8u) * AStride + dd, ulong(AStride));
+                                    simdgroup_load(kf, sA + (sg_id * 8u) * AStride + dd, ulong(AStride), ulong2(0ul, 0ul), true);
                                     for (uint qb = 0u; qb < 2u; ++qb) {
                                         simdgroup_float8x8 qf;
-                                        simdgroup_load(qf, sB + (qb * 8u) * AStride + dd, ulong(AStride), ulong2(0ul, 0ul), true);
-                                        simdgroup_multiply_accumulate(s_acc[qb], kf, qf, s_acc[qb]);
+                                        simdgroup_load(qf, sB + (qb * 8u) * AStride + dd, ulong(AStride));
+                                        simdgroup_multiply_accumulate(s_acc[qb], qf, kf, s_acc[qb]);
                                     }
                                 }
                                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -8152,27 +8094,25 @@ inline void flash_attn_bwd_dkv_sg_large_impl(
                             }
 
                             for (uint qb = 0u; qb < 2u; ++qb) {
-                                simdgroup_store(s_acc[qb], sP + (sg_id * 8u) * SStride + qb * 8u, ulong(SStride));
+                                simdgroup_store(s_acc[qb], sP + (sg_id * 8u) * SStride + qb * 8u, ulong(SStride), ulong2(0ul, 0ul), true);
                                 simdgroup_store(dp_acc[qb], sDS + (sg_id * 8u) * SStride + qb * 8u, ulong(SStride));
                             }
                             simdgroup_barrier(mem_flags::mem_threadgroup);
 
                             if (tx < Br) {
                                 uint q_col = q0 + tx;
-                                float lse_q = sLse[tx];
-                                float d_q = sD[tx];
+                                ulong qi = bh_tq + ulong(min(q_col, p.Tq - 1u));
+                                float m_q = lse[2ul * qi], inv_l = lse[2ul * qi + 1ul], d_q = D[qi];
                                 for (uint r = 0u; r < 8u; ++r) {
                                     uint lr = sg_id * 8u + r;
                                     uint kr = k_base + lr;
                                     float pv = 0.0f, dsv = 0.0f;
-                                    if (kr < p.Tk && q_col < p.Tq && lse_q != -INFINITY) {
+                                    if (kr < p.Tk && q_col < p.Tq) {
                                         float mv = has_mask
                                             ? mask[((bh_tq + ulong(q_col)) % ulong(p.mask_rows)) * ulong(p.Tk) + ulong(kr)]
                                             : 0.0f;
-                                        if (mv != -INFINITY) {
-                                            pv = exp((sP[lr * SStride + tx] * scale + mv) - lse_q);
-                                            dsv = pv * (sDS[lr * SStride + tx] - d_q) * scale;
-                                        }
+                                        pv = exp((sP[lr * SStride + tx] + mv) - m_q) * inv_l;
+                                        dsv = pv * (sDS[lr * SStride + tx] - d_q) * scale;
                                     }
                                     sP[lr * SStride + tx] = pv;
                                     sDS[lr * SStride + tx] = dsv;
@@ -8277,34 +8217,13 @@ kernel void flash_attn_bwd_dkv_sg_d128_kernel(
     threadgroup float sB[16 * 68];
     threadgroup float sP[32 * 20];
     threadgroup float sDS[32 * 20];
-    threadgroup float sLse[16];
-    threadgroup float sD[16];
     threadgroup uint sAny[4];
-    flash_attn_bwd_dkv_sg_large_impl<128u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sA, sB, sP, sDS, sLse, sD, sAny);
+    flash_attn_bwd_dkv_sg_large_impl<128u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sA, sB, sP, sDS, sAny);
 }
 
-kernel void flash_attn_bwd_dkv_sg_d256_kernel(
-    device const float *Q [[buffer(0)]], device const float *K [[buffer(1)]],
-    device const float *V [[buffer(2)]], device const float *dO [[buffer(3)]],
-    device const float *lse [[buffer(4)]], device const float *D [[buffer(5)]],
-    device const float *scale_ptr [[buffer(6)]], device const float *mask [[buffer(7)]],
-    device float *dK [[buffer(8)]], device float *dV [[buffer(9)]],
-    constant FlashAttnParams &p [[buffer(10)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-    uint3 ntg [[threadgroups_per_grid]])
-{
-    threadgroup float sA[32 * 68];
-    threadgroup float sB[16 * 68];
-    threadgroup float sP[32 * 20];
-    threadgroup float sDS[32 * 20];
-    threadgroup float sLse[16];
-    threadgroup float sD[16];
-    threadgroup uint sAny[4];
-    flash_attn_bwd_dkv_sg_large_impl<256u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sA, sB, sP, sDS, sLse, sD, sAny);
-}
 #endif // HEME_HAS_SIMDGROUP_MATRIX
 
-// Upgraded 0-barrier-simd FlashAttention Forward & Backward (used for Dh=256 / bwd Dh=128,256 / non-Apple7).
+// Upgraded 0-barrier-simd FlashAttention Forward & Backward (used for forward Dh=256 / non-Apple7).
 template <uint Dh, uint R, uint Dtile>
 inline void flash_attn_fwd_impl(
     device const uchar *Q, device const uchar *K, device const uchar *V,
@@ -8407,7 +8326,7 @@ inline void flash_attn_fwd_impl(
                             float mv = has_mask
                                 ? load_scalar_as_f32(mask, p.mask_dtype, ((bh_tq + ulong(qr)) % ulong(p.mask_rows)) * ulong(p.Tk) + ulong(k_col))
                                 : 0.0f;
-                            sv = (mv != -INFINITY) ? (s[r] + mv) : -INFINITY;
+                            sv = s[r] + mv;
                         }
                         float tmax = simd_max_nan(sv);
                         float m_new = heme_max_nan(m_i[r], tmax);
@@ -8453,12 +8372,14 @@ inline void flash_attn_fwd_impl(
                 for (uint r = 0u; r < R; ++r) {
                     uint qr = q_base + ty * R + r;
                     if (qr < p.Tq) {
-                        float inv_l = (l_i[r] == 0.0f) ? 0.0f : (1.0f / l_i[r]);
+                        float inv_l = 1.0f / l_i[r];
                         ulong o_off = q_head_base + ulong(qr) * q_row_stride;
                         for (uint c = 0u; c < Dh / 32u; ++c)
                             store_f32_as_scalar(O, p.out_dtype, o_off + ulong(tx + c * 32u), acc[r][c] * inv_l);
-                        if (save_lse && tx == 0u)
-                            LSE[bh_tq + ulong(qr)] = (l_i[r] == 0.0f) ? -INFINITY : (m_i[r] + log(l_i[r]));
+                        if (save_lse && tx == 0u) {
+                            LSE[2ul * (bh_tq + ulong(qr))] = m_i[r];
+                            LSE[2ul * (bh_tq + ulong(qr)) + 1ul] = inv_l;
+                        }
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -8552,7 +8473,7 @@ inline void flash_attn_bwd_dq_impl(
             ulong bh_tq = (ulong(b) * ulong(p.Hq) + ulong(h)) * ulong(p.Tq);
 
             for (uint q_base = tgid.x * Br; q_base < p.Tq; q_base += ntg.x * Br) {
-                float D_i[R], lse_i[R];
+                float D_i[R], m_i[R], inv_l[R];
                 for (uint r = 0u; r < R; ++r) {
                     uint lr = ty * R + r, qr = q_base + lr;
                     float dot = 0.0f;
@@ -8571,9 +8492,8 @@ inline void flash_attn_bwd_dq_impl(
                     D_i[r] = simd_sum(dot);
                     if (qr < p.Tq) {
                         if (tx == 0u) D_out[bh_tq + ulong(qr)] = D_i[r];
-                        lse_i[r] = lse_in[bh_tq + ulong(qr)];
-                    } else {
-                        lse_i[r] = -INFINITY;
+                        m_i[r] = lse_in[2ul * (bh_tq + ulong(qr))];
+                        inv_l[r] = lse_in[2ul * (bh_tq + ulong(qr)) + 1ul];
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -8645,12 +8565,10 @@ inline void flash_attn_bwd_dq_impl(
                     for (uint r = 0u; r < R; ++r) {
                         uint lr = ty * R + r, qr = q_base + lr;
                         float dsv = 0.0f;
-                        if (qr < p.Tq && k_col < p.Tk && lse_i[r] != -INFINITY) {
+                        if (qr < p.Tq && k_col < p.Tk) {
                             float mv = has_mask ? mask[((bh_tq + ulong(qr)) % ulong(p.mask_rows)) * ulong(p.Tk) + ulong(k_col)] : 0.0f;
-                            if (mv != -INFINITY) {
-                                float pv = exp((s[r] + mv) - lse_i[r]);
-                                dsv = pv * (dp[r] - D_i[r]) * scale;
-                            }
+                            float pv = exp((s[r] + mv) - m_i[r]) * inv_l[r];
+                            dsv = pv * (dp[r] - D_i[r]) * scale;
                         }
                         sDS[lr * KStride + tx] = dsv;
                     }
@@ -8739,21 +8657,6 @@ kernel void flash_attn_bwd_dq_d128_kernel(
     flash_attn_bwd_dq_impl<128u, 2u, 64u>(Q, K, V, O, dO, scale_ptr, mask, lse_in, dQ, D_out, p, tgid, tid, ntg, sQ, sdO, sKV, sDS, sAny);
 }
 
-kernel void flash_attn_bwd_dq_d256_kernel(
-    device const float *Q [[buffer(0)]], device const float *K [[buffer(1)]],
-    device const float *V [[buffer(2)]], device const float *O [[buffer(3)]],
-    device const float *dO [[buffer(4)]], device const float *scale_ptr [[buffer(5)]],
-    device const float *mask [[buffer(6)]], device const float *lse_in [[buffer(7)]],
-    device float *dQ [[buffer(8)]], device float *D_out [[buffer(9)]],
-    constant FlashAttnParams &p [[buffer(10)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-    uint3 ntg [[threadgroups_per_grid]])
-{
-    threadgroup float sQ[4 * 257], sdO[4 * 257], sKV[64 * 33], sDS[4 * 33];
-    threadgroup uint sAny[4];
-    flash_attn_bwd_dq_impl<256u, 1u, 64u>(Q, K, V, O, dO, scale_ptr, mask, lse_in, dQ, D_out, p, tgid, tid, ntg, sQ, sdO, sKV, sDS, sAny);
-}
-
 template <uint Dh, uint Kc, uint Dtile>
 inline void flash_attn_bwd_dkv_impl(
     device const float *Q, device const float *K, device const float *V,
@@ -8762,8 +8665,7 @@ inline void flash_attn_bwd_dkv_impl(
     device float *dK, device float *dV, constant FlashAttnParams &p,
     uint3 tgid, uint3 tid, uint3 ntg,
     threadgroup float *sK, threadgroup float *sV, threadgroup float *sBuf,
-    threadgroup float *sP, threadgroup float *sDS,
-    threadgroup float *sLse, threadgroup float *sD, threadgroup uint *sAny)
+    threadgroup float *sP, threadgroup float *sDS, threadgroup uint *sAny)
 {
     uint tx = tid.x, ty = tid.y;
     uint Bc = Kc * 4u, Br = 32u, Dchunks = Dh / Dtile;
@@ -8824,10 +8726,6 @@ inline void flash_attn_bwd_dkv_impl(
                         }
 
                         uint q_col = q0 + tx;
-                        if (ty == 0u) {
-                            sLse[tx] = (q_col < p.Tq) ? lse[bh_tq + ulong(q_col)] : -INFINITY;
-                            sD[tx] = (q_col < p.Tq) ? D[bh_tq + ulong(q_col)] : 0.0f;
-                        }
                         float s[Kc], dp[Kc];
                         for (uint r = 0u; r < Kc; ++r) { s[r] = 0.0f; dp[r] = 0.0f; }
 
@@ -8837,7 +8735,7 @@ inline void flash_attn_bwd_dkv_impl(
                                 uint q_idx = q0 + qr;
                                 if (q_idx < p.Tq) {
                                     device const float *pq = Q + q_head_base + ulong(q_idx) * q_row_stride + ulong(d_off);
-                                    for (uint d = tx; d < Dtile; d += 32u) sBuf[d * QStride + qr] = pq[d];
+                                    for (uint d = tx; d < Dtile; d += 32u) sBuf[d * QStride + qr] = pq[d] * scale;
                                 } else {
                                     for (uint d = tx; d < Dtile; d += 32u) sBuf[d * QStride + qr] = 0.0f;
                                 }
@@ -8873,16 +8771,15 @@ inline void flash_attn_bwd_dkv_impl(
                             threadgroup_barrier(mem_flags::mem_threadgroup);
                         }
 
-                        float lse_q = sLse[tx], d_q = sD[tx];
+                        ulong qi = bh_tq + ulong(min(q_col, p.Tq - 1u));
+                        float m_q = lse[2ul * qi], inv_l = lse[2ul * qi + 1ul], d_q = D[qi];
                         for (uint r = 0u; r < Kc; ++r) {
                             uint lr = ty * Kc + r, kr = k_base + lr;
                             float pv = 0.0f, dsv = 0.0f;
-                            if (kr < p.Tk && q_col < p.Tq && lse_q != -INFINITY) {
+                            if (kr < p.Tk && q_col < p.Tq) {
                                 float mv = has_mask ? mask[((bh_tq + ulong(q_col)) % ulong(p.mask_rows)) * ulong(p.Tk) + ulong(kr)] : 0.0f;
-                                if (mv != -INFINITY) {
-                                    pv = exp((s[r] * scale + mv) - lse_q);
-                                    dsv = pv * (dp[r] - d_q) * scale;
-                                }
+                                pv = exp((s[r] + mv) - m_q) * inv_l;
+                                dsv = pv * (dp[r] - d_q) * scale;
                             }
                             sP[lr * QStride + tx] = pv;
                             sDS[lr * QStride + tx] = dsv;
@@ -8965,9 +8862,9 @@ kernel void flash_attn_bwd_dkv_d32_kernel(
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
-    threadgroup float sK[16 * 33], sV[16 * 33], sBuf[32 * 33], sP[16 * 33], sDS[16 * 33], sLse[32], sD[32];
+    threadgroup float sK[16 * 33], sV[16 * 33], sBuf[32 * 33], sP[16 * 33], sDS[16 * 33];
     threadgroup uint sAny[4];
-    flash_attn_bwd_dkv_impl<32u, 4u, 32u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sK, sV, sBuf, sP, sDS, sLse, sD, sAny);
+    flash_attn_bwd_dkv_impl<32u, 4u, 32u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sK, sV, sBuf, sP, sDS, sAny);
 }
 
 kernel void flash_attn_bwd_dkv_d64_kernel(
@@ -8980,9 +8877,9 @@ kernel void flash_attn_bwd_dkv_d64_kernel(
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
-    threadgroup float sK[16 * 65], sV[16 * 65], sBuf[64 * 33], sP[16 * 33], sDS[16 * 33], sLse[32], sD[32];
+    threadgroup float sK[16 * 65], sV[16 * 65], sBuf[64 * 33], sP[16 * 33], sDS[16 * 33];
     threadgroup uint sAny[4];
-    flash_attn_bwd_dkv_impl<64u, 4u, 64u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sK, sV, sBuf, sP, sDS, sLse, sD, sAny);
+    flash_attn_bwd_dkv_impl<64u, 4u, 64u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sK, sV, sBuf, sP, sDS, sAny);
 }
 
 kernel void flash_attn_bwd_dkv_d128_kernel(
@@ -8995,24 +8892,9 @@ kernel void flash_attn_bwd_dkv_d128_kernel(
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
-    threadgroup float sK[8 * 129], sV[8 * 129], sBuf[64 * 33], sP[8 * 33], sDS[8 * 33], sLse[32], sD[32];
+    threadgroup float sK[8 * 129], sV[8 * 129], sBuf[64 * 33], sP[8 * 33], sDS[8 * 33];
     threadgroup uint sAny[4];
-    flash_attn_bwd_dkv_impl<128u, 2u, 64u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sK, sV, sBuf, sP, sDS, sLse, sD, sAny);
-}
-
-kernel void flash_attn_bwd_dkv_d256_kernel(
-    device const float *Q [[buffer(0)]], device const float *K [[buffer(1)]],
-    device const float *V [[buffer(2)]], device const float *dO [[buffer(3)]],
-    device const float *lse [[buffer(4)]], device const float *D [[buffer(5)]],
-    device const float *scale_ptr [[buffer(6)]], device const float *mask [[buffer(7)]],
-    device float *dK [[buffer(8)]], device float *dV [[buffer(9)]],
-    constant FlashAttnParams &p [[buffer(10)]],
-    uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-    uint3 ntg [[threadgroups_per_grid]])
-{
-    threadgroup float sK[4 * 257], sV[4 * 257], sBuf[64 * 33], sP[4 * 33], sDS[4 * 33], sLse[32], sD[32];
-    threadgroup uint sAny[4];
-    flash_attn_bwd_dkv_impl<256u, 1u, 64u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sK, sV, sBuf, sP, sDS, sLse, sD, sAny);
+    flash_attn_bwd_dkv_impl<128u, 2u, 64u>(Q, K, V, dO, lse, D, scale_ptr, mask, dK, dV, p, tgid, tid, ntg, sK, sV, sBuf, sP, sDS, sAny);
 }
 
 // --- Single-Pass Register-Cached LayerNorm, RMSNorm & Softmax (F32 / F16 / BF16) ---
@@ -11197,7 +11079,8 @@ kernel void flash_attn_varlen_kernel(
                       load_scalar_as_f32(KV, p.kv_dtype, k_off + ulong(d)), dot);
         }
         float sc = dot * p.scale;
-        float m_new = (m_i > sc) ? m_i : sc;
+        if (sc == -INFINITY) continue;
+        float m_new = fmax(m_i, sc);
         float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
         float pr = exp(sc - m_new);
         l_i = l_i * alpha + pr;
@@ -11211,9 +11094,8 @@ kernel void flash_attn_varlen_kernel(
         }
         m_i = m_new;
     }
-    float inv_l = (l_i == 0.0f) ? 0.0f : (1.0f / l_i);
     for (uint d = 0u; d < p.Dh; ++d) {
-        store_f32_as_scalar(O, p.out_dtype, q_off + ulong(d), acc[d] * inv_l);
+        store_f32_as_scalar(O, p.out_dtype, q_off + ulong(d), isinf(m_i) ? 0.0f : (acc[d] / l_i));
     }
 }
 

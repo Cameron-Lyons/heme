@@ -2011,7 +2011,8 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
         if (s.op == HE_PAD) {
             const uint64_t src_axis = s.cols, before = s.left[0], mode = s.left[2];
             const uint64_t out_axis = src_axis + before + s.left[1];
-            const T fill = static_cast<T>(heme::bits_to_float(static_cast<uint32_t>(s.flags)));
+            const float pad = heme::bits_to_float(static_cast<uint32_t>(s.flags));
+            const float fill = is_float_mode ? pad : std::trunc(pad); // 0.5 is false
             for (uint64_t o = 0; o < s.rows; ++o) {
                 const uint64_t sbase = o * src_axis * s.inner, dbase = o * out_axis * s.inner;
                 for (uint64_t j = 0; j < out_axis; ++j) {
@@ -2020,7 +2021,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
                         const uint64_t soff = sbase + (j - before) * s.inner;
                         for (uint64_t k = 0; k < s.inner; ++k) store_d(doff + k, load_a(soff + k));
                     } else if (mode == HE_PAD_CONSTANT) {
-                        for (uint64_t k = 0; k < s.inner; ++k) store_d(doff + k, fill);
+                        for (uint64_t k = 0; k < s.inner; ++k) heme::store_f32_as_scalar(dst.raw(), dst.dtype, doff + k, fill);
                     } else if (mode == HE_PAD_REFLECT) {
                         const uint64_t sj = j < before ? (before - j) : (src_axis - 2 - (j - before - src_axis));
                         const uint64_t soff = sbase + sj * s.inner;

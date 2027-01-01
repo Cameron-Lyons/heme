@@ -647,7 +647,7 @@ uint encode_u8_from_f32(uint dt, float v) {
     if (dt == DTYPE_F8_E4M3) return f32_to_f8_e4m3_rne(v);
     if (dt == DTYPE_F8_E5M2) return f32_to_f8_e5m2_rne(v);
     if (dt == DTYPE_I8) return uint(int(v)) & 0xffu;
-    if (dt == DTYPE_U8) return uint(int(v)) & 0xffu;
+    if (dt == DTYPE_U8) return uint(max(v, 0.0)) & 0xffu;
     if (dt == DTYPE_BOOL) return (v != 0.0) ? 1u : 0u;
     return 0u;
 }
@@ -656,7 +656,7 @@ uint encode_u16_from_f32(uint dt, float v) {
     if (dt == DTYPE_F16) return f32_to_f16_rne(v);
     if (dt == DTYPE_BF16) return f32_to_bf16_rne(v);
     if (dt == DTYPE_I16) return uint(int(v)) & 0xffffu;
-    return uint(v) & 0xffffu;
+    return uint(max(v, 0.0)) & 0xffffu;
 }
 
 // --- Double-Single (48-bit mantissa) compensated arithmetic with NoContraction (`precise`) ---

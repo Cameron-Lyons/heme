@@ -436,6 +436,13 @@ struct VkScheduleState {
                 }
                 const uint64_t v_slot = sp_hd.b;
                 if (!is_external(v_slot, i) || v_slot == kt_slot) continue;
+                // The shaders keep these values in F32, so each slot must hold F32 or the dtype of the inputs.
+                const auto kept = [&](uint64_t s) {
+                    return slots[s].dtype == HE_DTYPE_F32 || slots[s].dtype == slots[q_slot].dtype;
+                };
+                bool all_kept = true;
+                for (uint64_t s = i; s < hd_slot; s = next_any_op(s + 1)) all_kept &= kept(s);
+                if (!all_kept) continue;
 
                 bool matched_fwd_only = false;
                 if (!training && Tk >= 32) {
@@ -654,6 +661,7 @@ struct VkScheduleState {
                             slots[b[9]].dtype != bwd_dt || slots[b[9]].spec.a != b[8] ||
                             !((tb9 == 1 && batches == 1) || tb9 == batches) ||
                             tr9 != Tk || tc9 != Dh) continue;
+                        if (!std::all_of(b, b + 10, kept) || !kept(vt_slot) || !kept(pt_src) || !kept(qt_src)) continue;
 
                         if (use_count[exp_slot] != 4 || !dead_after(exp_slot, b[9])) continue;
                         if (!dead_after(b[0], b[9]) || !dead_after(b[2], b[9]) ||
@@ -3422,7 +3430,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
             if (s.op == HE_PAD) { // the constant, as the stored type
                 const float fill = bits_to_float(static_cast<uint32_t>(s.flags));
                 uint64_t raw = 0;
-                const uint32_t wide_dt = plan.is_unsigned ? HE_DTYPE_U64 : HE_DTYPE_I64;
+                const uint32_t wide_dt = is_unsigned_int_dtype(o_dt) ? HE_DTYPE_U64 : HE_DTYPE_I64;
                 store_f32_as_scalar(&raw, plan.as_bits ? o_dt : wide_dt, 0, fill);
                 sp.right[0] = vk_u64(raw);
             }

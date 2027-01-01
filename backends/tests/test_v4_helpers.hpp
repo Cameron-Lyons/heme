@@ -398,6 +398,41 @@ inline void test_trailing_abi_extensions(const HemeApi *api, int32_t expected_dl
         api->close(ctx);
     }
 
+    // 1b. Two ordered streams of one session, where the second plan needs larger scratch buffers than the first.
+    {
+        constexpr uint64_t n = 1u << 16, depth = 64;
+        const std::vector<double> x(n, 3.0), y(4 * n, 5.0);
+        void *ctx = nullptr, *s1 = nullptr, *s2 = nullptr, *ev = nullptr;
+        assert(api->open(0, depth + 3, &ctx) == HE_OK);
+        HemeSpec leaf{}, neg{};
+        leaf.op = HE_LEAF; leaf.count = n; leaf.dtype = HE_DTYPE_F64;
+        neg.op = HE_NEG; neg.count = n; neg.dtype = HE_DTYPE_F64;
+        assert(api->append_typed(ctx, &leaf, reinterpret_cast<const uint8_t *>(x.data()), n * 8) == HE_OK);
+        for (neg.a = 0; neg.a < depth; ++neg.a) assert(api->append(ctx, &neg, nullptr, 0) == HE_OK);
+        leaf.count = neg.count = 4 * n;
+        neg.a = depth + 1;
+        assert(api->append_typed(ctx, &leaf, reinterpret_cast<const uint8_t *>(y.data()), 4 * n * 8) == HE_OK);
+        assert(api->append(ctx, &neg, nullptr, 0) == HE_OK);
+        assert(api->stream_create(ctx, &s1) == HE_OK && api->stream_create(ctx, &s2) == HE_OK);
+        assert(api->event_create(ctx, &ev) == HE_OK);
+        assert(api->forward_async(ctx, depth + 1, s1) == HE_OK);
+        assert(api->event_record(ctx, ev, s1) == HE_OK);
+        assert(api->event_wait(ctx, s2, ev) == HE_OK);
+        assert(api->forward_async(ctx, depth + 3, s2) == HE_OK);
+        // Metal streams are the session's own queue, so reads and close wait for them by themselves.
+        const bool metal = expected_dl_device_type == kDLMetal;
+        if (!metal) assert(api->stream_sync(ctx, s1) == HE_OK && api->stream_sync(ctx, s2) == HE_OK);
+        std::vector<double> a(n), b(4 * n);
+        assert(api->read_bytes(ctx, depth, reinterpret_cast<uint8_t *>(a.data()), n * 8) == HE_OK);
+        assert(api->read_bytes(ctx, depth + 2, reinterpret_cast<uint8_t *>(b.data()), 4 * n * 8) == HE_OK);
+        for (double v : a) assert(v == 3.0);
+        for (double v : b) assert(v == -5.0);
+        assert(api->event_destroy(ctx, ev) == HE_OK);
+        if (metal) assert(api->forward_async(ctx, depth + 3, s1) == HE_OK);
+        else assert(api->stream_destroy(ctx, s2) == HE_OK && api->stream_destroy(ctx, s1) == HE_OK);
+        api->close(ctx);
+    }
+
     // 2. Persistent device buffers, buf_copy_d2d, exec_eager_op, slot_copy_d2d, slot_alias_buf.
     {
         void *ba = nullptr, *bb = nullptr, *bc = nullptr;

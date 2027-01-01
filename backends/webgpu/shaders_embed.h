@@ -643,7 +643,7 @@ fn copy_out(idx: u32, which: u32, base_byte: u32, dt: u32, src: u32) {
     if (is_int_dt(dt) && ((to_int && copy_via != DT_F32) || sp.out_dt == DT_F64)) {
         var v = load_i64_src(which, base_byte, dt, src);
         if (to_int && copy_via == DT_F64) {
-            v = f64_bits_to_int64(int64_to_f64_bits(v, is_unsigned_dt(dt)), sp.out_dt == DT_U64);
+            v = f64_bits_to_int64(int64_to_f64_bits(v, is_unsigned_dt(dt)), is_unsigned_dt(sp.out_dt) && sp.out_dt != DT_BOOL);
         }
         if (to_int) { store_i64_out(sp.out_off, sp.out_dt, idx, v); }
         else { store_i64_out(sp.out_off, DT_I64, idx, int64_to_f64_bits(v, is_unsigned_dt(dt))); }
@@ -651,7 +651,7 @@ fn copy_out(idx: u32, which: u32, base_byte: u32, dt: u32, src: u32) {
         let bits = load_i64_src(which, base_byte, DT_I64, src);
         if (sp.out_dt == DT_F64) { store_i64_out(sp.out_off, DT_I64, idx, bits); }
         else if (sp.out_dt == DT_BOOL) { store_i64_out(sp.out_off, DT_BOOL, idx, vec2<u32>(bits.x, bits.y & 0x7fffffffu)); }
-        else { store_i64_out(sp.out_off, sp.out_dt, idx, f64_bits_to_int64(bits, sp.out_dt == DT_U64)); }
+        else { store_i64_out(sp.out_off, sp.out_dt, idx, f64_bits_to_int64(bits, is_unsigned_dt(sp.out_dt))); }
     } else {
         store_f32_out(sp.out_off, sp.out_dt, idx, load_f32_src(which, base_byte, dt, src));
     }

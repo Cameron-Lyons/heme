@@ -415,6 +415,10 @@ HE_INLINE float load_scalar_as_f32(const void *buf, uint32_t dtype, uint64_t idx
     }
 }
 
+// A negative float gives 0, like in heme's own runtime. The plain conversion is undefined, and CPUs and GPUs differ.
+template <typename T, typename F>
+HE_INLINE T to_unsigned(F v) { return static_cast<T>(v > F(0) ? v : F(0)); }
+
 HE_INLINE void store_f32_as_scalar(void *buf, uint32_t dtype, uint64_t idx, float v) {
     switch (dtype) {
     case HE_DTYPE_F32:
@@ -448,16 +452,16 @@ HE_INLINE void store_f32_as_scalar(void *buf, uint32_t dtype, uint64_t idx, floa
         static_cast<int8_t *>(buf)[idx] = static_cast<int8_t>(v);
         break;
     case HE_DTYPE_U8:
-        static_cast<uint8_t *>(buf)[idx] = static_cast<uint8_t>(v);
+        static_cast<uint8_t *>(buf)[idx] = to_unsigned<uint8_t>(v);
         break;
     case HE_DTYPE_U16:
-        static_cast<uint16_t *>(buf)[idx] = static_cast<uint16_t>(v);
+        static_cast<uint16_t *>(buf)[idx] = to_unsigned<uint16_t>(v);
         break;
     case HE_DTYPE_U32:
-        static_cast<uint32_t *>(buf)[idx] = static_cast<uint32_t>(v);
+        static_cast<uint32_t *>(buf)[idx] = to_unsigned<uint32_t>(v);
         break;
     case HE_DTYPE_U64:
-        static_cast<uint64_t *>(buf)[idx] = static_cast<uint64_t>(v);
+        static_cast<uint64_t *>(buf)[idx] = to_unsigned<uint64_t>(v);
         break;
     case HE_DTYPE_BOOL:
         static_cast<uint8_t *>(buf)[idx] = (v != 0.0f) ? 1u : 0u;
@@ -484,13 +488,13 @@ HE_INLINE void store_f64_as_scalar(void *buf, uint32_t dtype, uint64_t idx, doub
     case HE_DTYPE_F64: static_cast<double *>(buf)[idx] = v; break;
     case HE_DTYPE_F32: static_cast<float *>(buf)[idx] = static_cast<float>(v); break;
     case HE_DTYPE_I64: static_cast<int64_t *>(buf)[idx] = static_cast<int64_t>(v); break;
-    case HE_DTYPE_U64: static_cast<uint64_t *>(buf)[idx] = static_cast<uint64_t>(v); break;
+    case HE_DTYPE_U64: static_cast<uint64_t *>(buf)[idx] = to_unsigned<uint64_t>(v); break;
     case HE_DTYPE_I32: static_cast<int32_t *>(buf)[idx] = static_cast<int32_t>(v); break;
-    case HE_DTYPE_U32: static_cast<uint32_t *>(buf)[idx] = static_cast<uint32_t>(v); break;
+    case HE_DTYPE_U32: static_cast<uint32_t *>(buf)[idx] = to_unsigned<uint32_t>(v); break;
     case HE_DTYPE_I16: static_cast<int16_t *>(buf)[idx] = static_cast<int16_t>(v); break;
-    case HE_DTYPE_U16: static_cast<uint16_t *>(buf)[idx] = static_cast<uint16_t>(v); break;
+    case HE_DTYPE_U16: static_cast<uint16_t *>(buf)[idx] = to_unsigned<uint16_t>(v); break;
     case HE_DTYPE_I8: static_cast<int8_t *>(buf)[idx] = static_cast<int8_t>(v); break;
-    case HE_DTYPE_U8: static_cast<uint8_t *>(buf)[idx] = static_cast<uint8_t>(v); break;
+    case HE_DTYPE_U8: static_cast<uint8_t *>(buf)[idx] = to_unsigned<uint8_t>(v); break;
     case HE_DTYPE_BOOL: static_cast<uint8_t *>(buf)[idx] = (v != 0.0) ? 1u : 0u; break;
     default: store_f32_as_scalar(buf, dtype, idx, static_cast<float>(v)); break;
     }

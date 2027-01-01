@@ -253,6 +253,44 @@ void test_backend(const HemeApi *api, const char *lib, Sharing sharing) {
     }
 }
 
+// A session or DLPack capsule that uses a buffer must still share its memory after an export.
+// A backend that would have to move the buffer may refuse instead.
+void test_export_in_use(const HemeApi *api) {
+    const auto exported = [&](void *buf) {
+        uint8_t handle[HEME_IPC_HANDLE_SIZE]{};
+        size_t len = sizeof(handle);
+        const int rc = api->ipc_export_handle(buf, handle, &len);
+        assert(rc == HE_OK || rc == HE_UNSUPPORTED);
+        return rc == HE_OK;
+    };
+    void *early = alloc_f32(api, 4), *late = alloc_f32(api, 4), *capsule = nullptr, *imported = nullptr;
+    const int64_t shape[1] = {4};
+    uint64_t count = 0;
+    uint32_t dtype = 0;
+    assert(api->dlpack_export(early, shape, 1, &capsule) == HE_OK);
+    (void)exported(early);
+    write_pattern(api, early, 4, 10.0f);
+    assert(api->dlpack_import(0, capsule, &imported, &count, &dtype) == HE_OK);
+    assert(has_pattern(api, imported, 4, 10.0f, 1.0f));
+    api->buf_free(imported);
+    assert(exported(early)); // the capsule is gone
+
+    for (void *buf : {early, late}) {
+        HemeSpec leaf{};
+        leaf.op = HE_LEAF;
+        leaf.count = 4;
+        float v[4]{};
+        void *session = nullptr;
+        assert(api->open(0, 1, &session) == HE_OK && api->append(session, &leaf, v, 4) == HE_OK);
+        assert(api->slot_alias_buf(session, 0, buf) == HE_OK);
+        assert(exported(buf) || buf == late); // `early` has already moved
+        write_pattern(api, buf, 4, 20.0f);
+        assert(api->read(session, 0, v, 4) == HE_OK && v[0] == 20.0f && v[3] == 23.0f);
+        api->close(session);
+        api->buf_free(buf);
+    }
+}
+
 int child_backend(const char *lib, const std::string &hex, size_t count, const std::string &sharing) {
     void *handle_lib = nullptr;
     const HemeApi *api = load_api(lib, handle_lib);
@@ -314,6 +352,7 @@ int main(int argc, char **argv) {
     if (info.kind == HE_KIND_METAL) sharing = device_runs_work(api) ? Sharing::device : Sharing::host;
     if (sharing == Sharing::host) std::printf("SKIP: %s cannot run work here; testing memory only\n", info.name);
     test_backend(api, argv[1], sharing);
+    test_export_in_use(api);
     std::printf("OK: buffers shared between two processes on %s (%s)\n", info.name,
                 kSharingNames[static_cast<int>(sharing)]);
     close_lib(lib);

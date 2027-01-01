@@ -3,6 +3,7 @@
 
 #include "math.hpp"
 #include "pool.hpp"
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -1625,7 +1626,22 @@ class Program {
         if constexpr (detail::has_device_bufs<Runtime>::value) {
             if (!spec || !out_buf || math_mode > HE_MATH_FP8_E5M2) return HE_INVALID;
             if (in_count > 0 && !in_bufs) return HE_INVALID;
-            return Runtime::exec_eager_op(device, spec, in_bufs, in_count, out_buf, math_mode);
+            // Kernels read and write in any order, so only ops on single elements may write straight to an input.
+            const bool pointwise = !spec->rank && (is_unary_op(spec->op) || is_binary_op(spec->op) ||
+                                                   spec->op == HE_SELECT);
+            if (pointwise || std::find(in_bufs, in_bufs + in_count, out_buf) == in_bufs + in_count) {
+                return Runtime::exec_eager_op(device, spec, in_bufs, in_count, out_buf, math_mode);
+            }
+            int32_t out_device = 0;
+            uint64_t count = 0, bytes = 0;
+            uint32_t dtype = 0;
+            void *fresh = nullptr;
+            if (!Runtime::buf_meta(out_buf, out_device, count, dtype, bytes)) return HE_INVALID;
+            HE_TRY(Runtime::buf_alloc(device, count, dtype, &fresh));
+            int rc = Runtime::exec_eager_op(device, spec, in_bufs, in_count, fresh, math_mode);
+            if (rc == HE_OK) rc = Runtime::buf_copy_d2d(out_buf, 0, fresh, 0, static_cast<size_t>(bytes));
+            Runtime::buf_free(fresh);
+            return rc;
         } else {
             (void)device; (void)spec; (void)in_bufs; (void)in_count; (void)out_buf; (void)math_mode;
             return HE_UNSUPPORTED;

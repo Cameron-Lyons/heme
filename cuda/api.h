@@ -327,6 +327,8 @@ typedef struct {
     int (*dlpack_export)(void *buf, const int64_t *shape, int32_t ndim, void **dl_managed_out);
     int (*dlpack_import)(int32_t device, void *dl_managed, void **buf_out,
                          uint64_t *count_out, uint32_t *dtype_out);
+    // Metal moves a buffer into shared memory on its first export. That export returns
+    // HE_UNSUPPORTED if a session ever aliased the buffer, or while a DLPack capsule of it is alive.
     int (*ipc_export_handle)(void *buf, uint8_t *handle_out, size_t *len_inout);
     int (*ipc_import_handle)(int32_t device, const uint8_t *handle, size_t len,
                              uint64_t count, uint32_t dtype, void **buf_out);

@@ -84,6 +84,26 @@ releases may introduce breaking changes).
   release the capsule they consume, and a shape that does not match the buffer is
   rejected. Exporting a buffer while another thread first shares it over IPC no
   longer crashes.
+- Exporting a Metal buffer over IPC no longer separates it from a session or DLPack
+  capsule that already uses its memory. The first export now returns `HE_UNSUPPORTED`
+  in that case. Exporting first and using the buffer afterwards works.
+- Metal streams run in order with their session's other work. Two streams of one
+  session could overwrite each other's scratch memory, and growing it, reading a slot,
+  or closing the session could free or read memory that a stream was still using. A
+  GPU error in earlier asynchronous work is now reported.
+- Metal matmuls of two `BF16` matrices whose rows are a multiple of 8 long no longer abort
+  the process, and products of `F8` with `F32` or `BF16` no longer overflow at 65504. A
+  product that is transposed next no longer writes past the end of its scratch memory when
+  its second matrix is the larger one.
+- Fused LayerNorm, RMSNorm and attention on Metal, fused attention on Vulkan, and
+  `F8` matmuls with a bias on Metal no longer ignore the type of intermediate results,
+  such as an integer, which changes them. The Metal LayerNorm gradient no longer
+  assumes that the input was centred by its own mean.
+- Eager operations may write to one of their own inputs on every backend. Matmuls and
+  transposes read values that they had already overwritten.
+- Converting or padding with a negative float gives 0 in every unsigned integer type on
+  every backend. The result depended on the types, the device and the compiler. Integers
+  still wrap around, except on ROCm.
 - The Python package finds the library that `make c-bindings` builds on macOS
   without setting `HEME_C_LIB`.
 - CUDA computes `F64` and integer matmuls exactly. They went through a path that
@@ -151,7 +171,12 @@ releases may introduce breaking changes).
 - Vulkan, ROCm and Metal no longer return wrong results with the buffer pool on when a
   fused step reads an input after the pool gave its memory to another operation. With
   the pool on, the fused attention step is now off on ROCm, and off for training on
-  Vulkan.
+  Vulkan and Metal.
+- Metal's fused attention step gives the right gradients when the queries and keys are
+  large. They could be zero, huge or infinite. A query whose keys are all masked now
+  gives NaN there, like the separate operations. Training with 256 values per head no
+  longer uses the fused step. Paged and varlen attention on Metal leave out a key whose
+  score is negative infinity instead of losing other keys or returning NaN.
 - OpenCL and WebGPU eager operations use the input each operand names. They took
   the inputs in list order, so `b - a` returned `a - b`.
 - OpenCL and WebGPU IPC handles report their full 64 bytes, like the other backends.

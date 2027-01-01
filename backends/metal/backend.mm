@@ -156,6 +156,8 @@ struct MetalDeviceBuf {
     uint32_t dtype = HE_DTYPE_F32;
     uint64_t byte_size = 0;
     std::shared_ptr<ShmRegion> shm; // backs `buf` once the buffer is shared across processes
+    bool aliased = false; // a session may hold `contents`
+    std::weak_ptr<id<MTLBuffer>> capsules; // alive while a DLPack capsule holds `contents`
 };
 
 struct MetalDeviceBufRegistry {
@@ -201,12 +203,6 @@ struct MetalDeviceBufRegistry {
         }
         return false;
     }
-};
-
-struct MetalStream {
-    id<MTLCommandQueue> queue = nil;
-    id<MTLCommandBuffer> last_cmd = nil;
-    int32_t device = 0;
 };
 
 struct MetalEvent {
@@ -603,13 +599,10 @@ struct MetalScheduleState {
             }
             return true;
         };
-        const FlashAttnBwdMatch *bwd =
-            flash_bwd_match_idx[first] >= 0 ? &flash_bwd_matches[static_cast<size_t>(flash_bwd_match_idx[first])] : nullptr;
-        const uint64_t start = bwd ? bwd->d_scratch_slot : first;
         for (uint64_t u = first; u <= last; ++u) {
             const auto &sp = slots[u].spec;
             if (sp.op == HE_LEAF || elide_op[u] || elide_transpose[u]) continue;
-            if (!elided_slots[u] && !intact(u)) return start;
+            if (!elided_slots[u] && !intact(u)) return first;
             const bool has[3] = {has_a_operand(sp), has_b_operand(sp), has_c_operand(sp)};
             const uint64_t raw[3] = {sp.a, sp.b, sp.c}, eff[3] = {eff_a[u], eff_b[u], eff_c[u]};
             for (int k = 0; k < 3; ++k) {
@@ -617,12 +610,7 @@ struct MetalScheduleState {
                 uint64_t via = raw[k], r = eff[k]; // `via`: the elided slot that led to `r`, if any
                 for (; elide_op[r] || elide_transpose[r]; r = eff_a[r]) via = r;
                 if (elided_slots[r] || intact(r)) continue;
-                return elide_op[via] || (elide_transpose[via] && first == last) ? via : start;
-            }
-        }
-        if (bwd) { // slots that the kernels use, but not the ops that they replace
-            for (uint64_t r : {bwd->o_slot, bwd->lse_slot, start, bwd->has_mask ? bwd->mask_slot : start}) {
-                if (!intact(r)) return start;
+                return elide_op[via] || (elide_transpose[via] && first == last) ? via : first;
             }
         }
         return count;
@@ -630,7 +618,7 @@ struct MetalScheduleState {
 
     MetalScheduleState(const Slot *slots_, uint64_t count_, bool training_, bool elide_dead_,
                        const Update *updates, size_t changes, uint64_t objective_,
-                       bool full_fusion, const std::vector<uint8_t> &keep)
+                       bool full_fusion, bool joint_attn, const std::vector<uint8_t> &keep)
         : slots(slots_), count(count_), training(training_), elide_dead(elide_dead_),
           objective(objective_), eff_a(count_, 0), eff_b(count_, 0), eff_c(count_, 0),
           raw_last(count_), last_user(count_, 0), use_count(count_, 0), is_update_src(count_, 0),
@@ -696,7 +684,7 @@ struct MetalScheduleState {
                         const uint64_t src1 = eff_a[j];
                         uint64_t tb1 = 0, tr1 = 0, tc1 = 0;
                         if (match_transpose_spec(slots[src1].spec, tb1, tr1, tc1) &&
-                            tb1 == tb2 && tr1 == tc2 && tc1 == tr2 &&
+                            tb1 == tb2 && tr1 == tc2 && tc1 == tr2 && slots[eff_a[src1]].spec.count == sp.count &&
                             jdt == slots[src1].dtype && slots[src1].dtype == slots[eff_a[src1]].dtype) {
                             alias_of[j] = eff_a[src1];
                             elide_op[j] = 1;
@@ -728,7 +716,8 @@ struct MetalScheduleState {
                 if (!can_elide_slot(t) || use_count[t] == 0 || elide_op[t]) continue;
                 uint64_t tb = 0, tr = 0, tc = 0;
                 if (!match_transpose_spec(slots[t].spec, tb, tr, tc)) continue;
-                if (slots[t].spec.count != tb * tr * tc) continue;
+                // The product converts its whole operand, so the transpose must not read just a part of its source.
+                if (slots[t].spec.count != tb * tr * tc || slots[eff_a[t]].spec.count != slots[t].spec.count) continue;
                 if (!is_float_dtype(slots[t].dtype) || slots[t].dtype != slots[eff_a[t]].dtype) continue;
 
                 bool ok = true;
@@ -856,6 +845,12 @@ struct MetalScheduleState {
             }
             const uint64_t v_slot = eff_b[hd_slot];
             if (!is_external(v_slot, i) || v_slot == raw_b) continue;
+            // The kernels keep these values in F32, so each slot must hold F32 or the dtype of the inputs.
+            bool same_dtype = true;
+            for (uint64_t s = i; s < hd_slot; s = next_op(s + 1)) {
+                same_dtype &= is_f32(s) || slots[s].dtype == slots[q_slot].dtype;
+            }
+            if (!same_dtype) continue;
 
             if (!training) {
                 uint64_t kv_batches = batches, gqa_group = 1;
@@ -966,11 +961,10 @@ struct MetalScheduleState {
                 flash_match_idx[i] = static_cast<int>(flash_matches.size());
                 flash_matches.push_back(std::move(fm));
                 i = end_slot;
-            } else if (full_fusion) {
+            } else if (joint_attn && Dh <= 128) { // at 256 the forward kernel rounds the scores in another way
                 if (slots[q_slot].dtype != HE_DTYPE_F32 || slots[k_slot].dtype != HE_DTYPE_F32 ||
                     slots[v_slot].dtype != HE_DTYPE_F32 || slots[hd_slot].dtype != HE_DTYPE_F32 ||
                     slots[scale_slot].dtype != HE_DTYPE_F32 ||
-                    slots[ls_slot].dtype != HE_DTYPE_F32 || slots[i].dtype != HE_DTYPE_F32 ||
                     (has_mask && slots[mask_slot].dtype != HE_DTYPE_F32)) {
                     continue;
                 }
@@ -990,7 +984,7 @@ struct MetalScheduleState {
                     const uint64_t raw_b0b = eff_b[b0];
                     if (!elide_transpose[raw_b0b] || eff_a[raw_b0b] != v_slot) continue;
                     const uint64_t do_slot = eff_a[b0];
-                    if (elide_transpose[do_slot] || slots[do_slot].dtype != HE_DTYPE_F32) continue;
+                    if (elide_transpose[do_slot] || !is_f32(do_slot) || !is_f32(b0)) continue;
 
                     uint64_t b[10];
                     b[0] = b0;
@@ -1079,7 +1073,7 @@ struct MetalScheduleState {
                     fm.has_mask = has_mask;
                     fm.interleaved = false;
                     fm.save_lse = true;
-                    fm.elided = {n_sc, exp_slot}; // `i` and `ls_slot` hold data for the backward pass
+                    fm.elided = {n_sc, exp_slot}; // `i` holds D = sum(dO * O) and `ls_slot` each row's maximum and 1 / sum
                     if (has_mask) fm.elided.push_back(masked_slot);
 
                     FlashAttnBwdMatch bm;
@@ -1620,7 +1614,6 @@ struct CompiledMetalPlan {
     bool has_mps = false;
     bool has_custom = false;
     bool skip_initial_invalid_clear = false;
-    bool owns_copies = false; // the plan may be gone before the GPU is done with its buffers
     std::vector<uint8_t> elided_slots;
     std::vector<uint8_t> param_arena;
     std::vector<id<MTLBuffer> __unsafe_unretained> buf_arena;
@@ -1681,7 +1674,6 @@ struct Metal {
     bool has_simdgroup_matrix = false;
     bool has_gpu_addr = false;
     bool has_icb = false;
-    bool has_bf16_metal31 = false;
 
     // Core compute pipelines.
     id<MTLComputePipelineState> pso_unary = nil;
@@ -1760,19 +1752,15 @@ struct Metal {
     id<MTLComputePipelineState> pso_flash_bwd_dq_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dq_d256 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dq_sg_d256 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dkv_d256 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d32 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d64 = nil;
     id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d128 = nil;
-    id<MTLComputePipelineState> pso_flash_bwd_dkv_sg_d256 = nil;
     id<MTLComputePipelineState> pso_flash_varlen = nil;
     id<MTLComputePipelineState> pso_cross_entropy_rows = nil;
     id<MTLComputePipelineState> pso_typed_int_unary = nil;
@@ -1824,10 +1812,11 @@ struct Metal {
     id<MTLComputePipelineState> pso_finite_typed = nil;
     id<MTLComputePipelineState> pso_pack_validation = nil;
 
-    // Active batched command buffer and compute encoder.
+    // The open command buffer and compute encoder, and the command buffers that `sync` has to wait for.
     id<MTLCommandBuffer> active_cmd = nil;
     id<MTLComputeCommandEncoder> active_enc = nil;
-    bool cmd_committed = false;
+    std::vector<id<MTLCommandBuffer>> in_flight;
+    bool gpu_failed = false; // an error that no call has returned yet
 
     // Reusable scratch and validation buffers.
     id<MTLBuffer> invalid_buf = nil;
@@ -2011,15 +2000,11 @@ struct Metal {
             has_simdgroup_matrix = [device supportsFamily:MTLGPUFamilyApple7] ? true : false;
             has_icb = has_simdgroup_matrix;
             has_gpu_addr = false;
-            has_bf16_metal31 = false;
             if (@available(macOS 13.0, *)) {
                 if (device.argumentBuffersSupport == MTLArgumentBuffersTier2 &&
                     has_simdgroup_matrix) {
                     has_gpu_addr = true;
                 }
-            }
-            if (@available(macOS 14.0, *)) {
-                has_bf16_metal31 = has_simdgroup_matrix;
             }
 
             NSString *src = [NSString
@@ -2117,11 +2102,9 @@ struct Metal {
                 {&pso_flash_bwd_dq_d32,          @"flash_attn_bwd_dq_d32_kernel"},
                 {&pso_flash_bwd_dq_d64,          @"flash_attn_bwd_dq_d64_kernel"},
                 {&pso_flash_bwd_dq_d128,         @"flash_attn_bwd_dq_d128_kernel"},
-                {&pso_flash_bwd_dq_d256,         @"flash_attn_bwd_dq_d256_kernel"},
                 {&pso_flash_bwd_dkv_d32,         @"flash_attn_bwd_dkv_d32_kernel"},
                 {&pso_flash_bwd_dkv_d64,         @"flash_attn_bwd_dkv_d64_kernel"},
                 {&pso_flash_bwd_dkv_d128,        @"flash_attn_bwd_dkv_d128_kernel"},
-                {&pso_flash_bwd_dkv_d256,        @"flash_attn_bwd_dkv_d256_kernel"},
                 {&pso_layernorm_fwd_warp,        @"layernorm_fwd_warp_kernel"},
                 {&pso_layernorm_fwd_block,       @"layernorm_fwd_block_kernel"},
                 {&pso_layernorm_fwd,             @"layernorm_fwd_kernel"},
@@ -2192,11 +2175,9 @@ struct Metal {
                     {&pso_flash_bwd_dq_sg_d32,   @"flash_attn_bwd_dq_sg_d32_kernel"},
                     {&pso_flash_bwd_dq_sg_d64,   @"flash_attn_bwd_dq_sg_d64_kernel"},
                     {&pso_flash_bwd_dq_sg_d128,  @"flash_attn_bwd_dq_sg_d128_kernel"},
-                    {&pso_flash_bwd_dq_sg_d256,  @"flash_attn_bwd_dq_sg_d256_kernel"},
                     {&pso_flash_bwd_dkv_sg_d32,  @"flash_attn_bwd_dkv_sg_d32_kernel"},
                     {&pso_flash_bwd_dkv_sg_d64,  @"flash_attn_bwd_dkv_sg_d64_kernel"},
                     {&pso_flash_bwd_dkv_sg_d128, @"flash_attn_bwd_dkv_sg_d128_kernel"},
-                    {&pso_flash_bwd_dkv_sg_d256, @"flash_attn_bwd_dkv_sg_d256_kernel"},
                 };
                 for (const auto &e : sg_entries) {
                     *e.dst = make_pipeline(e.name);
@@ -2261,14 +2242,14 @@ struct Metal {
 
     void set_pool_active(bool active) {
         if (pool_active != active || active) {
-            (void)sync();
+            gpu_failed = sync() != HE_OK;
             clear_plans();
         }
         pool_active = active;
     }
 
     void invalidate_caches() {
-        sync();
+        gpu_failed = sync() != HE_OK;
         clear_plans();
     }
 
@@ -2294,7 +2275,7 @@ struct Metal {
 
     void release_bytes(void *ptr) {
         if (!ptr) return;
-        (void)sync();
+        gpu_failed = sync() != HE_OK;
         clear_plans();
         const auto *base = static_cast<const uint8_t *>(ptr);
         auto it = std::lower_bound(
@@ -2398,7 +2379,6 @@ struct Metal {
             active_cmd = unretained ? [queue commandBufferWithUnretainedReferences]
                                     : [queue commandBuffer];
             if (!active_cmd) return HE_DEVICE;
-            cmd_committed = false;
         }
         return HE_OK;
     }
@@ -2421,28 +2401,23 @@ struct Metal {
 
     void commit_cmd() {
         end_enc();
-        if (active_cmd && !cmd_committed) {
-            [active_cmd commit];
-            cmd_committed = true;
-        }
+        if (!active_cmd) return;
+        while (!in_flight.empty() && in_flight.front().status == MTLCommandBufferStatusCompleted)
+            in_flight.erase(in_flight.begin());
+        in_flight.push_back(active_cmd);
+        [active_cmd commit];
+        active_cmd = nil;
     }
 
     int sync() {
-        if (!active_enc && !active_cmd) return HE_OK;
         end_enc();
-        if (active_cmd) {
-            if (!cmd_committed || active_cmd.status == MTLCommandBufferStatusNotEnqueued) {
-                active_cmd = nil;
-                cmd_committed = false;
-                return HE_OK;
-            }
-            [active_cmd waitUntilCompleted];
-            const MTLCommandBufferStatus st = active_cmd.status;
-            active_cmd = nil;
-            cmd_committed = false;
-            if (st == MTLCommandBufferStatusError) return HE_DEVICE;
+        active_cmd = nil; // still open only after an error
+        for (const auto &cmd : in_flight) {
+            [cmd waitUntilCompleted];
+            gpu_failed |= cmd.status == MTLCommandBufferStatusError;
         }
-        return HE_OK;
+        in_flight.clear();
+        return std::exchange(gpu_failed, false) ? HE_DEVICE : HE_OK;
     }
 
     // --- Scratch management (pre-allocated before plan compilation) ---
@@ -2682,24 +2657,9 @@ struct Metal {
             (!native_f16_direct && a_dt == HE_DTYPE_F32 && b_dt == HE_DTYPE_F32 &&
              math_mode == HE_MATH_FP16 && packed_f16_ab_ok);
 
-        bool native_bf16_mps = false;
-#if defined(__MAC_14_0)
-        if (@available(macOS 14.0, *)) {
-            if (!native_f16_direct && a_dt == HE_DTYPE_BF16 && b_dt == HE_DTYPE_BF16 &&
-                (round_mode == 0u || round_mode == 2u) &&
-                packed_f16_ab_ok && (off_a & 3u) == 0u && (off_b & 3u) == 0u) {
-                native_bf16_mps = true;
-                dt_in = MPSDataTypeBFloat16;
-                elem_in = 2;
-            }
-        }
-#endif
-
         if (native_f16_direct) {
             dt_in = MPSDataTypeFloat16;
             elem_in = 2;
-        } else if (native_bf16_mps) {
-            // dt_in = MPSDataTypeBFloat16, elem_in = 2 (native macOS 14+ MPS BF16 GEMM!)
         } else if (cast_f32_to_f16_mps) {
             emit_cast_buf(plan, HE_DTYPE_F32, HE_DTYPE_F16, a_count, buf_a, off_a, gemm_scratch_a, 0);
             emit_cast_buf(plan, HE_DTYPE_F32, HE_DTYPE_F16, b_count, buf_b, off_b, gemm_scratch_b, 0);
@@ -2740,16 +2700,6 @@ struct Metal {
             dt_out = MPSDataTypeFloat32; elem_out = sizeof(float);
         } else if (out_dt == HE_DTYPE_F16 && dt_in == MPSDataTypeFloat16 && packed_f16_out_ok) {
             dt_out = MPSDataTypeFloat16; elem_out = 2;
-#if defined(__MAC_14_0)
-        } else if (out_dt == HE_DTYPE_BF16 && native_bf16_mps && packed_f16_out_ok) {
-            if (@available(macOS 14.0, *)) {
-                dt_out = MPSDataTypeBFloat16; elem_out = 2;
-            } else {
-                mps_out = gemm_scratch_out; mps_off_out = 0;
-                dt_out = MPSDataTypeFloat32; elem_out = sizeof(float);
-                post_cast_out = true;
-            }
-#endif
         } else {
             mps_out = gemm_scratch_out; mps_off_out = 0;
             dt_out = MPSDataTypeFloat32; elem_out = sizeof(float);
@@ -2944,10 +2894,13 @@ struct Metal {
             }
 
             // Regime 2b: Direct FP8 dequant-in-register simdgroup GEMM (zero full-buffer FP32 cast!).
+            const auto is_fp8 = [](uint32_t t) { return t == HE_DTYPE_F8_E4M3 || t == HE_DTYPE_F8_E5M2; };
+            // The kernel reads both operands as F16, which must hold them.
+            const auto fits_half = [&](uint32_t t) {
+                return is_fp8(t) || round_mode == 1u || (round_mode == 0u && t == HE_DTYPE_F16);
+            };
             const bool is_fp8_gemm =
-                (a_dt == HE_DTYPE_F8_E4M3 || a_dt == HE_DTYPE_F8_E5M2 ||
-                 b_dt == HE_DTYPE_F8_E4M3 || b_dt == HE_DTYPE_F8_E5M2 ||
-                 round_mode == 3u || round_mode == 4u);
+                round_mode >= 3u || ((is_fp8(a_dt) || is_fp8(b_dt)) && fits_half(a_dt) && fits_half(b_dt));
             if (is_fp8_gemm) {
                 const GemmPsoKey pk{6, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
                                     static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
@@ -2966,13 +2919,13 @@ struct Metal {
                 }
             }
 
-            // Regime 2c: Native Metal 3.1+ BF16 simdgroup_matrix<bfloat,8,8> GEMM
-            // (used for fused epilogues OR when native MPS BF16 is unavailable!).
+            // Regime 2c: Native Metal 3.1+ BF16 simdgroup_matrix<bfloat,8,8> GEMM. A plain BF16 x BF16 product goes
+            // to MPS as F32 below: MPSMatrixMultiplication aborts on BF16 matrices.
             const bool is_bf16_gemm =
                 (a_dt == HE_DTYPE_BF16 && b_dt == HE_DTYPE_BF16 && (round_mode == 0u || round_mode == 2u)) ||
                 (math_mode == HE_MATH_BF16 && (a_dt == HE_DTYPE_F32 || a_dt == HE_DTYPE_BF16) &&
                  (b_dt == HE_DTYPE_F32 || b_dt == HE_DTYPE_BF16));
-            if (is_bf16_gemm && (epi != kEpiNone || !has_bf16_metal31 || a_dt != HE_DTYPE_BF16 || b_dt != HE_DTYPE_BF16)) {
+            if (is_bf16_gemm && (epi != kEpiNone || a_dt != HE_DTYPE_BF16 || b_dt != HE_DTYPE_BF16)) {
                 const GemmPsoKey pk{5, static_cast<uint8_t>(trans_a), static_cast<uint8_t>(trans_b),
                                     static_cast<uint8_t>(epi), static_cast<uint8_t>(a_dt),
                                     static_cast<uint8_t>(b_dt), static_cast<uint8_t>(out_dt),
@@ -3814,25 +3767,6 @@ struct Metal {
         const bool is_add = s.op == HE_SCATTER_ADD || s.op == HE_INDEX_ADD;
         const bool is_gather = s.op == HE_GATHER_AXIS || s.op == HE_INDEX_SELECT;
         const bool is_select = s.op == HE_SELECT;
-        // These kernels read and write in any order, so an input that shares memory with the output is copied first.
-        const bool pointwise = s.rank == 0 && (is_unary_op(s.op) || is_binary_op(s.op) || is_select);
-        const auto unshare = [&](bool used, uint64_t sid, id<MTLBuffer> __strong &buf, NSUInteger &off) -> int {
-            if (!used || !MetalScheduleState::ranges_overlap(dst, slots[sid])) return HE_OK;
-            if (pointwise && slots[sid].raw() == dst.raw() && slots[sid].dtype == dt) return HE_OK;
-            const uint64_t bytes = slots[sid].byte_size;
-            id<MTLBuffer> copy = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
-            if (!copy) return HE_ALLOC;
-            plan.owns_copies = true;
-            CountParams cp{bytes, is_aligned16(off) ? 1ULL : 0ULL};
-            BufBinding bs[2] = {{buf, off, 0}, {copy, 0, 1}};
-            add_compute_1d(plan, pso_copy_bytes, bs, 2, &cp, sizeof(cp), 2, (bytes + 15ULL) >> 4);
-            buf = copy;
-            off = 0;
-            return HE_OK;
-        };
-        HE_TRY(unshare(ha, a_slot, buf_a, off_a));
-        HE_TRY(unshare(hb, b_slot, buf_b, off_b));
-        HE_TRY(unshare(hc, c_slot, buf_c, off_c));
 
         // The value type, by the reference's rule: any F64 means F64, only integers mean 64-bit integers, the rest is
         // F32. Index operands, the condition of SELECT, and the output of comparisons, ARG* and TOPK do not count.
@@ -3944,7 +3878,7 @@ struct Metal {
                 const float fill = bits_to_float(static_cast<uint32_t>(s.flags));
                 const double fill64 = fill;
                 if (any_f64) std::memcpy(&tp.spec.flags, &fill64, sizeof(fill64));
-                else if (fill < 0.0f) tp.spec.flags = static_cast<uint64_t>(static_cast<int64_t>(fill));
+                else if (fill < 0.0f) tp.spec.flags = is_unsigned_int_dtype(dt) ? 0ULL : static_cast<uint64_t>(static_cast<int64_t>(fill));
                 else tp.spec.flags = static_cast<uint64_t>(fill);
             }
             if (is_window) {
@@ -4057,20 +3991,19 @@ struct Metal {
         id<MTLComputePipelineState> pso_dq = nil;
         id<MTLComputePipelineState> pso_dkv = nil;
         uint32_t tile = 16u;
-        if (has_simdgroup_matrix && (bm.Dh == 32u || bm.Dh == 64u || bm.Dh == 128u || bm.Dh == 256u)) {
+        if (has_simdgroup_matrix) {
             pso_dq = select_dh_pso(bm.Dh, pso_flash_bwd_dq_sg_d32, pso_flash_bwd_dq_sg_d64,
-                                   pso_flash_bwd_dq_sg_d128, pso_flash_bwd_dq_sg_d256);
+                                   pso_flash_bwd_dq_sg_d128, nil);
             pso_dkv = select_dh_pso(bm.Dh, pso_flash_bwd_dkv_sg_d32, pso_flash_bwd_dkv_sg_d64,
-                                    pso_flash_bwd_dkv_sg_d128, pso_flash_bwd_dkv_sg_d256);
+                                    pso_flash_bwd_dkv_sg_d128, nil);
             tile = 32u;
         }
         if (!pso_dq || !pso_dkv) {
             pso_dq = select_dh_pso(bm.Dh, pso_flash_bwd_dq_d32, pso_flash_bwd_dq_d64,
-                                   pso_flash_bwd_dq_d128, pso_flash_bwd_dq_d256);
+                                   pso_flash_bwd_dq_d128, nil);
             pso_dkv = select_dh_pso(bm.Dh, pso_flash_bwd_dkv_d32, pso_flash_bwd_dkv_d64,
-                                    pso_flash_bwd_dkv_d128, pso_flash_bwd_dkv_d256);
-            const uint32_t R = (bm.Dh == 256u) ? 1u : ((bm.Dh == 128u) ? 2u : 4u);
-            tile = R * 4u;
+                                    pso_flash_bwd_dkv_d128, nil);
+            tile = bm.Dh == 128u ? 8u : 16u;
         }
         if (!pso_dq || !pso_dkv) return false;
 
@@ -4227,6 +4160,7 @@ struct Metal {
             has_res ? res_slot : x_slot, wr_res ? res_sum_slot : idx[8]};
         uint32_t flags = (dt << 16) | (has_res ? 256u : 0u) | (wr_res ? 512u : 0u);
         for (unsigned k = 0; k < 8; ++k) {
+            if (!st.is_f32(idx[k]) && st.slots[idx[k]].dtype != dt) return false; // the kernel would skip its rounding
             const bool need = !st.dead_after(idx[k], idx[8]);
             if (need) {
                 const bool is_row_scalar = (k == 0 || k == 3 || k == 4 || k == 5);
@@ -4422,6 +4356,13 @@ struct Metal {
 
         if (!is_col_bcast_2d(st.slots[norm_slot].spec, HE_DIV, rows, cols) ||
             st.eff_a[norm_slot] != centered_slot || st.eff_b[norm_slot] != dev_slot) return false;
+        // The kernel needs rows of `norm` that sum to 0, so `centered` must be x - mean(x).
+        const uint64_t mean_slot = st.eff_b[centered_slot];
+        if (!is_col_bcast_2d(st.slots[centered_slot].spec, HE_SUB, rows, cols) ||
+            !st.is_f32(centered_slot) || !st.is_f32(mean_slot)) return false;
+        const auto &sp_mean = st.slots[mean_slot].spec;
+        if (sp_mean.op != HE_MEAN || st.eff_a[mean_slot] != st.eff_a[centered_slot] ||
+            sp_mean.count != rows || sp_mean.cols != cols || sp_mean.inner != 1) return false;
         if (!is_flat_op(sp10, HE_MUL, total) ||
             !((st.eff_a[k[10]] == k[8] && st.eff_b[k[10]] == k[9]) ||
               (st.eff_a[k[10]] == k[9] && st.eff_b[k[10]] == k[8]))) return false;
@@ -4523,6 +4464,7 @@ struct Metal {
             has_res ? res_slot : x_slot, wr_res ? res_sum_slot : idx[5]};
         uint32_t flags = (dt << 16) | (has_res ? 256u : 0u) | (wr_res ? 512u : 0u);
         for (unsigned k = 0; k < 5; ++k) {
+            if (!st.is_f32(idx[k]) && st.slots[idx[k]].dtype != dt) return false; // the kernel would skip its rounding
             const bool need = !st.dead_after(idx[k], idx[5]);
             if (need) {
                 const bool is_row_scalar = (k == 1 || k == 2 || k == 3);
@@ -5027,7 +4969,7 @@ struct Metal {
         // Pattern A: sum_b(A[b]^T @ B[b]) -> single GEMM with K = batches * k.
         if (batches > 1 && trans_a && !trans_b && layout == BatchLayout::Paired &&
             s1.op == HE_SUM && st.eff_a[n1] == i &&
-            s1.count == m * n && s1.cols == batches && s1.inner == m * n &&
+            s1.count == m * n && s1.cols == batches && s1.inner == m * n && is_native_vec_float(st.slots[i].dtype) &&
             st.slots[i].dtype == st.slots[n1].dtype && st.dead_after(i, n1)) {
             HemeSpec flat_s = s0;
             flat_s.rows = m;
@@ -5054,9 +4996,12 @@ struct Metal {
             swap_s.rows = n;
             swap_s.cols = m;
             swap_s.inner = k;
-            if (emit_matmul_ex(plan, n, m, k, batches, layout, swap_s,
-                               st.slots[b_slot], st.slots[a_slot], st.slots[n1],
-                               nullptr, kEpiNone, !trans_b, !trans_a) == HE_OK) {
+            std::swap(gemm_scratch_a, gemm_scratch_b); // each fits only its own operand
+            const int rc = emit_matmul_ex(plan, n, m, k, batches, layout, swap_s,
+                                          st.slots[b_slot], st.slots[a_slot], st.slots[n1],
+                                          nullptr, kEpiNone, !trans_b, !trans_a);
+            std::swap(gemm_scratch_a, gemm_scratch_b);
+            if (rc == HE_OK) {
                 st.elided_slots[i] = 1;
                 i = n1 + 1;
                 return true;
@@ -5066,7 +5011,7 @@ struct Metal {
         // Pattern C: matmul [+ RowBias] [+ ReLU / GELU / SiLU] ONLY in the skinny GEMV regime
         // (M <= 8, !trans_a, K >= 16) where gemv_sg_kernel beats MPS. For M > 8, MPS (3.2 TFLOP/s)
         // + broadcast2d_unary_vec4_fc_kernel beats custom simdgroup_matrix GEMM by 3-5x!
-        if (!has_simdgroup_matrix || trans_a || k < 16 || is_metal_int_dtype(st.slots[i].dtype)) return false;
+        if (!has_simdgroup_matrix || trans_a || k < 16 || !is_native_vec_float(st.slots[i].dtype)) return false;
         const bool regular_batch =
             (batches == 1) ||
             (!trans_a && layout == BatchLayout::SharedRight && batches <= UINT32_MAX / m) ||
@@ -6594,11 +6539,10 @@ struct Metal {
         const bool eff_elide = elide_dead;
 
         MetalScheduleState st(slots, count, training, eff_elide, updates, changes, objective,
-                              allow_full_fusion, keep);
+                              allow_full_fusion, !pool_active, keep);
         plan.training = training;
         plan.has_mps = false;
         plan.has_custom = false;
-        plan.owns_copies = false;
         plan.skip_initial_invalid_clear = false;
         plan.steps.clear();
         plan.param_arena.clear();
@@ -6664,7 +6608,7 @@ struct Metal {
             if (!try_fuse_all(idx)) return false;
             const uint64_t bad = st.pool_conflict(saved_i, idx - 1);
             if (bad == count) return true;
-            if (st.flash_match_idx[saved_i] >= 0 || st.flash_bwd_match_idx[saved_i] >= 0) {
+            if (st.flash_match_idx[saved_i] >= 0) {
                 keep[bad] = retry = true; // attention also elides slots outside its window
                 return true;
             }
@@ -6832,30 +6776,16 @@ struct Metal {
     int run_plan(const CompiledMetalPlan &plan) {
         @autoreleasepool {
             if (plan.steps.empty()) return HE_OK;
-            id<MTLCommandBuffer> prev_cmd = nil;
             if (plan.training && !plan.skip_initial_invalid_clear) {
                 HE_TRY(sync());
                 *static_cast<int32_t *>(invalid_buf.contents) = 0;
-            } else if (active_cmd) {
-                // Single MTLCommandQueue guarantees FIFO execution & full coherence;
-                // retain prior committed handle locally until a new CB is committed!
-                commit_cmd();
-                prev_cmd = active_cmd;
-                active_cmd = nil;
-                cmd_committed = false;
+            } else {
+                commit_cmd(); // still open only after an error
             }
-            auto restore_on_err = [&](int rc) -> int {
-                if (!active_cmd && prev_cmd) {
-                    active_cmd = prev_cmd;
-                    cmd_committed = true;
-                }
-                return rc;
-            };
 
             // Fast GPU Indirect Command Buffer (ICB) single-call replay path!
             if (plan.icb && plan.icb_count > 0) {
-                const int rc = ensure_enc(false);
-                if (rc != HE_OK) return restore_on_err(rc);
+                HE_TRY(ensure_enc(false));
                 if (!plan.icb_res.empty()) {
                     [active_enc useResources:plan.icb_res.data()
                                        count:plan.icb_res.size()
@@ -6864,13 +6794,9 @@ struct Metal {
                 [active_enc executeCommandsInBuffer:plan.icb
                                           withRange:NSMakeRange(0, plan.icb_count)];
                 commit_cmd();
-                if (!active_cmd && prev_cmd) {
-                    active_cmd = prev_cmd;
-                    cmd_committed = true;
-                }
                 return HE_OK;
             }
-            const bool unretained = !plan.has_mps && !plan.has_custom && !plan.owns_copies;
+            const bool unretained = !plan.has_mps && !plan.has_custom;
             id<MTLComputePipelineState> __unsafe_unretained last_pso = nil;
             bool bound_indirect_res = false;
             const uint8_t *arena = plan.param_arena.data();
@@ -6879,8 +6805,7 @@ struct Metal {
 
             for (const auto &step : plan.steps) {
                 if (step.kind == StepKind::Compute) {
-                    const int rc = ensure_enc(unretained);
-                    if (rc != HE_OK) return restore_on_err(rc);
+                    HE_TRY(ensure_enc(unretained));
                     if (!bound_indirect_res) {
                         if (!plan.use_ro_res.empty()) {
                             [active_enc useResources:plan.use_ro_res.data()
@@ -6925,8 +6850,7 @@ struct Metal {
                     end_enc();
                     last_pso = nil;
                     bound_indirect_res = false;
-                    const int rc = ensure_cmd(false);
-                    if (rc != HE_OK) return restore_on_err(rc);
+                    HE_TRY(ensure_cmd(false));
                     step.mm.batchStart = 0;
                     step.mm.batchSize = step.mps_batches;
                     [step.mm encodeToCommandBuffer:active_cmd
@@ -6934,11 +6858,6 @@ struct Metal {
                                        rightMatrix:step.mB
                                       resultMatrix:step.mC];
                 } else {
-                    if (!active_cmd && prev_cmd) {
-                        active_cmd = prev_cmd;
-                        cmd_committed = true;
-                        prev_cmd = nil;
-                    }
                     commit_cmd();
                     HE_TRY(sync());
                     last_pso = nil;
@@ -6962,10 +6881,6 @@ struct Metal {
                 }
             }
             commit_cmd();
-            if (!active_cmd && prev_cmd) {
-                active_cmd = prev_cmd;
-                cmd_committed = true;
-            }
             return HE_OK;
         }
     }
@@ -7060,7 +6975,7 @@ struct Metal {
             HE_TRY(emit_slot(plan, slots, idx, s.a, s.b, s.c, false, false));
             const auto t0 = std::chrono::steady_clock::now();
             HE_TRY(run_plan(plan));
-            id<MTLCommandBuffer> cmd = active_cmd;
+            id<MTLCommandBuffer> cmd = in_flight.empty() ? nil : in_flight.back();
             HE_TRY(sync());
             const auto t1 = std::chrono::steady_clock::now();
             const double gpu_s = cmd ? (cmd.GPUEndTime - cmd.GPUStartTime) : 0.0;
@@ -7248,47 +7163,21 @@ struct Metal {
 
     // --- ABI v4.1 Streams, Shared Events, Async Execution & Transfers ---
 
+    // A stream is the session's own queue: plans share its slots and scratch buffers, and Metal orders work that
+    // shares memory only within one queue. So `sync` always waits for all work of the session.
     int stream_create(void **stream_out) {
         if (!stream_out || !device) return HE_INVALID;
-        @autoreleasepool {
-            id<MTLCommandQueue> q = [device newCommandQueue];
-            if (!q) return HE_DEVICE;
-            auto *ms = new (std::nothrow) MetalStream{};
-            if (!ms) return HE_ALLOC;
-            ms->queue = q;
-            ms->device = device_ordinal;
-            *stream_out = ms;
-            return HE_OK;
-        }
+        *stream_out = this;
+        return HE_OK;
     }
 
     int stream_destroy(void *s) {
-        if (!s) return HE_OK;
-        @autoreleasepool {
-            auto *ms = static_cast<MetalStream *>(s);
-            if (ms->last_cmd) [ms->last_cmd waitUntilCompleted];
-            delete ms;
-            return HE_OK;
-        }
+        auto &rt = *static_cast<Metal *>(s);
+        rt.gpu_failed = rt.sync() != HE_OK; // the bindings ignore this result, so a later call returns the error
+        return HE_OK;
     }
 
-    int stream_sync(void *s) {
-        @autoreleasepool {
-            if (!s) return sync();
-            auto *ms = static_cast<MetalStream *>(s);
-            if (ms->last_cmd) {
-                [ms->last_cmd waitUntilCompleted];
-                const bool ok = (ms->last_cmd.status == MTLCommandBufferStatusCompleted);
-                ms->last_cmd = nil;
-                return ok ? HE_OK : HE_DEVICE;
-            }
-            id<MTLCommandBuffer> cb = [ms->queue commandBuffer];
-            if (!cb) return HE_DEVICE;
-            [cb commit];
-            [cb waitUntilCompleted];
-            return (cb.status == MTLCommandBufferStatusCompleted) ? HE_OK : HE_DEVICE;
-        }
-    }
+    int stream_sync(void *s) { return s ? static_cast<Metal *>(s)->sync() : sync(); }
 
     int event_create(void **event_out) {
         if (!event_out || !device) return HE_INVALID;
@@ -7314,128 +7203,60 @@ struct Metal {
 
     int event_record(void *ev, void *s) {
         if (!ev) return HE_INVALID;
+        // The C API may record the event of one session on a stream of another.
+        if (s && s != this) return static_cast<Metal *>(s)->event_record(ev, nullptr);
         @autoreleasepool {
             auto *me = static_cast<MetalEvent *>(ev);
-            const uint64_t sig = me->value.fetch_add(1, std::memory_order_acq_rel) + 1;
-            id<MTLCommandQueue> target_q = queue;
-            MetalStream *ms = static_cast<MetalStream *>(s);
-            if (ms) {
-                target_q = ms->queue;
-            } else {
-                commit_cmd();
-            }
-            id<MTLCommandBuffer> cb = [target_q commandBuffer];
-            if (!cb) return HE_DEVICE;
-            [cb encodeSignalEvent:me->event value:sig];
-            [cb commit];
-            if (ms) {
-                ms->last_cmd = cb;
-            } else {
-                active_cmd = cb;
-                cmd_committed = true;
-            }
+            commit_cmd();
+            HE_TRY(ensure_cmd());
+            [active_cmd encodeSignalEvent:me->event value:me->value.fetch_add(1, std::memory_order_acq_rel) + 1];
+            commit_cmd();
             return HE_OK;
         }
     }
 
     int event_wait(void *s, void *ev) {
         if (!ev) return HE_INVALID;
+        if (s && s != this) return static_cast<Metal *>(s)->event_wait(nullptr, ev);
         @autoreleasepool {
             auto *me = static_cast<MetalEvent *>(ev);
             const uint64_t target = me->value.load(std::memory_order_acquire);
             if (target == 0) return HE_OK;
-            id<MTLCommandQueue> target_q = queue;
-            MetalStream *ms = static_cast<MetalStream *>(s);
-            if (ms) {
-                target_q = ms->queue;
-            } else {
-                commit_cmd();
-            }
-            id<MTLCommandBuffer> cb = [target_q commandBuffer];
-            if (!cb) return HE_DEVICE;
-            [cb encodeWaitForEvent:me->event value:target];
-            [cb commit];
-            if (ms) {
-                ms->last_cmd = cb;
-            } else {
-                active_cmd = cb;
-                cmd_committed = true;
-            }
+            commit_cmd();
+            HE_TRY(ensure_cmd());
+            [active_cmd encodeWaitForEvent:me->event value:target];
+            commit_cmd();
             return HE_OK;
         }
     }
 
+    // A stream of another session is another queue, so the host keeps the order.
     int execute_forward_async(const Slot *slots, uint64_t count, uint8_t phase, void *s) {
-        @autoreleasepool {
-            MetalStream *ms = static_cast<MetalStream *>(s);
-            if (!ms) return execute_forward(slots, count, phase);
-            commit_cmd();
-            id<MTLCommandQueue> saved_q = queue;
-            id<MTLCommandBuffer> saved_cmd = active_cmd;
-            bool saved_committed = cmd_committed;
-            queue = ms->queue;
-            active_cmd = nil;
-            cmd_committed = false;
-            const int rc = execute_forward(slots, count, phase);
-            ms->last_cmd = active_cmd;
-            queue = saved_q;
-            active_cmd = saved_cmd;
-            cmd_committed = saved_committed;
-            return rc;
-        }
+        if (!s || s == this) return execute_forward(slots, count, phase);
+        HE_TRY(stream_sync(s));
+        HE_TRY(execute_forward(slots, count, phase));
+        return sync();
     }
 
     int execute_train_async(const Slot *slots, uint64_t size,
                             const Update *updates, size_t changes, uint64_t objective,
                             void *s, float *loss_out) {
-        @autoreleasepool {
-            MetalStream *ms = static_cast<MetalStream *>(s);
-            if (!ms) {
-                HE_TRY(execute_train(slots, size, updates, changes, objective));
-                float loss = 0.0f;
-                const int rc = finish_validation(&loss);
-                if (loss_out) *loss_out = loss;
-                return rc;
-            }
-            commit_cmd();
-            id<MTLCommandQueue> saved_q = queue;
-            id<MTLCommandBuffer> saved_cmd = active_cmd;
-            bool saved_committed = cmd_committed;
-            queue = ms->queue;
-            active_cmd = nil;
-            cmd_committed = false;
-            int rc = execute_train(slots, size, updates, changes, objective);
-            ms->last_cmd = active_cmd;
-            if (rc == HE_OK) {
-                if (ms->last_cmd) [ms->last_cmd waitUntilCompleted];
-                const auto *hv = static_cast<const HostValidation *>(val_buf.contents);
-                if (loss_out) *loss_out = hv->loss;
-                if (hv->failed) rc = HE_NONFINITE;
-            }
-            queue = saved_q;
-            active_cmd = saved_cmd;
-            cmd_committed = saved_committed;
-            return rc;
-        }
+        HE_TRY(stream_sync(s));
+        HE_TRY(execute_train(slots, size, updates, changes, objective));
+        return finish_validation(loss_out);
     }
 
     int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *s) {
-        if (bytes > 0 && (!dst || !src)) return HE_INVALID;
         HE_TRY(stream_sync(s));
-        if (bytes > 0) std::memcpy(dst, src, bytes);
-        return HE_OK;
+        return write_bytes(dst, src, bytes);
     }
 
     int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *s) {
-        if (bytes > 0 && (!src || !dst)) return HE_INVALID;
         HE_TRY(stream_sync(s));
-        if (bytes > 0) std::memcpy(dst, src, bytes);
-        return HE_OK;
+        return read_bytes(src, dst, bytes);
     }
 
-    int collective_wait(void *, void *s) {
-        return stream_sync(s);
-    }
+    int collective_wait(void *, void *s) { return stream_sync(s); }
 
     int collective_poll(void *, int32_t *done_out) {
         if (!done_out) return HE_INVALID;
@@ -7501,6 +7322,7 @@ struct Metal {
     }
 
     static int buf_write(void *buf, const uint8_t *data, size_t byte_len) {
+        std::lock_guard<std::mutex> lk(eager_exec_mutex()); // the first IPC export replaces `contents`
         auto *h = static_cast<MetalDeviceBuf *>(buf);
         if (!h || !h->contents || byte_len > h->byte_size) return HE_INVALID;
         if (byte_len > 0 && !data) return HE_INVALID;
@@ -7509,6 +7331,7 @@ struct Metal {
     }
 
     static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
+        std::lock_guard<std::mutex> lk(eager_exec_mutex()); // the first IPC export replaces `contents`
         auto *h = static_cast<MetalDeviceBuf *>(buf);
         if (!h || !h->contents || byte_len > h->byte_size) return HE_INVALID;
         if (byte_len > 0 && !data) return HE_INVALID;
@@ -7518,6 +7341,7 @@ struct Metal {
 
     static int buf_copy_d2d(void *dst_buf, uint64_t dst_off,
                             void *src_buf, uint64_t src_off, size_t byte_len) {
+        std::lock_guard<std::mutex> lk(eager_exec_mutex()); // the first IPC export replaces `contents`
         auto *d = static_cast<MetalDeviceBuf *>(dst_buf);
         auto *s = static_cast<MetalDeviceBuf *>(src_buf);
         if (!d || !s || !d->contents || !s->contents) return HE_INVALID;
@@ -7530,9 +7354,13 @@ struct Metal {
         return HE_OK;
     }
 
+    // Only `slot_alias_buf` calls this, and its session keeps the address.
     static void *buf_raw_ptr(void *buf) {
         auto *h = static_cast<MetalDeviceBuf *>(buf);
-        return h ? h->contents : nullptr;
+        if (!h) return nullptr;
+        std::lock_guard<std::mutex> lk(eager_exec_mutex());
+        h->aliased = true;
+        return h->contents;
     }
 
     static bool buf_meta(void *buf, int32_t &dev, uint64_t &count,
@@ -7614,8 +7442,10 @@ struct Metal {
         // The first IPC export replaces `buf` and `contents` while it holds this lock.
         std::lock_guard<std::mutex> lk(eager_exec_mutex());
         if (!h->buf) return HE_INVALID;
-        // The capsule holds its own reference, so the memory outlives `buf_free`.
-        return dlpack_export_box(std::make_shared<id<MTLBuffer>>(h->buf), h->contents, kDLMetal,
+        // Capsules share their own reference, so the memory outlives `buf_free`.
+        auto owner = h->capsules.lock();
+        if (!owner) h->capsules = owner = std::make_shared<id<MTLBuffer>>(h->buf);
+        return dlpack_export_box(owner, h->contents, kDLMetal,
                                  h->device, h->dtype, h->count, shape, ndim, true, dl_managed_out);
     }
 
@@ -7661,6 +7491,8 @@ struct Metal {
             // An imported buffer cannot be passed on once its exporter has freed it.
             if (h->shm && !h->shm->reachable()) return HE_INVALID;
             if (!h->shm) {
+                // Moving the buffer would leave its sessions and DLPack capsules on the old memory.
+                if (h->aliased || !h->capsules.expired()) return HE_UNSUPPORTED;
                 NSArray<id<MTLDevice>> *devs = enumerate_metal_devices();
                 if (h->device < 0 || static_cast<NSUInteger>(h->device) >= devs.count) return HE_DEVICE;
                 auto region = ShmRegion::create(static_cast<size_t>(h->buf.length));

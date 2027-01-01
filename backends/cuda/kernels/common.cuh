@@ -337,9 +337,8 @@ __device__ HEME_FORCEINLINE T combine_block(T value, T *scratch) {
 
 // The bits of an integer output of type `dst_dt`. A float of 2^63 or more fits only in U64.
 __device__ HEME_FORCEINLINE int64_t load_as_int(const void *src, uint32_t src_dt, uint32_t dst_dt, uint64_t i) {
-    if (dst_dt == HE_DTYPE_U64 && is_float_dtype(src_dt)) {
-        const float v = load_scalar_as_f32(src, src_dt, i);
-        if (v >= 0x1p63f) return static_cast<int64_t>(static_cast<uint64_t>(v));
+    if (is_unsigned_int_dtype(dst_dt) && is_float_dtype(src_dt)) {
+        return static_cast<int64_t>(to_unsigned<uint64_t>(load_scalar_as_f32(src, src_dt, i)));
     }
     return load_scalar_as_i64(src, src_dt, i);
 }
