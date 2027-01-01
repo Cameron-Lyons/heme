@@ -210,6 +210,28 @@ struct WgSharedDevice {
     // The library reports a failed call only through the callbacks, and then carries on.
     int status() { return failed.exchange(false) || lost ? HE_DEVICE : HE_OK; }
 
+    // A failed creation still returns a buffer, which no command can use. Call with exec_mu held.
+    int create_buffer(uint64_t size, WGPUFlags usage, WGPUBuffer &out) {
+        auto &wg = WgpuApi::get();
+        WGPUBufferDescriptor bd{};
+        bd.usage = usage;
+        bd.size = size;
+        WGPUBuffer buf = wg.wgpuDeviceCreateBuffer(device, &bd);
+        if (buf && status() == HE_OK) {
+            out = buf;
+            return HE_OK;
+        }
+        if (buf) wg.wgpuBufferRelease(buf);
+        return lost ? HE_DEVICE : HE_ALLOC;
+    }
+
+    // The memory of a tensor.
+    int create_storage(uint64_t size, WGPUBuffer &out) {
+        if (size > mem_bytes) return HE_ALLOC;
+        std::lock_guard<std::mutex> lock(exec_mu);
+        return create_buffer(size, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, out);
+    }
+
     // Ends and submits the commands. wgpu-native aborts the process if they cannot run, so check first.
     int submit(WGPUCommandEncoder enc) {
         auto &wg = WgpuApi::get();
@@ -250,14 +272,12 @@ struct WgSharedDevice {
         const size_t lead = static_cast<size_t>(src_off - aligned_off);
         const uint64_t copy_sz = ((static_cast<uint64_t>(bytes) + lead) + 3ULL) & ~3ULL;
 
-        WGPUBufferDescriptor bd{};
-        bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-        bd.size = std::max<uint64_t>(copy_sz, aligned_sz);
-        WGPUBuffer staging = wg.wgpuDeviceCreateBuffer(device, &bd);
-        if (!staging) return HE_ALLOC;
+        const uint64_t staging_sz = std::max<uint64_t>(copy_sz, aligned_sz);
+        WGPUBuffer staging = nullptr;
+        HE_TRY(create_buffer(staging_sz, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, staging));
 
         WGPUCommandEncoder enc = wg.wgpuDeviceCreateCommandEncoder(device, nullptr);
-        wg.wgpuCommandEncoderCopyBufferToBuffer(enc, src, aligned_off, staging, 0, bd.size);
+        wg.wgpuCommandEncoderCopyBufferToBuffer(enc, src, aligned_off, staging, 0, staging_sz);
         if (const int rc = submit(enc); rc != HE_OK) {
             wg.wgpuBufferRelease(staging);
             return rc;
@@ -272,7 +292,7 @@ struct WgSharedDevice {
             s->rc.store(status == WGPUMapAsyncStatus_Success ? HE_OK : HE_DEVICE, std::memory_order_release);
             s->done.store(true, std::memory_order_release);
         };
-        wg.wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, static_cast<size_t>(bd.size),
+        wg.wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, static_cast<size_t>(staging_sz),
                               {nullptr, WGPUCallbackMode_AllowProcessEvents, cb_map, &ms, nullptr});
         while (!ms.done.load(std::memory_order_acquire)) {
             poll_once();
@@ -280,7 +300,7 @@ struct WgSharedDevice {
         }
         int rc = ms.rc.load(std::memory_order_acquire);
         if (rc == HE_OK) {
-            const void *mapped = wg.wgpuBufferGetConstMappedRange(staging, 0, static_cast<size_t>(bd.size));
+            const void *mapped = wg.wgpuBufferGetConstMappedRange(staging, 0, static_cast<size_t>(staging_sz));
             if (mapped) {
                 std::memcpy(dst, static_cast<const uint8_t *>(mapped) + lead, bytes);
             } else {
@@ -344,7 +364,8 @@ struct WgSharedDevice {
 
         WGPULimits lim{};
         const bool has_limits = wg.wgpuAdapterGetLimits(adapter, &lim) == WGPUStatus_Success && lim.maxBufferSize > 0;
-        if (has_limits) mem_bytes = std::min(lim.maxBufferSize, lim.maxStorageBufferBindingSize);
+        // The shaders count bytes in 32 bits.
+        if (has_limits) mem_bytes = std::min({lim.maxBufferSize, lim.maxStorageBufferBindingSize, uint64_t{0xFFFFFFF0}});
         WGPUAdapterInfo ai{};
         if (wg.wgpuAdapterGetInfo(adapter, &ai) == WGPUStatus_Success) {
             const WGPUStringView found = ai.device.length ? ai.device : ai.description;
@@ -440,18 +461,11 @@ struct WgSharedDevice {
             return HE_DEVICE;
         }
 
-        auto mk_buf = [&](uint64_t sz, WGPUFlags usage) -> WGPUBuffer {
-            WGPUBufferDescriptor bd{};
-            bd.usage = usage;
-            bd.size = sz;
-            return wg.wgpuDeviceCreateBuffer(device, &bd);
-        };
         const WGPUFlags st_usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
-        dummy_buf = mk_buf(64, st_usage);
-        spec_buf = mk_buf(sizeof(WgOpSpec), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
-        val_buf = mk_buf(16, st_usage);
-        if (!dummy_buf || !spec_buf || !val_buf) return HE_ALLOC;
-        return status();
+        HE_TRY(status());
+        HE_TRY(create_buffer(64, st_usage, dummy_buf));
+        HE_TRY(create_buffer(sizeof(WgOpSpec), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, spec_buf));
+        return create_buffer(16, st_usage, val_buf);
     }
 
     // A dispatch has at most 65535 groups per dimension. Above that, the shaders count rows of 65535 groups.
@@ -639,11 +653,8 @@ inline int dispatch_wg_op(WgSharedDevice &sd, const HemeSpec &s,
         if (!dtype_byte_size(dto, s.count, dst_bytes)) return HE_INVALID;
         dst_bytes = (dst_bytes + 3ULL) & ~3ULL;
         if (sd.alias_bytes < dst_bytes) { // the queue runs ops in order, so they can share it
-            WGPUBufferDescriptor bd{};
-            bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
-            bd.size = dst_bytes;
-            WGPUBuffer grown = wg.wgpuDeviceCreateBuffer(sd.device, &bd);
-            if (!grown) return HE_ALLOC;
+            WGPUBuffer grown = nullptr;
+            HE_TRY(sd.create_buffer(dst_bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, grown));
             if (sd.alias_buf) wg.wgpuBufferRelease(sd.alias_buf);
             sd.alias_buf = grown;
             sd.alias_bytes = dst_bytes;
@@ -840,12 +851,8 @@ struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps>
     int allocate_bytes(void **out, size_t bytes) {
         if (!dev || !out) return HE_INVALID;
         const size_t alloc_sz = std::max<size_t>((bytes + 15u) & ~size_t(15u), 16u);
-        if (alloc_sz > dev->mem_bytes) return HE_ALLOC;
-        WGPUBufferDescriptor bd{};
-        bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
-        bd.size = alloc_sz;
-        WGPUBuffer buf = WgpuApi::get().wgpuDeviceCreateBuffer(dev->device, &bd);
-        if (!buf) return HE_ALLOC;
+        WGPUBuffer buf = nullptr;
+        HE_TRY(dev->create_storage(alloc_sz, buf));
         *out = WgDeviceRegistry::get().register_buf(dev, buf, bytes, alloc_sz, true);
         return HE_OK;
     }
@@ -1154,12 +1161,8 @@ struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps>
         std::shared_ptr<WgSharedDevice> sd;
         HE_TRY(WgDeviceRegistry::get().get_device(dev_ord, sd));
         const size_t alloc_sz = std::max<size_t>((static_cast<size_t>(bytes64) + 15u) & ~size_t(15u), 16u);
-        if (alloc_sz > sd->mem_bytes) return HE_ALLOC;
-        WGPUBufferDescriptor bd{};
-        bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
-        bd.size = alloc_sz;
-        WGPUBuffer buf = WgpuApi::get().wgpuDeviceCreateBuffer(sd->device, &bd);
-        if (!buf) return HE_ALLOC;
+        WGPUBuffer buf = nullptr;
+        HE_TRY(sd->create_storage(alloc_sz, buf));
         auto st = std::make_shared<WgBufStorage>();
         st->dev = sd;
         st->buf = buf;
