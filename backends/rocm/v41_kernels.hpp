@@ -139,7 +139,7 @@ __global__ void typed_unary_kernel(HemeSpec s, uint32_t a_dt, uint32_t out_dt,
             case HE_RSQRT: y = 1.0 / sqrt(x); break;
             case HE_FLOOR: y = floor(x); break;
             case HE_CEIL: y = ceil(x); break;
-            case HE_ROUND: y = rint(x); break;
+            case HE_ROUND: y = round(x); break;
             case HE_SILU: y = x / (1.0 + exp(-x)); break;
             case HE_GELU: y = 0.5 * x * (1.0 + erf(x * 0.70710678118654752440)); break;
             default: break;
@@ -187,7 +187,7 @@ __global__ void typed_unary_kernel(HemeSpec s, uint32_t a_dt, uint32_t out_dt,
             case HE_RSQRT: y = rsqrtf(x); break;
             case HE_FLOOR: y = floorf(x); break;
             case HE_CEIL: y = ceilf(x); break;
-            case HE_ROUND: y = rintf(x); break;
+            case HE_ROUND: y = roundf(x); break;
             case HE_SILU: y = x / (1.0f + expf(-x)); break;
             case HE_GELU: y = 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f)); break;
             default: break;
