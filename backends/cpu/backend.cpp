@@ -182,6 +182,7 @@ class CpuThreadPool {
     };
 
     std::vector<std::thread> workers;
+    std::mutex dispatch_mu; // one job at a time, whatever type of function it runs
     std::mutex mu;
     std::condition_variable cv;
     std::condition_variable done_cv;
@@ -262,7 +263,6 @@ public:
             fn(0, total);
             return;
         }
-        static std::mutex dispatch_mu;
         std::lock_guard<std::mutex> dlk(dispatch_mu);
         Job job;
         job.fn = [&](uint64_t s, uint64_t e) { fn(s, e); };
@@ -276,7 +276,9 @@ public:
             ++job_gen;
         }
         cv.notify_all();
+        in_pool_worker = true; // a loop inside fn runs on this thread: the pool is busy
         run_chunks(&job);
+        in_pool_worker = false;
         {
             std::unique_lock<std::mutex> lk(mu);
             done_cv.wait(lk, [&] { return job.active.load(std::memory_order_acquire) == 0; });
