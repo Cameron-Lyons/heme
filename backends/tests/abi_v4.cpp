@@ -743,7 +743,7 @@ void test_index_adds_with_f64_indices(const HemeApi *api) {
 
 // Sessions on several threads, each with its own kind of operation.
 void test_parallel_sessions(const HemeApi *api) {
-    constexpr uint64_t N = 1 << 16;
+    static constexpr uint64_t N = 1 << 16; // static: MSVC wants a capture otherwise
     std::vector<std::thread> threads;
     for (const uint64_t op : {HE_SQRT, HE_MATMUL, HE_SUM, HE_LOG_SOFTMAX}) {
         threads.emplace_back([api, op] {
@@ -786,7 +786,7 @@ void test_large_op(const HemeApi *api) {
 
 // Backends run some groups of ops in one step. The results must be those of one op at a time.
 void test_fused_steps(const HemeApi *api) {
-    constexpr uint64_t N = 64;
+    static constexpr uint64_t N = 64;
     std::vector<float> x(N), w(N);
     uint64_t shift = 0;
     HemeSpec leaf{}; leaf.op = HE_LEAF; leaf.count = N;
