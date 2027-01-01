@@ -1,7 +1,7 @@
 // Multi-stream cuBLASLt GEMM dispatcher supporting native FP16/BF16/FP8 device storage
 // (zero per-GEMM scratch cast), FP8 (CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2) on sm_89+ with clean
 // fallback, Tensor Core math modes, O(1) descriptor+heuristic caching, large workspace
-// tuning, residual beta=1 add, BIAS/RELU/GELU/RELU_BIAS/GELU_BIAS/BGRADA epilogues,
+// tuning, residual beta=1 add, BIAS/GELU/GELU_BIAS/BGRADA epilogues,
 // and autotuned small/batched FP32 custom SGEMM competition.
 #pragma once
 
@@ -15,11 +15,9 @@ namespace heme {
 enum LtEpilogue : uint8_t {
     LT_EPI_NONE = 0,
     LT_EPI_BIAS = 1,
-    LT_EPI_RELU_BIAS = 2,
-    LT_EPI_GELU_BIAS = 3,
-    LT_EPI_RELU = 4,
-    LT_EPI_GELU = 5,
-    LT_EPI_BGRADA = 6
+    LT_EPI_GELU_BIAS = 2,
+    LT_EPI_GELU = 3,
+    LT_EPI_BGRADA = 4
 };
 
 class CublasLtEngine {
@@ -106,7 +104,6 @@ class CublasLtEngine {
     int cc_minor = 5;
     std::unordered_map<Key, CachedAlgo, KeyHash> cache;
 
-    bool supports_bf16() const { return cc_major >= 8; }
     bool supports_fp8() const { return cc_major > 8 || (cc_major == 8 && cc_minor >= 9); }
 
     uint32_t resolve_mode() const {
@@ -132,8 +129,7 @@ class CublasLtEngine {
     }
 
     static bool epi_uses_bias_ptr(LtEpilogue epi) {
-        return epi == LT_EPI_BIAS || epi == LT_EPI_RELU_BIAS ||
-               epi == LT_EPI_GELU_BIAS || epi == LT_EPI_BGRADA;
+        return epi == LT_EPI_BIAS || epi == LT_EPI_GELU_BIAS || epi == LT_EPI_BGRADA;
     }
 
     static bool custom_small_eligible(const Key &key) {
@@ -142,13 +138,7 @@ class CublasLtEngine {
             key.out_dtype != HE_DTYPE_F32 || key.eff_mode != HE_MATH_PEDANTIC_F32) {
             return false;
         }
-        if (key.epi != LT_EPI_NONE && key.epi != LT_EPI_BIAS &&
-            key.epi != LT_EPI_RELU_BIAS && key.epi != LT_EPI_RELU) {
-            return false;
-        }
-        if (key.epi != LT_EPI_NONE && key.epi != LT_EPI_RELU && key.bias_dtype != HE_DTYPE_F32) {
-            return false;
-        }
+        if (key.epi != LT_EPI_NONE && (key.epi != LT_EPI_BIAS || key.bias_dtype != HE_DTYPE_F32)) return false;
         const uint64_t mn = uint64_t(key.m) * uint64_t(key.n);
         return mn <= 256ULL * 256ULL && key.k <= 512;
     }
@@ -161,10 +151,10 @@ class CublasLtEngine {
                         grid_size((uint64_t(key.m) + 31ULL) / 32ULL),
                         grid_size(uint64_t(key.batches)));
         small_sgemm_32x32_kernel<<<grid, block, 0, stream>>>(
-            key.m, key.n, key.k, key.batches, static_cast<uint8_t>(key.epi), key.add_c,
+            key.m, key.n, key.k, key.batches, key.add_c,
             static_cast<const float *>(pa), static_cast<const float *>(pb),
-            static_cast<const float *>(bias), static_cast<const float *>(c_ptr),
-            static_cast<float *>(out));
+            static_cast<const float *>(key.epi == LT_EPI_BIAS ? bias : nullptr),
+            static_cast<const float *>(c_ptr), static_cast<float *>(out));
     }
 
     static cublasComputeType_t compute_type_for(const Key &key, int cc) {
@@ -204,9 +194,7 @@ class CublasLtEngine {
 
         if (key.epi != LT_EPI_NONE) {
             cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
-            if (key.epi == LT_EPI_RELU_BIAS) epi = CUBLASLT_EPILOGUE_RELU_BIAS;
-            else if (key.epi == LT_EPI_GELU_BIAS) epi = CUBLASLT_EPILOGUE_GELU_BIAS;
-            else if (key.epi == LT_EPI_RELU) epi = CUBLASLT_EPILOGUE_RELU;
+            if (key.epi == LT_EPI_GELU_BIAS) epi = CUBLASLT_EPILOGUE_GELU_BIAS;
             else if (key.epi == LT_EPI_GELU) epi = CUBLASLT_EPILOGUE_GELU;
             else if (key.epi == LT_EPI_BGRADA) epi = CUBLASLT_EPILOGUE_BGRADA;
             cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
@@ -505,6 +493,8 @@ class CublasLtEngine {
     }
 
 public:
+    bool supports_bf16() const { return cc_major >= 8; }
+
     int init() {
         if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) return HE_BLAS;
         HE_TRY(alloc_workspaces());
@@ -549,10 +539,31 @@ public:
 
     uint32_t effective_mode() const { return resolve_mode(); }
 
-    bool needs_cast_scratch(size_t max_a, size_t max_b, size_t max_out = 0) const {
+    // The type both operands are cast to: a faster one only if it holds their values or the math mode allows it.
+    uint32_t cast_target(uint32_t a_dtype, uint32_t b_dtype) const {
+        const uint32_t mode = resolve_mode();
+        if (a_dtype == HE_DTYPE_F32 && b_dtype == HE_DTYPE_F32) {
+            if (mode == HE_MATH_FP8_E4M3) return HE_DTYPE_F8_E4M3;
+            if (mode == HE_MATH_FP8_E5M2) return HE_DTYPE_F8_E5M2;
+        }
+        const auto fits = [&](uint32_t dt, uint32_t half, uint32_t half_mode) {
+            return dt == half || is_fp8_dtype(dt) || (dt == HE_DTYPE_F32 && mode == half_mode);
+        };
+        if (fits(a_dtype, HE_DTYPE_F16, HE_MATH_FP16) && fits(b_dtype, HE_DTYPE_F16, HE_MATH_FP16)) {
+            return HE_DTYPE_F16;
+        }
+        if (supports_bf16() && fits(a_dtype, HE_DTYPE_BF16, HE_MATH_BF16) &&
+            fits(b_dtype, HE_DTYPE_BF16, HE_MATH_BF16)) {
+            return HE_DTYPE_BF16;
+        }
+        return HE_DTYPE_F32;
+    }
+
+    bool needs_cast_scratch(size_t max_a, size_t max_b, size_t max_out, size_t max_channels) const {
         if (max_a == 0 && max_b == 0 && max_out == 0) return false;
         for (unsigned i = 0; i < max_streams; ++i) {
-            if (cast_a_cap[i] < max_a || cast_b_cap[i] < max_b || out_f32_cap[i] < max_out) {
+            if (cast_a_cap[i] < max_a || cast_b_cap[i] < max_b || out_f32_cap[i] < max_out ||
+                fp8_ch_a_cap[i] < max_channels || fp8_ch_b_cap[i] < max_channels) {
                 return true;
             }
         }
@@ -560,7 +571,7 @@ public:
     }
 
     int preallocate_cast_scratch(cudaStream_t stream, size_t max_a, size_t max_b,
-                                 bool &reallocated, size_t max_out = 0) {
+                                 bool &reallocated, size_t max_out, size_t max_channels) {
         reallocated = false;
         if (max_a == 0 && max_b == 0 && max_out == 0) return HE_OK;
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
@@ -570,6 +581,8 @@ public:
         }
         for (unsigned i = 0; i < max_streams; ++i) {
             HE_TRY(ensure_stream_scratch(stream, i, max_a, max_b, max_out, &reallocated));
+            HE_TRY(grow_dev_buf(fp8_ch_inv_a[i], fp8_ch_a_cap[i], max_channels, &reallocated));
+            HE_TRY(grow_dev_buf(fp8_ch_inv_b[i], fp8_ch_b_cap[i], max_channels, &reallocated));
         }
         return HE_OK;
     }
@@ -662,16 +675,7 @@ public:
         }
 
         // 2) Mixed/FP32 input path (or FP8 fallback on sm_75/sm_80 or unsupported FP8 shapes).
-        uint32_t target_in_dt = HE_DTYPE_F32;
-        if (a_dtype == HE_DTYPE_F32 && b_dtype == HE_DTYPE_F32) {
-            if (eff_mode == HE_MATH_FP16) target_in_dt = HE_DTYPE_F16;
-            else if (eff_mode == HE_MATH_BF16) target_in_dt = HE_DTYPE_BF16;
-            else if (eff_mode == HE_MATH_FP8_E4M3) target_in_dt = HE_DTYPE_F8_E4M3;
-            else if (eff_mode == HE_MATH_FP8_E5M2) target_in_dt = HE_DTYPE_F8_E5M2;
-        } else {
-            target_in_dt = HE_DTYPE_F16;
-        }
-
+        const uint32_t target_in_dt = cast_target(a_dtype, b_dtype);
         const void *pa = a;
         const void *pb = b;
         const float *dyn_inv_a = nullptr;
@@ -686,19 +690,12 @@ public:
             if (is_fp8_dtype(target_in_dt)) {
                 // Per-channel (rowwise A & colwise B) scaling for unbatched, untransposed linear GEMMs
                 // without fused bias/residual epilogues; dynamic per-tensor amax scaling otherwise!
-                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-                const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                                        cap_st != cudaStreamCaptureStatusNone);
                 const bool can_pc = (batches == 1 && !trans_a && trans_b &&
                                      epi == LT_EPI_NONE && !add_c &&
                                      a_dtype != target_in_dt && b_dtype != target_in_dt &&
-                                     (!capturing || (fp8_ch_a_cap[stream_idx] >= static_cast<size_t>(m) &&
-                                                     fp8_ch_b_cap[stream_idx] >= static_cast<size_t>(n))));
+                                     fp8_ch_a_cap[stream_idx] >= static_cast<size_t>(m) &&
+                                     fp8_ch_b_cap[stream_idx] >= static_cast<size_t>(n));
                 if (can_pc) {
-                    HE_TRY(grow_dev_buf(fp8_ch_inv_a[stream_idx], fp8_ch_a_cap[stream_idx],
-                                        static_cast<size_t>(m), nullptr));
-                    HE_TRY(grow_dev_buf(fp8_ch_inv_b[stream_idx], fp8_ch_b_cap[stream_idx],
-                                        static_cast<size_t>(n), nullptr));
                     HE_TRY(launch_fp8_per_channel_quant(
                         stream, a_dtype, target_in_dt, uint64_t(m), uint64_t(k),
                         a, reinterpret_cast<uint8_t *>(cast_a[stream_idx]), fp8_ch_inv_a[stream_idx]));
@@ -772,18 +769,18 @@ public:
         if (rc != HE_OK && is_fp8_dtype(target_in_dt)) {
             use_per_channel_fp8 = false;
             HE_TRY(ensure_stream_scratch(stream, stream_idx, a_elems, b_elems));
-            HE_TRY(launch_cast(stream, a_dtype, HE_DTYPE_F16, a_elems, a, cast_a[stream_idx]));
-            HE_TRY(launch_cast(stream, b_dtype, HE_DTYPE_F16, b_elems, b, cast_b[stream_idx]));
-            const Key fb_key{m, n, k, batches, trans_a, trans_b, epi, add_c, HE_MATH_FP16,
-                             HE_DTYPE_F16, HE_DTYPE_F16, lt_out_dt, eff_bdt};
+            HE_TRY(launch_cast(stream, a_dtype, HE_DTYPE_BF16, a_elems, a, cast_a[stream_idx]));
+            HE_TRY(launch_cast(stream, b_dtype, HE_DTYPE_BF16, b_elems, b, cast_b[stream_idx]));
+            const Key fb_key{m, n, k, batches, trans_a, trans_b, epi, add_c, HE_MATH_BF16,
+                             HE_DTYPE_BF16, HE_DTYPE_BF16, lt_out_dt, eff_bdt};
             rc = execute_lt_direct(stream, stream_idx, fb_key,
                                    cast_a[stream_idx], cast_b[stream_idx], bias, c_ptr, lt_out);
             if (rc != HE_OK && lt_out_dt != HE_DTYPE_F32 && !add_c) {
                 HE_TRY(ensure_stream_scratch(stream, stream_idx, 0, 0, out_elems));
                 lt_out = out_f32_scratch[stream_idx];
                 lt_out_dt = HE_DTYPE_F32;
-                const Key fb_f32{m, n, k, batches, trans_a, trans_b, epi, false, HE_MATH_FP16,
-                                 HE_DTYPE_F16, HE_DTYPE_F16, HE_DTYPE_F32, eff_bdt};
+                const Key fb_f32{m, n, k, batches, trans_a, trans_b, epi, false, HE_MATH_BF16,
+                                 HE_DTYPE_BF16, HE_DTYPE_BF16, HE_DTYPE_F32, eff_bdt};
                 rc = execute_lt_direct(stream, stream_idx, fb_f32,
                                        cast_a[stream_idx], cast_b[stream_idx], bias, nullptr, lt_out);
             }
@@ -814,14 +811,8 @@ public:
         const uint32_t eff_bdt = epi_uses_bias_ptr(epi) ? bias_dtype : static_cast<uint32_t>(HE_DTYPE_F32);
         if (eff_bdt != HE_DTYPE_F32 && cuda_dtype_for(eff_bdt) == CUDA_R_32F) return false; // no cuBLASLt type
         uint32_t in_a = a_dtype, in_b = b_dtype;
-        if (a_dtype == HE_DTYPE_F32 && b_dtype == HE_DTYPE_F32) {
-            if (eff_mode == HE_MATH_FP16) { in_a = in_b = HE_DTYPE_F16; }
-            else if (eff_mode == HE_MATH_BF16) { in_a = in_b = HE_DTYPE_BF16; }
-            else if (eff_mode == HE_MATH_FP8_E4M3) { in_a = in_b = HE_DTYPE_F8_E4M3; }
-            else if (eff_mode == HE_MATH_FP8_E5M2) { in_a = in_b = HE_DTYPE_F8_E5M2; }
-        } else if (a_dtype != b_dtype || (a_dtype == HE_DTYPE_BF16 && !supports_bf16()) ||
-                   (is_fp8_dtype(a_dtype) && !supports_fp8())) {
-            in_a = in_b = HE_DTYPE_F16;
+        if (a_dtype != b_dtype || !is_fp8_dtype(a_dtype) || !supports_fp8()) {
+            in_a = in_b = cast_target(a_dtype, b_dtype);
         }
         const Key key{m, n, k, batches, trans_a, trans_b, epi, add_c, eff_mode,
                       in_a, in_b, out_dtype, eff_bdt};

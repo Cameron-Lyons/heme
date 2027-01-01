@@ -269,8 +269,8 @@ __global__ void layernorm_half_kernel(
         }
         const float mean = combine_block<float, false>(sum, scratch) * inv_cols;
         const float mean_sq = combine_block<float, false>(sq_sum, scratch) * inv_cols;
-        const float var = fmaxf(mean_sq - mean * mean, 0.0f);
-        const float inv_dev = 1.0f / sqrtf(var + eps);
+        const float var = mean_sq - mean * mean;
+        const float inv_dev = 1.0f / sqrtf((var < 0.0f ? 0.0f : var) + eps); // fmaxf would drop a NaN
         const uint64_t *src2 = or_out ? or_out : px;
         const bool need_add2 = (pr != nullptr) && (or_out == nullptr);
         for (uint64_t q = threadIdx.x; q < quads; q += blockDim.x) {

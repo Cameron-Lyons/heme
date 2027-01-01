@@ -150,7 +150,6 @@ VULKAN_SHADERS := \
 	$(VULKAN_BACKEND)/shaders/fused.comp \
 	$(VULKAN_BACKEND)/shaders/attention.comp \
 	$(VULKAN_BACKEND)/shaders/optimizer.comp \
-	$(VULKAN_BACKEND)/shaders/attention_bwd.comp \
 	$(VULKAN_BACKEND)/shaders/f64_ops.comp \
 	$(VULKAN_BACKEND)/shaders/storage16.comp \
 	$(VULKAN_BACKEND)/shaders/gemm_coopmat.comp

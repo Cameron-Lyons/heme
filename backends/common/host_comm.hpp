@@ -820,7 +820,7 @@ struct HostCommAdapter {
     }
 };
 
-// Shared ordered async worker stream & event used by CPU and Vulkan backends.
+// Ordered async worker stream of the CPU backend, and the event that the Vulkan backend also uses.
 struct WorkerEvent {
     std::mutex mu;
     std::condition_variable cv;

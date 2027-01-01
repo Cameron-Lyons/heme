@@ -211,7 +211,9 @@ __global__ void reduce_part_kernel(const float * __restrict__ x, double * __rest
         const float *src = x + row * cols;
         const uint64_t stride = parts * blockDim.x;
         double dlocal = 0.0;
-        for (uint64_t j = part * blockDim.x + threadIdx.x; j < cols; j += stride) dlocal += src[j];
+        const uint64_t width = vec4 ? 4 : 1; // this part's own values, as above
+        for (uint64_t j = (part * blockDim.x + threadIdx.x) * width; j < cols; j += stride * width)
+            for (uint64_t k = 0; k < width; ++k) dlocal += src[j + k];
         const double dsum = combine_block<double, false>(dlocal, dscratch);
         if (!threadIdx.x) partial[row * parts + part] = dsum;
     } else if (!threadIdx.x) {

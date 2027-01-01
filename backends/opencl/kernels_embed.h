@@ -207,13 +207,12 @@ inline uchar heme_f32_to_f8_e4m3(float x) {
     uint b = as_uint(x);
     uint s = (b >> 24) & 0x80u;
     uint mag = b & 0x7fffffffu;
-    if (mag > 0x7f800000u) return (uchar)(s | 0x7fu);
+    if (mag >= 0x7f800000u) return (uchar)(s | 0x7fu);
     float ax = fabs(x);
     if (ax >= 448.0f) return (uchar)(s | 0x7eu);
     if (ax < (1.0f / 1024.0f)) return (uchar)s;
     if (ax < (1.0f / 64.0f)) {
         uint q = (uint)rint(ax * 512.0f);
-        if (q > 7u) q = 7u;
         return (uchar)(s | q);
     }
     int e = (int)((mag >> 23) & 0xffu) - 120;
@@ -247,11 +246,10 @@ inline uchar heme_f32_to_f8_e5m2(float x) {
     uint mag = b & 0x7fffffffu;
     if (mag >= 0x7f800000u) return (uchar)(s | 0x7cu | ((mag > 0x7f800000u) ? 1u : 0u));
     float ax = fabs(x);
-    if (ax > 57344.0f) return (uchar)(s | 0x7cu);
+    if (ax >= 65536.0f) return (uchar)(s | 0x7cu);
     if (ax < (1.0f / 131072.0f)) return (uchar)s;
     if (ax < (1.0f / 16384.0f)) {
         uint q = (uint)rint(ax * 65536.0f);
-        if (q > 3u) q = 3u;
         return (uchar)(s | q);
     }
     int e = (int)((mag >> 23) & 0xffu) - 112;
@@ -540,7 +538,7 @@ inline void strided_2(ClOpSpec sp, ulong idx, ulong *oa, ulong *ob) {
 
 inline float round_math_mode(float x, uint mm) {
     if (mm == 0u) return x;
-    if (mm == 1u) return as_float(as_uint(x) & 0xffffe000u); // TF32
+    if (mm == 1u) return isfinite(x) ? as_float((as_uint(x) + 0xfffu + ((as_uint(x) >> 13) & 1u)) & 0xffffe000u) : x; // TF32
     if (mm == 2u) return heme_f16_to_f32(heme_f32_to_f16(x));
     if (mm == 3u) return heme_bf16_to_f32(heme_f32_to_bf16(x));
     if (mm == 4u) return heme_f8_e4m3_to_f32(heme_f32_to_f8_e4m3(x));
@@ -854,14 +852,16 @@ __kernel void heme_gemm(
     __local float sA[16][17];
     __local float sB[16][17];
     float acc = 0.0f;
+    // F64 matmuls ignore the math mode, also on a device without fp64.
+    uint mm = (sp.out_dt == DT_F64 || sp.a_dt == DT_F64 || sp.b_dt == DT_F64) ? 0u : sp.math_mode;
     for (ulong k0 = 0UL; k0 < K; k0 += 16UL) {
         ulong ak = k0 + lx;
         ulong bk = k0 + ly;
         sA[ly][lx] = (row < M && ak < K)
-            ? round_math_mode(load_f32_dt(buf_a, sp.a_off, sp.a_dt, a_base + row * K + ak), sp.math_mode)
+            ? round_math_mode(load_f32_dt(buf_a, sp.a_off, sp.a_dt, a_base + row * K + ak), mm)
             : 0.0f;
         sB[ly][lx] = (bk < K && col < N)
-            ? round_math_mode(load_f32_dt(buf_b, sp.b_off, sp.b_dt, b_base + bk * N + col), sp.math_mode)
+            ? round_math_mode(load_f32_dt(buf_b, sp.b_off, sp.b_dt, b_base + bk * N + col), mm)
             : 0.0f;
         barrier(CLK_LOCAL_MEM_FENCE);
         for (uint k = 0u; k < 16u; ++k) acc = fma(sA[ly][k], sB[k][lx], acc);
@@ -1534,7 +1534,7 @@ __kernel void heme_paged_attn(
         return;
     }
     ulong start_tok = (win > 0UL && (ulong)ctx_len > win) ? ((ulong)ctx_len - win) : 0UL;
-    ulong kv_plane = num_blks * Hkv * blk_sz * Dh;
+    ulong kv_plane = Hkv * blk_sz * Dh; // each block holds its keys, then its values
 
     float m_i = -INFINITY;
     float l_i = 0.0f;
@@ -1546,7 +1546,7 @@ __kernel void heme_paged_attn(
         if (lb >= max_blks) continue;
         long pb = load_i64_dt(buf_meta, sp.c_off, sp.c_dt, S + s * max_blks + lb);
         if (pb < 0L || (ulong)pb >= num_blks) continue;
-        ulong k_off = (((ulong)pb * Hkv + h_kv) * blk_sz + bo) * Dh;
+        ulong k_off = (ulong)pb * 2UL * kv_plane + (h_kv * blk_sz + bo) * Dh;
         ulong v_off = kv_plane + k_off;
         float dot = 0.0f;
         for (ulong d = 0UL; d < Dh; ++d) {
@@ -1556,14 +1556,14 @@ __kernel void heme_paged_attn(
         float sc = dot * scale;
         float m_new = fmax(m_i, sc);
         float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
-        float p = exp(sc - m_new);
+        float p = (sc == -INFINITY) ? 0.0f : exp(sc - m_new);
         l_i = l_i * alpha + p;
         for (ulong d = 0UL; d < Dh; ++d) {
             acc[d] = fma(p, load_f32_dt(buf_kv, sp.b_off, sp.b_dt, v_off + d), acc[d] * alpha);
         }
         m_i = m_new;
     }
-    float inv_l = (l_i == 0.0f) ? 0.0f : (1.0f / l_i);
+    float inv_l = 1.0f / l_i;
     for (ulong d = 0UL; d < Dh; ++d) {
         store_f32_dt(buf_out, sp.out_off, sp.out_dt, q_off + d, acc[d] * inv_l);
     }
@@ -1650,7 +1650,7 @@ __kernel void heme_flash_attn_varlen(
         float sc = dot * scale;
         float m_new = fmax(m_i, sc);
         float alpha = (m_i == -INFINITY) ? 0.0f : exp(m_i - m_new);
-        float p = exp(sc - m_new);
+        float p = (sc == -INFINITY) ? 0.0f : exp(sc - m_new);
         l_i = l_i * alpha + p;
         float w = p;
         if (dropout_p > 0.0f) {
@@ -1658,13 +1658,13 @@ __kernel void heme_flash_attn_varlen(
             w = (u < dropout_p) ? 0.0f : (p * drop_scale);
         }
         for (ulong d = 0UL; d < Dh; ++d) {
-            acc[d] = fma(w, load_f32_dt(buf_kv, sp.b_off, sp.b_dt, v_off + d), acc[d] * alpha);
+            float v = (w == 0.0f) ? 0.0f : load_f32_dt(buf_kv, sp.b_off, sp.b_dt, v_off + d);
+            acc[d] = fma(w, v, acc[d] * alpha);
         }
         m_i = m_new;
     }
-    float inv_l = (l_i == 0.0f) ? 0.0f : (1.0f / l_i);
     for (ulong d = 0UL; d < Dh; ++d) {
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, q_off + d, acc[d] * inv_l);
+        store_f32_dt(buf_out, sp.out_off, sp.out_dt, q_off + d, isinf(m_i) ? 0.0f : (acc[d] / l_i));
     }
 }
 

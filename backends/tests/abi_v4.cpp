@@ -731,6 +731,19 @@ void test_negative_to_unsigned(const HemeApi *api) {
     api->close(ctx);
 }
 
+// 0.9f + 0.1f is just below 1 in F64. The sum is rounded to F32 first, so an integer result is 1.
+void test_f32_sum_into_integer(const HemeApi *api) {
+    const float x[2] = {0.9f, 0.1f};
+    HemeSpec l{}; l.op = HE_LEAF; l.count = 2;
+    HemeSpec s{}; s.op = HE_SUM; s.cols = 2; s.inner = s.count = 1; s.dtype = HE_DTYPE_I32;
+    void *ctx = nullptr;
+    int32_t sum = 0;
+    assert(api->open(0, 2, &ctx) == HE_OK && api->append(ctx, &l, x, 2) == HE_OK);
+    assert(api->append_typed(ctx, &s, nullptr, 0) == HE_OK && api->forward(ctx, 2) == HE_OK);
+    assert(api->read_bytes(ctx, 1, reinterpret_cast<uint8_t *>(&sum), sizeof(sum)) == HE_OK && sum == 1);
+    api->close(ctx);
+}
+
 // A long chain of ops whose operands all need a conversion.
 void test_many_mixed_index_adds(const HemeApi *api) {
     constexpr uint64_t OPS = 96;
@@ -829,13 +842,14 @@ void test_fused_steps(const HemeApi *api) {
         HemeSpec s{}; s.op = code; s.a = a; s.b = b; s.count = N; s.cols = 8; s.inner = 1;
         return s;
     };
-    const auto check = [&](const std::vector<HemeSpec> &ops) { // slots 0 and 1 are x and w
+    const auto check = [&](const std::vector<HemeSpec> &ops, bool nan = false) { // slots 0 and 1 are x and w
         const uint64_t slots = ops.size() + 2;
         ++shift; // new values each time: memory may still hold the previous ones
         for (uint64_t i = 0; i < N; ++i) {
             x[i] = static_cast<float>((i * 7 + shift) % N) / 16.0f - 2.0f;
             w[i] = static_cast<float>((i * 5 + shift) % N) / 32.0f - 1.0f;
         }
+        if (nan) x[3] = NAN;
         void *ctx = nullptr;
         std::vector<void *> bufs(slots);
         for (uint64_t i = 0; i < slots; ++i) {
@@ -857,7 +871,11 @@ void test_fused_steps(const HemeApi *api) {
             std::vector<float> want(ops[i - 2].count), got(want.size());
             assert(api->buf_read(bufs[i], reinterpret_cast<uint8_t *>(want.data()), want.size() * sizeof(float)) == HE_OK);
             assert(api->read(ctx, i, got.data(), got.size()) == HE_OK);
-            for (uint64_t k = 0; k < want.size(); ++k) close(got[k], want[k]);
+            for (uint64_t k = 0; k < want.size(); ++k) {
+                if (std::isnan(want[k])) assert(std::isnan(got[k]));
+                else close(got[k], want[k]);
+            }
+            assert(!nan || i != slots - 1 || std::isnan(want[0]));
         }
         api->close(ctx);
         for (void *b : bufs) api->buf_free(b);
@@ -885,6 +903,10 @@ void test_fused_steps(const HemeApi *api) {
     biased.left[0] = 8; biased.left[1] = biased.right[1] = 1;
     m.a = 0;
     check({bias, m, biased, op(HE_ADD, 4, 3)});
+    for (const uint64_t f : {HE_RELU, HE_GELU, HE_SILU}) {                 // f(m + bias) and f(m) keep a NaN
+        check({bias, m, biased, op(f, 4, 0)}, true);
+        check({m, op(f, 2, 0)}, true);
+    }
     t.a = 0; m.a = 3; biased.a = 4;                                        // the same with x^T w
     check({bias, t, m, biased, op(HE_ADD, 5, 4)});
     HemeSpec scale = op(HE_MEAN, 1, 0), scaled = op(HE_MUL, 0, 2);         // m = x * scale, then softmax(m + m)
@@ -903,10 +925,8 @@ void test_fused_steps(const HemeApi *api) {
 }
 
 // A fused norm or attention skips slots, but its result must be that of the separate ops.
-void test_fused_norms_and_attention(const HemeApi *api, uint32_t kind) {
-    // The fused attention of these three still loses NaNs, and its gradients are wrong if the scores are large.
-    const bool inexact_attention = kind == HE_KIND_VULKAN || kind == HE_KIND_CUDA || kind == HE_KIND_ROCM;
-    constexpr uint64_t R = 40;
+void test_fused_norms_and_attention(const HemeApi *api) {
+    uint64_t R = 40;
     uint64_t C = 32;
     std::vector<HemeSpec> ops;
     std::vector<std::vector<float>> data;
@@ -946,7 +966,7 @@ void test_fused_norms_and_attention(const HemeApi *api, uint32_t kind) {
         return put(s);
     };
     // Runs the graph and, one by one, its ops. `sources` replace leaves of their size in a training step.
-    const auto check = [&](uint64_t loss, const std::vector<uint64_t> &sources) {
+    const auto check = [&](uint64_t loss, const std::vector<uint64_t> &sources, int steps = 1) {
         const uint64_t n = ops.size();
         std::vector<void *> bufs(n);
         void *ctx = nullptr;
@@ -989,13 +1009,16 @@ void test_fused_norms_and_attention(const HemeApi *api, uint32_t kind) {
                 assert(api->append(ctx, &s, got.data(), s.count) == HE_OK);
                 assert(api->update(ctx, n + u, sources[u]) == HE_OK);
             }
-            float out = 0.0f;
-            assert(api->train(ctx, loss, &out) == HE_OK);
-            for (uint64_t u = 0; u < sources.size(); ++u) {
-                const std::vector<float> w = want(sources[u]);
-                got.resize(w.size());
-                assert(api->read(ctx, n + u, got.data(), got.size()) == HE_OK);
-                for (uint64_t k = 0; k < w.size(); ++k) close(got[k], w[k]);
+            std::vector<std::vector<float>> wants;
+            for (const uint64_t source : sources) wants.push_back(want(source));
+            for (int step = 0; step < steps; ++step) { // all steps are the same
+                float out = 0.0f;
+                assert(api->train(ctx, loss, &out) == HE_OK);
+                for (uint64_t u = 0; u < sources.size(); ++u) {
+                    got.resize(wants[u].size());
+                    assert(api->read(ctx, n + u, got.data(), got.size()) == HE_OK);
+                    for (uint64_t k = 0; k < got.size(); ++k) close(got[k], wants[u][k]);
+                }
             }
         }
         api->close(ctx);
@@ -1049,8 +1072,8 @@ void test_fused_norms_and_attention(const HemeApi *api, uint32_t kind) {
         matmul(add(HE_EXP, ls), v, R, R, C);
         check(0, {});
     };
-    // Attention and its gradient. Keys r and r + 20 are equal: with size 8192 only those two count, and dQ is 0.
-    const auto attention_step = [&](float size) {
+    // Attention and its gradient. Keys r and r + R / 2 are equal: with size 8192 only those two count, and dQ is 0.
+    const auto attention_step = [&](float size, bool causal = false) {
         const uint64_t q = leaf(R * C, 0.0f), k = leaf(R * C, 0.0f), v = leaf(R * C, 0.0f), dy = leaf(R * C, 0.0f);
         const uint64_t scale = leaf(1, 0.0f, 0.17677669f);
         uint32_t x = 1;
@@ -1061,20 +1084,26 @@ void test_fused_norms_and_attention(const HemeApi *api, uint32_t kind) {
             data[v][i] = static_cast<float>(i * 7 % 13) - 6.0f;
             data[dy][i] = (static_cast<float>(i * 5 % 11) - 5.0f) / 64.0f;
         }
-        const uint64_t scores = matmul(q, gather(k, C, R, 1, C), R, C, R);
-        const uint64_t p = add(HE_EXP, add(HE_LOG_SOFTMAX, add(HE_MUL, scores, scale)));
+        const uint64_t mask = causal ? leaf(R * R, 0.0f) : 0;
+        if (causal) for (uint64_t i = 0; i < R; ++i) std::fill_n(data[mask].begin() + i * R + i + 1, R - i - 1, -INFINITY);
+        uint64_t scores = add(HE_MUL, matmul(q, gather(k, C, R, 1, C), R, C, R), scale);
+        if (causal) scores = add(HE_ADD, scores, mask);
+        const uint64_t p = add(HE_EXP, add(HE_LOG_SOFTMAX, scores));
         const uint64_t loss = reduce(HE_SUM, matmul(p, v, R, R, C), 1);
         const uint64_t dp = matmul(dy, gather(v, C, R, 1, C), R, C, R), dv = matmul(gather(p, R, R, 1, R), dy, R, R, C);
         const uint64_t d = add(HE_MUL, dp, p), total = reduce(HE_SUM, d, R), part = add(HE_MUL, p, p);
         HemeSpec &s = ops[part]; // one total per row
         s.b = total; s.rank = 2; s.dims[0] = s.dims[1] = s.left[0] = R; s.left[1] = s.right[0] = 1;
         const uint64_t ds = add(HE_MUL, add(HE_SUB, d, part), scale), dq = matmul(ds, k, R, R, C);
-        check(loss, {dv, dq, gather(matmul(gather(q, C, R, 1, C), ds, C, R, R), R, C, 1, R)});
+        check(loss, {dv, dq, gather(matmul(gather(q, C, R, 1, C), ds, C, R, R), R, C, 1, R)}, causal ? 12 : 1);
     };
     for (uint64_t odd = 0; odd <= 8; ++odd) layer_norm(HE_SUB, odd, false); // 8: all F32
     for (uint64_t odd = 0; odd <= 5; ++odd) rms_norm(odd, false);           // 5: all F32
-    for (uint64_t odd = 0; odd <= 2; ++odd) attention(odd);
-    if (!inexact_attention) attention(0, true);
+    for (const uint64_t rows : {80, 40}) { // CUDA fuses attention from 64 keys on
+        R = rows;
+        for (uint64_t odd = 0; odd <= 2; ++odd) attention(odd);
+        attention(0, true);
+    }
     const uint64_t a = leaf(4 * C, 1.0f), w = leaf(C * C, 1.0f), bias = add(HE_CAST, leaf(C, 2.0f)); // an F8 matmul rounds
     const uint64_t product = matmul(a, w, 4, C, C), biased = add(HE_ADD, product, bias);
     for (const uint64_t slot : {bias, product, biased}) ops[slot].dtype = HE_DTYPE_F8_E4M3;
@@ -1087,8 +1116,13 @@ void test_fused_norms_and_attention(const HemeApi *api, uint32_t kind) {
     }
     for (const uint64_t columns : {32, 128, 256}) {
         C = columns;
-        if (!inexact_attention) for (const float size : {0.5f, 8192.0f}) attention_step(size);
+        for (const uint64_t rows : {80, 40}) {
+            R = rows;
+            for (const float size : {0.5f, 8192.0f}) attention_step(size);
+        }
     }
+    R = 512; // enough masked blocks of keys for threads that skip them to get out of step
+    attention_step(0.5f, true);
 }
 
 // With the buffer pool on, a slot's memory is reused after its last reader, also if the backend moves that read.
@@ -1241,6 +1275,24 @@ void test_eager_in_place(const HemeApi *api) {
     }
 }
 
+// An operation that directly follows the upload of its input, a copy and the allocation of its output.
+void test_eager_after_writes(const HemeApi *api) {
+    constexpr uint64_t N = uint64_t(1) << 21, bytes = N * sizeof(float);
+    std::vector<float> x(N), got(N);
+    HemeSpec s{}; s.op = HE_NEG; s.count = N;
+    for (int round = 1; round <= 3; ++round) {
+        for (uint64_t i = 0; i < N; ++i) x[i] = static_cast<float>(i % 1000 + round);
+        void *in = nullptr, *copy = nullptr, *out = nullptr;
+        assert(api->buf_alloc(0, N, HE_DTYPE_F32, &in) == HE_OK);
+        assert(api->buf_write(in, reinterpret_cast<const uint8_t *>(x.data()), bytes) == HE_OK);
+        assert(api->buf_alloc(0, N, HE_DTYPE_F32, &copy) == HE_OK && api->buf_copy_d2d(copy, 0, in, 0, bytes) == HE_OK);
+        assert(api->buf_alloc(0, N, HE_DTYPE_F32, &out) == HE_OK && api->exec_eager_op(0, &s, &copy, 1, out, 0) == HE_OK);
+        assert(api->buf_read(out, reinterpret_cast<uint8_t *>(got.data()), bytes) == HE_OK);
+        for (uint64_t i = 0; i < N; ++i) assert(got[i] == -x[i]);
+        for (void *b : {in, copy, out}) api->buf_free(b);
+    }
+}
+
 void test_exact_moves_casts_and_round(const HemeApi *api, bool exact_f64) {
     check_moves<int32_t>(api, HE_DTYPE_I32, 1 << 29, 1, true);
     check_moves<int64_t>(api, HE_DTYPE_I64, -(int64_t(1) << 61), 1, true);
@@ -1253,6 +1305,7 @@ void test_exact_moves_casts_and_round(const HemeApi *api, bool exact_f64) {
     }
     test_special_values(api);
     test_negative_to_unsigned(api);
+    test_f32_sum_into_integer(api);
     test_many_mixed_index_adds(api);
     test_index_adds_with_f64_indices(api);
 
@@ -1516,26 +1569,27 @@ void test_flash_attn_varlen(const HemeApi *api) {
 void test_attention_with_infinite_score(const HemeApi *api) {
     constexpr uint64_t T = 64;
     for (const uint64_t dh : {8, 32}) {
-        std::vector<float> q(dh, 1.0f), kv(2 * T * dh), paged(dh), varlen(dh);
-        kv[0] = -INFINITY;
-        for (uint64_t d = 0; d < dh; ++d) kv[(T + 32) * dh + d] = 63.0f; // the value of key 32, one of 63 that count
-        const int32_t meta[2] = {T, 0}, ends[4] = {0, 1, 0, T};
+        std::vector<float> q(dh, 1.0f), kv(2 * T * dh), pages(2 * T * dh), paged(dh), varlen(dh);
+        kv[0] = pages[T * dh] = -INFINITY; // pages: two blocks of 32 keys, then their values, in reverse order
+        for (uint64_t d = 0; d < dh; ++d) kv[(T + 32) * dh + d] = pages[32 * dh + d] = 63.0f; // of key 32, one of 63 that count
+        const int32_t meta[3] = {T, 1, 0}, ends[4] = {0, 1, 0, T};
         HemeSpec lq{}; lq.op = HE_LEAF; lq.count = dh;
         HemeSpec lkv{}; lkv.op = HE_LEAF; lkv.count = kv.size();
-        HemeSpec lm{}; lm.op = HE_LEAF; lm.count = 2; lm.dtype = HE_DTYPE_I32;
+        HemeSpec lm{}; lm.op = HE_LEAF; lm.count = 3; lm.dtype = HE_DTYPE_I32;
         HemeSpec le = lm; le.count = 4;
-        HemeSpec sp{}; sp.op = HE_PAGED_ATTN; sp.b = 1; sp.c = 2; sp.rows = sp.cols = 1; sp.inner = sp.count = dh; sp.rank = 8;
-        sp.dims[0] = sp.dims[1] = sp.dims[2] = sp.dims[4] = sp.dims[6] = 1; sp.dims[3] = dh; sp.dims[5] = T;
+        HemeSpec sp{}; sp.op = HE_PAGED_ATTN; sp.b = 4; sp.c = 2; sp.rows = sp.cols = 1; sp.inner = sp.count = dh; sp.rank = 8;
+        sp.dims[0] = sp.dims[1] = sp.dims[2] = 1; sp.dims[3] = dh; sp.dims[4] = sp.dims[6] = 2; sp.dims[5] = 32;
         HemeSpec sv{}; sv.op = HE_OP_FLASH_ATTN_VARLEN; sv.b = 1; sv.c = 3; sv.rows = sv.cols = 1; sv.inner = sv.count = dh; sv.rank = 8;
         sv.dims[0] = sv.dims[1] = sv.dims[2] = sv.dims[3] = sv.dims[5] = 1; sv.dims[4] = dh; sv.dims[6] = T;
         void *ctx = nullptr;
-        assert(api->open(0, 6, &ctx) == HE_OK);
+        assert(api->open(0, 7, &ctx) == HE_OK);
         assert(api->append(ctx, &lq, q.data(), dh) == HE_OK && api->append(ctx, &lkv, kv.data(), kv.size()) == HE_OK);
         assert(api->append_typed(ctx, &lm, reinterpret_cast<const uint8_t *>(meta), sizeof(meta)) == HE_OK);
         assert(api->append_typed(ctx, &le, reinterpret_cast<const uint8_t *>(ends), sizeof(ends)) == HE_OK);
+        assert(api->append(ctx, &lkv, pages.data(), pages.size()) == HE_OK);
         assert(api->append(ctx, &sp, nullptr, 0) == HE_OK && api->append(ctx, &sv, nullptr, 0) == HE_OK);
-        assert(api->forward(ctx, 6) == HE_OK);
-        assert(api->read(ctx, 4, paged.data(), dh) == HE_OK && api->read(ctx, 5, varlen.data(), dh) == HE_OK);
+        assert(api->forward(ctx, 7) == HE_OK);
+        assert(api->read(ctx, 5, paged.data(), dh) == HE_OK && api->read(ctx, 6, varlen.data(), dh) == HE_OK);
         for (uint64_t d = 0; d < dh; ++d) {
             close(paged[d], 1.0f);
             close(varlen[d], 1.0f);
@@ -1561,17 +1615,17 @@ int main(int argc, char **argv) {
     test_conv3d_moe_paged_attn_custom(api);
     test_large_op(api);
     test_fused_steps(api);
-    test_fused_norms_and_attention(api, info.kind);
+    test_fused_norms_and_attention(api);
     test_parallel_sessions(api);
     test_pooled_late_reads(api);
     test_bf16_and_f8_matmul(api);
     test_transposed_matmul(api);
     test_eager_in_place(api);
+    test_eager_after_writes(api);
     test_collectives_local_and_multirank(api, info.kind != HE_KIND_REFERENCE);
     test_dtype_validation_rejections(api);
     test_flash_attn_varlen(api);
-    // The other backends still return NaN here, or 0.
-    if (info.kind == HE_KIND_METAL || info.kind == HE_KIND_REFERENCE) test_attention_with_infinite_score(api);
+    test_attention_with_infinite_score(api);
     int32_t dl_device_type = -1;
     if (info.kind == HE_KIND_CPU || info.kind == HE_KIND_REFERENCE) dl_device_type = kDLCPU;
     if (info.kind == HE_KIND_METAL) dl_device_type = kDLMetal;

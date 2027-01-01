@@ -452,6 +452,7 @@ struct ScheduleState {
                     slots[q_slot].dtype == fa_dt && slots[k_slot].dtype == fa_dt &&
                     slots[k_src].dtype == fa_dt && slots[v_src].dtype == fa_dt &&
                     slots[v_slot].dtype == fa_dt && slots[hd_slot].dtype == fa_dt &&
+                    slots[exp_slot].dtype == fa_dt && step_holds(i, hd_slot, fa_dt) &&
                     slots[scale_slot].dtype == HE_DTYPE_F32 &&
                     (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
                      (fa_dt != HE_DTYPE_F32 && slots[mask_slot].dtype == fa_dt));
@@ -507,9 +508,12 @@ struct ScheduleState {
             const bool bwd_dt_ok =
                 (bwd_dt == HE_DTYPE_F32 || bwd_dt == HE_DTYPE_F16 || bwd_dt == HE_DTYPE_BF16) &&
                 slots[k_slot].dtype == bwd_dt && slots[v_slot].dtype == bwd_dt &&
-                slots[hd_slot].dtype == bwd_dt && slots[scale_slot].dtype == HE_DTYPE_F32 &&
+                slots[hd_slot].dtype == bwd_dt && slots[exp_slot].dtype == bwd_dt &&
+                step_holds(i, hd_slot, bwd_dt) && slots[scale_slot].dtype == HE_DTYPE_F32 &&
                 (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
-                 (bwd_dt != HE_DTYPE_F32 && slots[mask_slot].dtype == bwd_dt));
+                 (bwd_dt != HE_DTYPE_F32 && slots[mask_slot].dtype == bwd_dt)) &&
+                // Without tensor cores the BF16 passes sum their scores in different orders.
+                (bwd_dt != HE_DTYPE_BF16 || (lt && lt->supports_bf16()));
             if (!matched_fwd_only && bwd_dt_ok && (full_fusion || bwd_dt != HE_DTYPE_F32) && simt_bwd_profitable) {
                 // Joint FlashAttention forward + backward matcher (always active in training mode,
                 // and for long-sequence g.backward(loss)+g.forward() where O(T^2) memory dominates).
@@ -618,6 +622,7 @@ struct ScheduleState {
 
                     // Ensure exp_slot is used ONLY by hd_slot, pt/b1, b2, b4 (use_count == 5)
                     // and all backward intermediates are dead after b9.
+                    if (slots[b[6]].dtype != bwd_dt || !step_holds(b[0], b[9], bwd_dt)) continue;
                     if (use_count[exp_slot] != 5 || !dead_after(exp_slot, b[9])) continue;
                     if (!dead_after(b[0], b[9]) || !dead_after(b[2], b[9]) ||
                         !dead_after(b[3], b[9]) || !dead_after(b[4], b[9]) ||
@@ -683,6 +688,15 @@ struct ScheduleState {
         pos = next_any_op(pos);
         return pos < count && (glu_match_idx[pos] >= 0 || flash_match_idx[pos] >= 0 ||
                                flash_bwd_match_idx[pos] >= 0) ? count : pos;
+    }
+
+    // Whether the ops of a fused step from `first` to `last` are all F32 or `dtype`. The kernels keep
+    // the values they skip in F32, so they would lose the rounding of any other type.
+    bool step_holds(uint64_t first, uint64_t last, uint32_t dtype) const {
+        for (uint64_t s = first; s <= last && s < count; s = next_op(s + 1)) {
+            if (slots[s].dtype != HE_DTYPE_F32 && slots[s].dtype != dtype) return false;
+        }
+        return true;
     }
 
     // Whether a fused step that starts at `start` can read the slot: it exists before the step runs.

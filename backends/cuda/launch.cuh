@@ -13,6 +13,12 @@ inline int status(cudaError_t code) {
     return static_cast<int>(code);
 }
 
+// Also waits for the default stream. A cudaMemset, or a cudaMemcpy from the host or between devices, may return before it
+// is done, and the streams of sessions do not wait for it.
+inline int settled(cudaError_t code) {
+    return status(code == cudaSuccess ? cudaStreamSynchronize(cudaStreamLegacy) : code);
+}
+
 inline unsigned tile_tx(uint64_t width) {
     if (width <= 8) return 8;
     if (width <= 16) return 16;

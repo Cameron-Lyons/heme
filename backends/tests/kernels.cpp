@@ -208,6 +208,29 @@ void exercise_two_stage_and_strided() {
         close(out[r], static_cast<float>(sum / cols));
     }
 
+    // A NaN reaches the sum and the MSE loss from every part.
+    const std::vector<float> target(cols, 0.0f);
+    const float seed = 1.0f, inv_n = 1.0f / cols;
+    std::vector<float> grad(cols);
+    for (uint64_t at = 0; at < cols; at += 31) {
+        const float kept = x[at];
+        x[at] = NAN;
+        launch({parts, 1, 1}, {32, 1, 1}, [&] {
+            heme::reduce_part_kernel(x.data(), partial.data(), cols, parts);
+        });
+        double sum = 0;
+        for (uint64_t i = 0; i < parts; ++i) sum += partial[i];
+        assert(std::isnan(sum));
+        launch({parts, 1, 1}, {32, 1, 1}, [&] {
+            heme::mse_fwd_bwd_part_kernel(cols, parts, x.data(), target.data(), &seed, &inv_n,
+                                          partial.data(), grad.data());
+        });
+        sum = 0;
+        for (uint64_t i = 0; i < parts; ++i) sum += partial[i];
+        assert(std::isnan(sum));
+        x[at] = kept;
+    }
+
     // Zero-barrier warp vec4 reduction (including overflow fallback to double).
     constexpr uint64_t wrows = 5, wcols = 132, wquads = wcols / 4;
     alignas(16) float wx[wrows * wcols];
@@ -1155,8 +1178,8 @@ void check_flash_attn_fwd_bwd(uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq
     const size_t q_n = size_t(B) * Hq * Tq * Dh;
     const size_t kv_n = size_t(B) * Hkv * Tk * Dh;
     std::vector<float> Q(q_n), K(kv_n), V(kv_n), O(q_n, 0.0f), dO(q_n);
-    std::vector<float> LSE(size_t(B) * Hq * Tq, 0.0f);
-    std::vector<float> LSE_tmp(size_t(B) * Hq * Tq, 0.0f);
+    std::vector<float> LSE(size_t(B) * Hq * Tq * 2, 0.0f); // max score and 1 / sum of each row
+    std::vector<float> LSE_tmp(size_t(B) * Hq * Tq * 2, 0.0f);
     std::vector<float> D_tmp(size_t(B) * Hq * Tq, 0.0f);
     std::vector<float> dQ(q_n, -9.0f), dK(kv_n, -9.0f), dV(kv_n, -9.0f);
     for (size_t i = 0; i < q_n; ++i) {
@@ -1281,7 +1304,7 @@ void exercise_flash_attn_upgrades() {
     {
         constexpr uint32_t B = 1, Hq = 1, Hkv = 1, Tq = 4, Tk = 4, Dh = 32;
         std::vector<float> Q(Tq * Dh, 0.25f), K(Tk * Dh, 0.25f), V(Tk * Dh, 0.5f);
-        std::vector<float> dO(Tq * Dh, 1.0f), O(Tq * Dh, 0.0f), LSE(Tq, 0.0f), D_tmp(Tq, 0.0f);
+        std::vector<float> dO(Tq * Dh, 1.0f), O(Tq * Dh, 0.0f), LSE(2 * Tq, 0.0f), D_tmp(Tq, 0.0f);
         std::vector<float> dQ(Tq * Dh, 0.0f), dK(Tk * Dh, 0.0f), dV(Tk * Dh, 0.0f);
         // Row 0: finite + NaN; Row 1: all finite; Row 2: NaN + -inf only (tests tile skip + m_new == -inf);
         // Row 3: all finite.
@@ -1298,10 +1321,10 @@ void exercise_flash_attn_upgrades() {
                 B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), &fsc, mask.data(), Tq,
                 O.data(), LSE.data());
         });
-        assert(std::isnan(O[0 * Dh]) && std::isnan(LSE[0]));
-        assert(std::isfinite(O[1 * Dh]) && std::isfinite(LSE[1]));
-        assert(std::isnan(O[2 * Dh]) && std::isnan(LSE[2]));
-        assert(std::isfinite(O[3 * Dh]) && std::isfinite(LSE[3]));
+        assert(std::isnan(O[0 * Dh]) && std::isnan(LSE[1]));
+        assert(std::isfinite(O[1 * Dh]) && std::isfinite(LSE[2]) && std::isfinite(LSE[3]));
+        assert(std::isnan(O[2 * Dh]) && std::isnan(LSE[5]));
+        assert(std::isfinite(O[3 * Dh]) && std::isfinite(LSE[6]) && std::isfinite(LSE[7]));
 
         launch({1, 1, 1}, {32, 4, 1}, [&] {
             heme::flash_attn_bwd_dq_kernel<Dh, false>(
@@ -1644,7 +1667,7 @@ void exercise_flash_attn_v4() {
     check_wmma(std::integral_constant<unsigned, 128>{}, std::false_type{}, std::true_type{}, 10, 12, 0);
     check_wmma(std::integral_constant<unsigned, 256>{}, std::true_type{}, std::false_type{}, 6, 6, 4);
 
-    // 3b. Fully-masked row guard (l_i == 0 -> finite 0.0 output, -INF LSE) + native F16 mask on WMMA.
+    // 3b. A fully masked row gives NaN, like the separate steps, and only that row; native F16 mask on WMMA.
     {
         constexpr uint32_t B = 1, Hq = 1, Hkv = 1, Tq = 4, Tk = 4, Dh = 32;
         std::vector<float> Qf(Tq * Dh, 0.25f), Kf(Tk * Dh, 0.5f), Vf(Tk * Dh, 1.5f);
@@ -1658,7 +1681,7 @@ void exercise_flash_attn_v4() {
         // Row 0 fully masked with -INF; rows 1..3 partially masked.
         for (uint32_t c = 0; c < Tk; ++c) mask_f32[c] = -INFINITY;
         for (size_t i = 0; i < mask_f32.size(); ++i) mask_f16[i] = heme::f32_to_f16_rne(mask_f32[i]);
-        std::vector<float> Of(Tq * Dh, 99.0f), LSEf(Tq, 0.0f), LSE16(Tq, 0.0f);
+        std::vector<float> Of(Tq * Dh, 99.0f), LSEf(2 * Tq, 0.0f), LSE16(2 * Tq, 0.0f);
         const float fsc = 1.0f / std::sqrt(float(Dh));
         launch({1, 1, 1}, {32, 4, 1}, [&] {
             heme::flash_attn_fwd_kernel<Dh, false>(
@@ -1672,11 +1695,9 @@ void exercise_flash_attn_v4() {
                 0, false, 0.0f, 0, HE_DTYPE_F16);
         });
         for (uint32_t d = 0; d < Dh; ++d) {
-            assert(std::isfinite(Of[d]) && Of[d] == 0.0f);
-            assert(heme::f16_to_f32(O16[d]) == 0.0f);
+            assert(std::isnan(Of[d]) && std::isnan(heme::f16_to_f32(O16[d])));
         }
-        assert(std::isinf(LSEf[0]) && LSEf[0] < 0.0f);
-        assert(std::isinf(LSE16[0]) && LSE16[0] < 0.0f);
+        assert(LSEf[0] == -INFINITY && LSE16[0] == -INFINITY);
         for (uint32_t i = Dh; i < Tq * Dh; ++i) close(heme::f16_to_f32(O16[i]), Of[i], 5e-3f);
     }
 
@@ -2334,7 +2355,7 @@ void exercise_pillar4_cuda_upgrades() {
             Vh[i] = enc(Vf[i]);
         }
         float scale = 1.0f / std::sqrt(float(Dh));
-        std::vector<float> Of(qn, 0.0f), lse_f(B * Hq * Tq, 0.0f), D_f(B * Hq * Tq, 0.0f);
+        std::vector<float> Of(qn, 0.0f), lse_f(B * Hq * Tq * 2, 0.0f), D_f(B * Hq * Tq, 0.0f);
         std::vector<float> dQf_ref(qn, 0.0f), dKf_ref(kvn, 0.0f), dVf_ref(kvn, 0.0f);
         launch({1, Hq, B}, {32, 4, 1}, [&] {
             heme::flash_attn_fwd_kernel<Dh, false>(
@@ -2352,7 +2373,7 @@ void exercise_pillar4_cuda_upgrades() {
         for (size_t i = 0; i < qn; ++i) Oh[i] = enc(Of[i]);
 
         std::vector<uint16_t> dQh(qn, 0), dKh(kvn, 0), dVh(kvn, 0);
-        std::vector<float> lse_h(B * Hq * Tq, 0.0f), D_h(B * Hq * Tq, 0.0f);
+        std::vector<float> lse_h(B * Hq * Tq * 2, 0.0f), D_h(B * Hq * Tq, 0.0f);
         launch({1, Hq, B}, {32, 1, 1}, [&] {
             if (is_bf16) {
                 heme::flash_attn_wmma_bwd_dq_kernel<Dh, true, false, 1>(

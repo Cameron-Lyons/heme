@@ -506,16 +506,7 @@ struct ClBufHandle {
 
 struct ClStream {
     std::shared_ptr<ClSharedDevice> dev;
-    cl_command_queue q = nullptr;
-    ~ClStream() {
-        if (q) {
-            auto &cl = ClApi::get();
-            if (cl.lib) {
-                cl.clFinish(q);
-                cl.clReleaseCommandQueue(q);
-            }
-        }
-    }
+    cl_command_queue q = nullptr; // the device's: schedules of one session share its slots, so they run in order
 };
 
 struct ClEvent {
@@ -730,6 +721,7 @@ struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps>
     std::vector<ClCustomOpEntry> custom_ops;
     bool train_finite = true;
     float staged_loss = 0.0f;
+    int lost_error = HE_OK; // of earlier work, and no call has returned it yet
 
     static int device_count(int32_t *out) {
         if (!out) return HE_INVALID;
@@ -852,7 +844,8 @@ struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps>
     int sync() {
         if (!dev) return HE_OK;
         std::lock_guard<std::mutex> lock(dev->exec_mu);
-        return ClApi::get().clFinish(dev->queue) == CL_SUCCESS ? HE_OK : HE_DEVICE;
+        if (ClApi::get().clFinish(dev->queue) != CL_SUCCESS) return HE_DEVICE;
+        return std::exchange(lost_error, HE_OK);
     }
 
     int run_custom_op(const Slot *slots, uint64_t i, cl_command_queue q) {
@@ -1099,16 +1092,15 @@ struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps>
     // --- ABI v4.1 Streams, Events & Async Execution ---
     int stream_create(void **stream_out) {
         if (!stream_out || !dev) return HE_INVALID;
-        cl_int err = CL_SUCCESS;
-        cl_command_queue q = ClApi::get().clCreateCommandQueue(dev->ctx, dev->info.device, 0, &err);
-        if (err != CL_SUCCESS || !q) return HE_DEVICE;
-        auto *st = new (std::nothrow) ClStream{dev, q};
-        if (!st) { ClApi::get().clReleaseCommandQueue(q); return HE_ALLOC; }
+        auto *st = new (std::nothrow) ClStream{dev, dev->queue};
+        if (!st) return HE_ALLOC;
         *stream_out = st;
         return HE_OK;
     }
 
     int stream_destroy(void *stream) {
+        // The bindings ignore this result, so a later call returns the error.
+        if (const int rc = stream_sync(stream)) lost_error = rc;
         delete static_cast<ClStream *>(stream);
         return HE_OK;
     }

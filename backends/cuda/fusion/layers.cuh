@@ -102,7 +102,7 @@ inline bool try_fuse_layernorm_core(ScheduleState &st, uint64_t &i, bool has_res
     const uint64_t gamma_slot = st.eff_b[idx[7]];
     const uint64_t beta_slot = st.eff_b[idx[8]];
     if (st.slots[gamma_slot].dtype != dt || st.slots[beta_slot].dtype != dt ||
-        st.slots[idx[8]].dtype != dt) {
+        st.slots[idx[8]].dtype != dt || !st.step_holds(idx[0], idx[8], dt)) {
         return false;
     }
 
@@ -384,8 +384,8 @@ inline bool try_fuse_layernorm_bwd(ScheduleState &st, uint64_t &i) {
     if (st.slots[dy_slot].dtype != HE_DTYPE_F32 || st.slots[norm_slot].dtype != HE_DTYPE_F32 ||
         st.slots[dev_slot].dtype != HE_DTYPE_F32 || st.slots[gamma_slot].dtype != HE_DTYPE_F32 ||
         st.slots[scale1_slot].dtype != HE_DTYPE_F32 || st.slots[scale2_slot].dtype != HE_DTYPE_F32 ||
-        st.slots[last_db].dtype != HE_DTYPE_F32 || st.slots[last_dg].dtype != HE_DTYPE_F32 ||
-        st.slots[k[16]].dtype != HE_DTYPE_F32) {
+        st.slots[centered_slot].dtype != HE_DTYPE_F32 || st.slots[orig_mean_slot].dtype != HE_DTYPE_F32 ||
+        !st.step_holds(i, end_slot, HE_DTYPE_F32)) {
         return false;
     }
 
@@ -751,7 +751,7 @@ inline bool try_fuse_softmax_bwd(ScheduleState &st, uint64_t &i) {
         return false;
     if (st.slots[dp_slot].dtype != HE_DTYPE_F32 || st.slots[probs_slot].dtype != HE_DTYPE_F32 ||
         (has_scale && st.slots[scale_slot].dtype != HE_DTYPE_F32) ||
-        st.slots[end_slot].dtype != HE_DTYPE_F32) {
+        !st.step_holds(i, end_slot, HE_DTYPE_F32)) {
         return false;
     }
 
@@ -829,12 +829,13 @@ inline bool try_fuse_flash_attn_fwd(ScheduleState &st, uint64_t &i) {
         const float *pm = fm.has_mask ? st.slots[fm.mask_slot].data : nullptr;
         float *po = st.slots[fm.out_slot].data;
         const uint32_t eff_mode = st.lt ? st.lt->effective_mode() : static_cast<uint32_t>(HE_MATH_PEDANTIC_F32);
-        const bool use_tc_f32io = (eff_mode == HE_MATH_FP16 || eff_mode == HE_MATH_BF16);
+        // The backward step needs the scores of the F32 kernel, bit for bit.
+        const bool use_tc_f32io = !fm.save_lse && (eff_mode == HE_MATH_FP16 || eff_mode == HE_MATH_BF16);
         if (use_tc_f32io) {
             const bool is_bf16 = (eff_mode == HE_MATH_BF16);
             task.run = [=](cudaStream_t stream, unsigned) {
                 launch_flash_attn_wmma_f32io_fwd(stream, B, Hq, Hkv, Tq, Tk, Dh, is_bf16, interleaved,
-                                                 pq, pk, pv, psc, pm, mask_rows, po, plse);
+                                                 pq, pk, pv, psc, pm, mask_rows, po);
                 return status(cudaGetLastError());
             };
         } else {
@@ -959,7 +960,10 @@ inline bool try_fuse_rmsnorm_core(ScheduleState &st, uint64_t &i, bool has_res,
 
     const uint64_t eps_slot = st.eff_b[idx[2]];
     const uint64_t scale_slot = st.eff_b[idx[5]];
-    if (st.slots[scale_slot].dtype != dt || st.slots[idx[5]].dtype != dt) return false;
+    if (st.slots[scale_slot].dtype != dt || st.slots[idx[5]].dtype != dt ||
+        !st.step_holds(idx[0], idx[5], dt)) {
+        return false;
+    }
 
     if (is_half) {
         if (!is_float_dtype(st.slots[eps_slot].dtype)) return false;
@@ -1185,7 +1189,7 @@ inline bool try_fuse_rmsnorm_bwd(ScheduleState &st, uint64_t &i) {
     if (st.slots[dy_slot].dtype != HE_DTYPE_F32 || st.slots[norm_slot].dtype != HE_DTYPE_F32 ||
         st.slots[inv_rms_slot].dtype != HE_DTYPE_F32 || st.slots[scale_slot].dtype != HE_DTYPE_F32 ||
         st.slots[coeff1_slot].dtype != HE_DTYPE_F32 || st.slots[coeff2_slot].dtype != HE_DTYPE_F32 ||
-        st.slots[last_dg].dtype != HE_DTYPE_F32 || st.slots[k[11]].dtype != HE_DTYPE_F32) {
+        !st.step_holds(i, end_slot, HE_DTYPE_F32)) {
         return false;
     }
 

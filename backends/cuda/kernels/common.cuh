@@ -283,12 +283,19 @@ __device__ inline T combine_subwarp(T value, T *host_scratch) {
 #endif
 }
 
-__device__ inline bool warp_any(bool pred, int *host_scratch) {
+// True if pred holds for any thread of the block. Also a barrier. Flags in shared memory instead
+// could be overwritten for the next tile before a slow warp has read them.
+__device__ inline bool block_any(bool pred, int *host_scratch) {
 #ifdef __CUDACC__
     (void)host_scratch;
-    return __any_sync(0xffffffffu, pred) != 0;
+    return __syncthreads_or(pred) != 0;
 #else
-    return combine_subwarp<int, true, warp_size>(pred ? 1 : 0, host_scratch) != 0;
+    host_scratch[threadIdx.y * blockDim.x + threadIdx.x] = pred;
+    __syncthreads();
+    bool any = false;
+    for (unsigned i = 0; i < blockDim.x * blockDim.y; ++i) any = any || host_scratch[i];
+    __syncthreads();
+    return any;
 #endif
 }
 

@@ -310,9 +310,12 @@ __global__ void mse_fwd_bwd_part_kernel(uint64_t n, uint64_t parts,
     if (!isfinite(sum.hi)) {
         const uint64_t stride = parts * blockDim.x;
         double dlocal = 0.0;
-        for (uint64_t i = part * blockDim.x + threadIdx.x; i < n; i += stride) {
-            const float r = y[i] - target[i];
-            dlocal += double(r * r);
+        const uint64_t width = vec ? 4 : 1; // this part's own values, as above
+        for (uint64_t i = (part * blockDim.x + threadIdx.x) * width; i < n; i += stride * width) {
+            for (uint64_t k = 0; k < width; ++k) {
+                const float r = y[i + k] - target[i + k];
+                dlocal += double(r * r);
+            }
         }
         const double dsum = combine_block<double, false>(dlocal, dscratch);
         if (threadIdx.x == 0) partial[part] = dsum;
@@ -489,10 +492,9 @@ __global__ void gated_glu_half_kernel(uint64_t count, const uint16_t * __restric
 }
 
 // Lightweight register-tiled 32x32x16 FP32 SGEMM for small / batched shapes (block = (8, 8) = 64 threads,
-// 4x4 micro-tile/thread, 4.2 KB SMEM, 0 spills). Supports optional bias, ReLU, and residual C add.
-// epi_mode: 0 = none, 1 = bias, 2 = relu_bias, 4 = relu.
+// 4x4 micro-tile/thread, 4.2 KB SMEM, 0 spills). Supports optional bias and residual C add.
 __global__ void small_sgemm_32x32_kernel(
-    int M, int N, int K, int batches, uint8_t epi_mode, bool add_c,
+    int M, int N, int K, int batches, bool add_c,
     const float * __restrict__ A, const float * __restrict__ B,
     const float * __restrict__ bias, const float * __restrict__ C,
     float * __restrict__ Out) {
@@ -514,9 +516,6 @@ __global__ void small_sgemm_32x32_kernel(
     const bool b_vec4 = ((N & 3) == 0) && aligned16(B) && (((b_stride & 3ULL) == 0) || batches == 1);
     const bool o_vec4 = ((N & 3) == 0) && aligned16(Out) && (((c_stride & 3ULL) == 0) || batches == 1);
     const bool c_vec4 = add_c && ((N & 3) == 0) && aligned16(C) && (((c_stride & 3ULL) == 0) || batches == 1);
-
-    const bool has_bias = (epi_mode == 1u || epi_mode == 2u) && bias != nullptr;
-    const bool has_relu = (epi_mode == 2u || epi_mode == 4u);
 
     for (int batch = static_cast<int>(blockIdx.z); batch < batches;
          batch += static_cast<int>(gridDim.z)) {
@@ -646,7 +645,7 @@ __global__ void small_sgemm_32x32_kernel(
 
                 const int gn0 = n_base + (tx << 2);
                 float bv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                if (has_bias) {
+                if (bias) {
 #ifdef __CUDACC__
 #pragma unroll
 #endif
@@ -671,10 +670,6 @@ __global__ void small_sgemm_32x32_kernel(
                                          Cb[row_off + 2], Cb[row_off + 3]};
                             rv = {rv.x + cv.x, rv.y + cv.y, rv.z + cv.z, rv.w + cv.w};
                         }
-                        if (has_relu) {
-                            rv = {rv.x < 0.0f ? 0.0f : rv.x, rv.y < 0.0f ? 0.0f : rv.y,
-                                  rv.z < 0.0f ? 0.0f : rv.z, rv.w < 0.0f ? 0.0f : rv.w};
-                        }
                         *reinterpret_cast<float4 *>(Ob + row_off) = rv;
                     } else {
 #ifdef __CUDACC__
@@ -684,7 +679,6 @@ __global__ void small_sgemm_32x32_kernel(
                             if (gn0 + c < N) {
                                 float v = acc[r][c] + bv[c];
                                 if (add_c) v += Cb[row_off + c];
-                                if (has_relu && v < 0.0f) v = 0.0f;
                                 Ob[row_off + c] = v;
                             }
                         }

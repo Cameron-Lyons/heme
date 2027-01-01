@@ -1,5 +1,5 @@
 // CUDA fusion passes for autotuned cuBLASLt matmul epilogues (native F32/F16/BF16/FP8,
-// TransA/TransB, BIAS, RELU, GELU, RELU_BIAS, GELU_BIAS, Residual beta=1, BGRADA)
+// TransA/TransB, BIAS, GELU, GELU_BIAS, Residual beta=1, BGRADA)
 // and Q/K/V bias+permute.
 #pragma once
 
@@ -8,7 +8,7 @@
 namespace heme {
 
 // Autotuned multi-stream cuBLASLt Matmul (F32, F16, BF16, FP8) with zero-copy TransA/TransB,
-// batched A^T@B + batch-sum contraction, matmul+transpose fusion, bias/ReLU/GELU/SiLU/residual
+// batched A^T@B + batch-sum contraction, matmul+transpose fusion, bias/GELU/SiLU/residual
 // epilogues, and optional Linear backward dW + dBias (`BGRADA`) fusion.
 inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
     const auto &s = st.slots[i].spec;
@@ -59,7 +59,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
             FusedTask task;
             st.add_read(task, a_slot);
             st.add_read(task, b_slot);
-            if (epi == LT_EPI_BIAS || epi == LT_EPI_RELU_BIAS || epi == LT_EPI_GELU_BIAS) {
+            if (epi == LT_EPI_BIAS || epi == LT_EPI_GELU_BIAS) {
                 st.add_read(task, bias_slot);
             }
             if (add_c) st.add_read(task, c_slot);
@@ -116,8 +116,11 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
             return true;
         };
 
+        // A step that skips the product would lose its rounding to FP8.
+        const bool skip_product = st.elide_dead && out_dt != HE_DTYPE_F8_E4M3 && out_dt != HE_DTYPE_F8_E5M2;
+
         // Pattern A: sum_{b=0..B-1}(A[b]^T @ B[b]) == flat(A)^T @ flat(B) (4x per Transformer block!).
-        if (st.elide_dead && eff_B > 1 && layout == BatchLayout::Paired && trans_a && !trans_b &&
+        if (skip_product && eff_B > 1 && layout == BatchLayout::Paired && trans_a && !trans_b &&
             batches <= static_cast<uint64_t>(INT_MAX) / K) {
             const uint64_t n1 = st.next_op(i + 1);
             if (n1 < st.count) {
@@ -159,12 +162,13 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
             }
         }
 
-        // Pattern C: When raw matmul output is dead, fuse Bias / ReLU / GELU / SiLU / Residual!
-        if (st.elide_dead && eff_B == 1) {
+        // Pattern C: When raw matmul output is dead, fuse Bias / GELU / SiLU / Residual!
+        // ReLU stays separate: cuBLASLt's turns NaN into 0.
+        if (skip_product && eff_B == 1) {
             const uint64_t n1 = st.next_op(i + 1);
             const uint64_t total_out = uint64_t(eff_M) * N;
 
-            // C1: Matmul -> RowBias -> [Residual | ReLU | GELU | SiLU]
+            // C1: Matmul -> RowBias -> [Residual | GELU | SiLU]
             if (n1 < st.count && is_row_bcast_2d(st.slots[n1].spec, HE_ADD, uint64_t(eff_M), N) &&
                 st.eff_a[n1] == i && st.eff_b[n1] != i && st.slots[n1].dtype == out_dt) {
                 const uint64_t bias_slot = st.eff_b[n1];
@@ -189,18 +193,6 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                                             st.slots[res_slot].raw(), res_slot,
                                             {i, n1, n2}, n2, n2 + 1);
                     }
-                }
-                // Matmul + Bias + ReLU
-                if (n2 < st.count && is_flat_op(st.slots[n2].spec, HE_RELU, total_out) &&
-                    st.eff_a[n2] == n1 && st.slots[n2].dtype == out_dt &&
-                    st.dead_after(i, n2) && st.dead_after(n1, n2) &&
-                    lt->supports_gemm_typed(eff_M, eff_N, eff_K, 1, trans_a, trans_b,
-                                            LT_EPI_RELU_BIAS, pbias, a_dt, b_dt, out_dt,
-                                            false, bias_dt)) {
-                    return emit_lt_gemm(eff_M, eff_N, eff_K, 1, trans_a, trans_b, LT_EPI_RELU_BIAS,
-                                        a_dt, b_dt, out_dt, bias_dt,
-                                        pa, pb, pbias, bias_slot, false, nullptr, 0,
-                                        {i, n1, n2}, n2, n2 + 1);
                 }
                 // Matmul + Bias + GELU
                 if (n2 < st.count && is_flat_op(st.slots[n2].spec, HE_GELU, total_out) &&
@@ -262,19 +254,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                 }
             }
 
-            // C3: Biasless Matmul -> ReLU
-            if (n1 < st.count && is_flat_op(st.slots[n1].spec, HE_RELU, total_out) &&
-                st.eff_a[n1] == i && st.slots[n1].dtype == out_dt &&
-                st.dead_after(i, n1) &&
-                lt->supports_gemm_typed(eff_M, eff_N, eff_K, 1, trans_a, trans_b,
-                                        LT_EPI_RELU, nullptr, a_dt, b_dt, out_dt)) {
-                return emit_lt_gemm(eff_M, eff_N, eff_K, 1, trans_a, trans_b, LT_EPI_RELU,
-                                    a_dt, b_dt, out_dt, HE_DTYPE_F32,
-                                    pa, pb, nullptr, 0, false, nullptr, 0,
-                                    {i, n1}, n1, n1 + 1);
-            }
-
-            // C4: Biasless Matmul -> GELU (non-pedantic fast GELU epilogue)
+            // C3: Biasless Matmul -> GELU (non-pedantic fast GELU epilogue)
             if (n1 < st.count && is_flat_op(st.slots[n1].spec, HE_GELU, total_out) &&
                 st.eff_a[n1] == i && st.slots[n1].dtype == out_dt &&
                 st.dead_after(i, n1) && lt->allows_approx_gelu() &&
@@ -286,7 +266,7 @@ inline bool try_fuse_matmul(ScheduleState &st, uint64_t &i) {
                                     {i, n1}, n1, n1 + 1);
             }
 
-            // C5: Linear backward dW = X^T @ dy followed by db = sum(dy, axis=0) -> BGRADA!
+            // C4: Linear backward dW = X^T @ dy followed by db = sum(dy, axis=0) -> BGRADA!
             if (trans_a && !trans_b && n1 < st.count) {
                 const auto &s1 = st.slots[n1].spec;
                 const uint32_t db_dt = st.slots[n1].dtype;

@@ -228,12 +228,12 @@ fn f32_to_f8_e4m3(x: f32) -> u32 {
     let b = bitcast<u32>(x);
     let s = (b >> 24u) & 0x80u;
     let mag = b & 0x7fffffffu;
-    if (mag > 0x7f800000u) { return s | 0x7fu; }
+    if (mag >= 0x7f800000u) { return s | 0x7fu; }
     let ax = abs(x);
     if (ax >= 448.0) { return s | 0x7eu; }
     if (ax < (1.0 / 1024.0)) { return s; }
     if (ax < (1.0 / 64.0)) {
-        let q = min(u32(round(ax * 512.0)), 7u);
+        let q = u32(round(ax * 512.0));
         return s | q;
     }
     var e = i32((mag >> 23u) & 0xffu) - 120;
@@ -267,10 +267,10 @@ fn f32_to_f8_e5m2(x: f32) -> u32 {
     let mag = b & 0x7fffffffu;
     if (mag >= 0x7f800000u) { return s | 0x7cu | select(0u, 1u, mag > 0x7f800000u); }
     let ax = abs(x);
-    if (ax > 57344.0) { return s | 0x7cu; }
+    if (ax >= 65536.0) { return s | 0x7cu; }
     if (ax < (1.0 / 131072.0)) { return s; }
     if (ax < (1.0 / 16384.0)) {
-        let q = min(u32(round(ax * 65536.0)), 3u);
+        let q = u32(round(ax * 65536.0));
         return s | q;
     }
     var e = i32((mag >> 23u) & 0xffu) - 112;
@@ -715,8 +715,8 @@ fn i64_div(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
 }
 
 fn round_math(x: f32) -> f32 {
-    if (sp.math_mode == 0u) { return x; }
-    if (sp.math_mode == 1u) { return bitcast<f32>(bitcast<u32>(x) & 0xffffe000u); }
+    if (sp.math_mode == 0u || sp.a_dt == DT_F64 || sp.b_dt == DT_F64 || sp.out_dt == DT_F64) { return x; }
+    if (sp.math_mode == 1u) { let b = bitcast<u32>(x); return select(x, bitcast<f32>((b + 0xfffu + ((b >> 13u) & 1u)) & 0xffffe000u), wg_isfinite(x)); }
     if (sp.math_mode == 2u) { return f16_to_f32(f32_to_f16(x)); }
     if (sp.math_mode == 3u) { return bf16_to_f32(f32_to_bf16(x)); }
     if (sp.math_mode == 4u) { return f8_e4m3_to_f32(f32_to_f8_e4m3(x)); }
@@ -1532,7 +1532,7 @@ fn heme_paged_attn(@builtin(global_invocation_id) gid3: vec3<u32>) {
     }
     let ctx_len = ctx_v.x;
     let start_tok = select(0u, ctx_len - win, win > 0u && ctx_len > win);
-    let kv_plane = num_blks * Hkv * blk_sz * Dh;
+    let kv_plane = Hkv * blk_sz * Dh; // each block holds its keys, then its values
 
     var m_i = -wg_inf();
     var l_i = 0.0;
@@ -1544,7 +1544,7 @@ fn heme_paged_attn(@builtin(global_invocation_id) gid3: vec3<u32>) {
         if (lb >= max_blks) { continue; }
         let pb = load_i64_src(2u, sp.c_off, sp.c_dt, S + s * max_blks + lb);
         if (pb.y != 0u || pb.x >= num_blks) { continue; }
-        let k_off = ((pb.x * Hkv + h_kv) * blk_sz + bo) * Dh;
+        let k_off = pb.x * 2u * kv_plane + (h_kv * blk_sz + bo) * Dh;
         let v_off = kv_plane + k_off;
         var dot = 0.0;
         for (var d = 0u; d < Dh; d = d + 1u) {
@@ -1552,16 +1552,16 @@ fn heme_paged_attn(@builtin(global_invocation_id) gid3: vec3<u32>) {
                       load_f32_src(1u, sp.b_off, sp.b_dt, k_off + d), dot);
         }
         let sc = dot * scale;
-        let m_new = max(m_i, sc);
+        let m_new = select(m_i, sc, sc > m_i);
         let alpha = select(exp(m_i - m_new), 0.0, m_i == -wg_inf());
-        let p = exp(sc - m_new);
+        let p = select(exp(sc - m_new), 0.0, sc == -wg_inf());
         l_i = l_i * alpha + p;
         for (var d = 0u; d < Dh; d = d + 1u) {
             acc[d] = fma(p, load_f32_src(1u, sp.b_off, sp.b_dt, v_off + d), acc[d] * alpha);
         }
         m_i = m_new;
     }
-    let inv_l = select(1.0 / l_i, 0.0, l_i == 0.0);
+    let inv_l = select(1.0 / l_i, wg_nan(), l_i == 0.0);
     for (var d = 0u; d < Dh; d = d + 1u) {
         store_f32_out(sp.out_off, sp.out_dt, q_off + d, acc[d] * inv_l);
     }
@@ -1639,9 +1639,9 @@ fn heme_flash_attn_varlen(@builtin(global_invocation_id) gid3: vec3<u32>) {
                       load_f32_src(1u, sp.b_off, sp.b_dt, k_off + d), dot);
         }
         let sc = dot * scale;
-        let m_new = max(m_i, sc);
+        let m_new = select(m_i, sc, sc > m_i);
         let alpha = select(exp(m_i - m_new), 0.0, m_i == -wg_inf());
-        let p = exp(sc - m_new);
+        let p = select(exp(sc - m_new), 0.0, sc == -wg_inf());
         l_i = l_i * alpha + p;
         var w = p;
         if (dropout_p > 0.0) {
@@ -1649,13 +1649,13 @@ fn heme_flash_attn_varlen(@builtin(global_invocation_id) gid3: vec3<u32>) {
             w = select(p * drop_scale, 0.0, u < dropout_p);
         }
         for (var d = 0u; d < Dh; d = d + 1u) {
-            acc[d] = fma(w, load_f32_src(1u, sp.b_off, sp.b_dt, v_off + d), acc[d] * alpha);
+            let v = select(load_f32_src(1u, sp.b_off, sp.b_dt, v_off + d), 0.0, w == 0.0);
+            acc[d] = fma(w, v, acc[d] * alpha);
         }
         m_i = m_new;
     }
-    let inv_l = select(1.0 / l_i, 0.0, l_i == 0.0);
     for (var d = 0u; d < Dh; d = d + 1u) {
-        store_f32_out(sp.out_off, sp.out_dt, q_off + d, acc[d] * inv_l);
+        store_f32_out(sp.out_off, sp.out_dt, q_off + d, select(0.0, acc[d] / l_i, wg_isfinite(m_i)));
     }
 }
 

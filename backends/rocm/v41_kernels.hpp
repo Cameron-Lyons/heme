@@ -21,178 +21,39 @@ struct HostValidation {
     float loss;
 };
 
-// --- Exact integer & F64 device helpers ---
+// --- Operations on any scalar types, with the math and the conversions of common/math.hpp ---
 
-__device__ __host__ inline bool d_is_int_dtype(uint32_t dt) {
-    return dt == HE_DTYPE_I8 || dt == HE_DTYPE_U8 || dt == HE_DTYPE_I16 || dt == HE_DTYPE_U16 ||
-           dt == HE_DTYPE_I32 || dt == HE_DTYPE_U32 || dt == HE_DTYPE_I64 || dt == HE_DTYPE_U64 ||
-           dt == HE_DTYPE_BOOL;
+// The dtype that values of these dtypes are computed in: F64 if one is F64, F32 if one is another float,
+// I64 if one is a signed integer, else U64.
+template <typename... Dt>
+__device__ __host__ inline uint32_t value_dtype(Dt... dt) {
+    if (((dt == HE_DTYPE_F64) || ...)) return HE_DTYPE_F64;
+    if ((is_float_dtype(dt) || ...)) return HE_DTYPE_F32;
+    return (is_signed_int_dtype(dt) || ...) ? HE_DTYPE_I64 : HE_DTYPE_U64;
 }
 
-__device__ __host__ inline bool d_is_unsigned_dtype(uint32_t dt) {
-    return dt == HE_DTYPE_U8 || dt == HE_DTYPE_U16 || dt == HE_DTYPE_U32 || dt == HE_DTYPE_U64 ||
-           dt == HE_DTYPE_BOOL;
+// dst[i] = src[j], through a dtype from value_dtype.
+__device__ inline void copy_scalar(uint32_t via, void *dst, uint32_t dst_dt, uint64_t i,
+                                   const void *src, uint32_t src_dt, uint64_t j) {
+    if (via == HE_DTYPE_F64) store_f64_as_scalar(dst, dst_dt, i, load_scalar_as_f64(src, src_dt, j));
+    else if (via == HE_DTYPE_F32) store_f32_as_scalar(dst, dst_dt, i, load_scalar_as_f32(src, src_dt, j));
+    else store_i64_as_scalar(dst, dst_dt, i, load_scalar_as_i64(src, src_dt, j));
 }
-
-__device__ inline int64_t d_load_i64(const void *p, uint32_t dt, uint64_t idx) {
-    switch (dt) {
-    case HE_DTYPE_I8:   return static_cast<int64_t>(static_cast<const int8_t *>(p)[idx]);
-    case HE_DTYPE_U8:   return static_cast<int64_t>(static_cast<const uint8_t *>(p)[idx]);
-    case HE_DTYPE_I16:  return static_cast<int64_t>(static_cast<const int16_t *>(p)[idx]);
-    case HE_DTYPE_U16:  return static_cast<int64_t>(static_cast<const uint16_t *>(p)[idx]);
-    case HE_DTYPE_I32:  return static_cast<int64_t>(static_cast<const int32_t *>(p)[idx]);
-    case HE_DTYPE_U32:  return static_cast<int64_t>(static_cast<const uint32_t *>(p)[idx]);
-    case HE_DTYPE_I64:  return static_cast<const int64_t *>(p)[idx];
-    case HE_DTYPE_U64:  return static_cast<int64_t>(static_cast<const uint64_t *>(p)[idx]);
-    case HE_DTYPE_BOOL: return static_cast<const uint8_t *>(p)[idx] ? 1LL : 0LL;
-    case HE_DTYPE_F64:  return static_cast<int64_t>(static_cast<const double *>(p)[idx]);
-    default:            return static_cast<int64_t>(load_scalar_as_f32(p, dt, idx));
-    }
-}
-
-__device__ inline uint64_t d_load_u64(const void *p, uint32_t dt, uint64_t idx) {
-    switch (dt) {
-    case HE_DTYPE_U8:   return static_cast<uint64_t>(static_cast<const uint8_t *>(p)[idx]);
-    case HE_DTYPE_U16:  return static_cast<uint64_t>(static_cast<const uint16_t *>(p)[idx]);
-    case HE_DTYPE_U32:  return static_cast<uint64_t>(static_cast<const uint32_t *>(p)[idx]);
-    case HE_DTYPE_U64:  return static_cast<const uint64_t *>(p)[idx];
-    case HE_DTYPE_BOOL: return static_cast<const uint8_t *>(p)[idx] ? 1ULL : 0ULL;
-    default:            return static_cast<uint64_t>(d_load_i64(p, dt, idx));
-    }
-}
-
-__device__ inline void d_store_i64(void *p, uint32_t dt, uint64_t idx, int64_t v) {
-    switch (dt) {
-    case HE_DTYPE_I8:   static_cast<int8_t *>(p)[idx] = static_cast<int8_t>(v); break;
-    case HE_DTYPE_U8:   static_cast<uint8_t *>(p)[idx] = static_cast<uint8_t>(v); break;
-    case HE_DTYPE_I16:  static_cast<int16_t *>(p)[idx] = static_cast<int16_t>(v); break;
-    case HE_DTYPE_U16:  static_cast<uint16_t *>(p)[idx] = static_cast<uint16_t>(v); break;
-    case HE_DTYPE_I32:  static_cast<int32_t *>(p)[idx] = static_cast<int32_t>(v); break;
-    case HE_DTYPE_U32:  static_cast<uint32_t *>(p)[idx] = static_cast<uint32_t>(v); break;
-    case HE_DTYPE_I64:  static_cast<int64_t *>(p)[idx] = v; break;
-    case HE_DTYPE_U64:  static_cast<uint64_t *>(p)[idx] = static_cast<uint64_t>(v); break;
-    case HE_DTYPE_BOOL: static_cast<uint8_t *>(p)[idx] = v ? 1u : 0u; break;
-    case HE_DTYPE_F64:  static_cast<double *>(p)[idx] = static_cast<double>(v); break;
-    default:            store_f32_as_scalar(p, dt, idx, static_cast<float>(v)); break;
-    }
-}
-
-__device__ inline double d_load_f64(const void *p, uint32_t dt, uint64_t idx) {
-    if (dt == HE_DTYPE_F64) return static_cast<const double *>(p)[idx];
-    if (dt == HE_DTYPE_I64) return static_cast<double>(static_cast<const int64_t *>(p)[idx]);
-    if (dt == HE_DTYPE_U64) return static_cast<double>(static_cast<const uint64_t *>(p)[idx]);
-    return static_cast<double>(load_scalar_as_f32(p, dt, idx));
-}
-
-__device__ inline void d_store_f64(void *p, uint32_t dt, uint64_t idx, double v) {
-    if (dt == HE_DTYPE_F64) { static_cast<double *>(p)[idx] = v; return; }
-    if (dt == HE_DTYPE_I64) { static_cast<int64_t *>(p)[idx] = static_cast<int64_t>(v); return; }
-    if (dt == HE_DTYPE_U64) { static_cast<uint64_t *>(p)[idx] = v <= 0.0 ? 0ULL : static_cast<uint64_t>(v); return; }
-    store_f32_as_scalar(p, dt, idx, static_cast<float>(v));
-}
-
-__device__ inline void d_strided_offsets(const HemeSpec &s, uint64_t idx,
-                                         uint64_t &oa, uint64_t &ob) {
-    if (s.rank == 0) { oa = idx; ob = idx; return; }
-    uint64_t rem = idx;
-    oa = 0; ob = 0;
-    for (int d = static_cast<int>(s.rank) - 1; d >= 0; --d) {
-        const uint64_t dim = s.dims[d];
-        const uint64_t c = rem % dim;
-        rem /= dim;
-        oa += c * s.left[d];
-        ob += c * s.right[d];
-    }
-}
-
-// --- Native Non-F32 General Kernels (zero f32_tmp truncation for F64/I64/U64/I32/U32/I16/U16 & native F16/BF16/FP8) ---
 
 __global__ void typed_unary_kernel(HemeSpec s, uint32_t a_dt, uint32_t out_dt,
                                    const void * __restrict__ a, void * __restrict__ out) {
-    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
-    const bool use_f64 = (a_dt == HE_DTYPE_F64 || out_dt == HE_DTYPE_F64);
-    const bool use_int = !use_f64 && d_is_int_dtype(a_dt) && d_is_int_dtype(out_dt);
-    const bool uns = use_int && d_is_unsigned_dtype(a_dt);
-
-    for (uint64_t i = tid; i < s.count; i += stride) {
-        if (use_f64) {
-            const double x = d_load_f64(a, a_dt, i);
-            double y = x;
-            switch (s.op) {
-            case HE_COPY: y = x; break;
-            case HE_NEG: y = -x; break;
-            case HE_SQUARE: y = x * x; break;
-            case HE_SQRT: y = sqrt(x); break;
-            case HE_EXP: y = exp(x); break;
-            case HE_LOG: y = log(x); break;
-            case HE_TANH: y = tanh(x); break;
-            case HE_SIGMOID: y = 1.0 / (1.0 + exp(-x)); break;
-            case HE_SOFTPLUS: y = x > 40.0 ? x : log1p(exp(x)); break;
-            case HE_RELU: y = x > 0.0 ? x : 0.0; break;
-            case HE_POSITIVE: y = x > 0.0 ? 1.0 : 0.0; break;
-            case HE_ABS: y = fabs(x); break;
-            case HE_SIGN: y = (x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : (isnan(x) ? x : 0.0)); break;
-            case HE_SIN: y = sin(x); break;
-            case HE_COS: y = cos(x); break;
-            case HE_ERF: y = erf(x); break;
-            case HE_RSQRT: y = 1.0 / sqrt(x); break;
-            case HE_FLOOR: y = floor(x); break;
-            case HE_CEIL: y = ceil(x); break;
-            case HE_ROUND: y = round(x); break;
-            case HE_SILU: y = x / (1.0 + exp(-x)); break;
-            case HE_GELU: y = 0.5 * x * (1.0 + erf(x * 0.70710678118654752440)); break;
-            default: break;
-            }
-            d_store_f64(out, out_dt, i, y);
-        } else if (use_int) {
-            if (uns) {
-                const uint64_t x = d_load_u64(a, a_dt, i);
-                uint64_t y = x;
-                if (s.op == HE_NEG) y = static_cast<uint64_t>(-static_cast<int64_t>(x));
-                else if (s.op == HE_SQUARE) y = x * x;
-                else if (s.op == HE_SIGN || s.op == HE_POSITIVE) y = x > 0ULL ? 1ULL : 0ULL;
-                d_store_i64(out, out_dt, i, static_cast<int64_t>(y));
-            } else {
-                const int64_t x = d_load_i64(a, a_dt, i);
-                int64_t y = x;
-                if (s.op == HE_NEG) y = -x;
-                else if (s.op == HE_ABS) y = x < 0 ? -x : x;
-                else if (s.op == HE_RELU) y = x > 0 ? x : 0;
-                else if (s.op == HE_POSITIVE) y = x > 0 ? 1 : 0;
-                else if (s.op == HE_SQUARE) y = x * x;
-                else if (s.op == HE_SIGN) y = (x > 0) ? 1 : ((x < 0) ? -1 : 0);
-                d_store_i64(out, out_dt, i, y);
-            }
+    const uint32_t via = value_dtype(a_dt, out_dt);
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < s.count; i += stride) {
+        const uint64_t j = offset(s, i, s.left);
+        if (via == HE_DTYPE_F64) {
+            store_f64_as_scalar(out, out_dt, i, apply_unary_f64(s.op, load_scalar_as_f64(a, a_dt, j)));
+        } else if (via == HE_DTYPE_F32) {
+            store_f32_as_scalar(out, out_dt, i, apply_unary(s.op, load_scalar_as_f32(a, a_dt, j)));
+        } else if (via == HE_DTYPE_I64) {
+            store_i64_as_scalar(out, out_dt, i, apply_unary_i64(s.op, load_scalar_as_i64(a, a_dt, j)));
         } else {
-            const float x = load_scalar_as_f32(a, a_dt, i);
-            float y = x;
-            switch (s.op) {
-            case HE_COPY: y = x; break;
-            case HE_NEG: y = -x; break;
-            case HE_SQUARE: y = x * x; break;
-            case HE_SQRT: y = sqrtf(x); break;
-            case HE_EXP: y = expf(x); break;
-            case HE_LOG: y = logf(x); break;
-            case HE_TANH: y = tanhf(x); break;
-            case HE_SIGMOID: y = 1.0f / (1.0f + expf(-x)); break;
-            case HE_SOFTPLUS: y = x > 20.0f ? x : log1pf(expf(x)); break;
-            case HE_RELU: y = x > 0.0f ? x : 0.0f; break;
-            case HE_POSITIVE: y = x > 0.0f ? 1.0f : 0.0f; break;
-            case HE_ABS: y = fabsf(x); break;
-            case HE_SIGN: y = (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : (isnan(x) ? x : 0.0f)); break;
-            case HE_SIN: y = sinf(x); break;
-            case HE_COS: y = cosf(x); break;
-            case HE_ERF: y = erff(x); break;
-            case HE_RSQRT: y = rsqrtf(x); break;
-            case HE_FLOOR: y = floorf(x); break;
-            case HE_CEIL: y = ceilf(x); break;
-            case HE_ROUND: y = roundf(x); break;
-            case HE_SILU: y = x / (1.0f + expf(-x)); break;
-            case HE_GELU: y = 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f)); break;
-            default: break;
-            }
-            store_f32_as_scalar(out, out_dt, i, y);
+            store_u64_as_scalar(out, out_dt, i, apply_unary_u64(s.op, load_scalar_as_u64(a, a_dt, j)));
         }
     }
 }
@@ -200,348 +61,274 @@ __global__ void typed_unary_kernel(HemeSpec s, uint32_t a_dt, uint32_t out_dt,
 __global__ void typed_binary_kernel(HemeSpec s, uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
                                     const void * __restrict__ a, const void * __restrict__ b,
                                     void * __restrict__ out) {
-    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
-    const bool use_f64 = (a_dt == HE_DTYPE_F64 || b_dt == HE_DTYPE_F64 || out_dt == HE_DTYPE_F64);
-    const bool use_int = !use_f64 && d_is_int_dtype(a_dt) && d_is_int_dtype(b_dt) && d_is_int_dtype(out_dt);
-    const bool uns = use_int && d_is_unsigned_dtype(a_dt) && d_is_unsigned_dtype(b_dt);
-
-    for (uint64_t i = tid; i < s.count; i += stride) {
-        uint64_t ia = 0, ib = 0;
-        d_strided_offsets(s, i, ia, ib);
-        if (use_f64) {
-            const double va = d_load_f64(a, a_dt, ia);
-            const double vb = d_load_f64(b, b_dt, ib);
-            double y = 0.0;
-            switch (s.op) {
-            case HE_ADD: y = va + vb; break;
-            case HE_SUB: y = va - vb; break;
-            case HE_MUL: y = va * vb; break;
-            case HE_DIV: y = va / vb; break;
-            case HE_POW: y = pow(va, vb); break;
-            case HE_MAX: y = (isnan(va) || isnan(vb)) ? NAN : (va > vb ? va : vb); break;
-            case HE_MIN: y = (isnan(va) || isnan(vb)) ? NAN : (va < vb ? va : vb); break;
-            case HE_EQ: y = va == vb ? 1.0 : 0.0; break;
-            case HE_NE: y = va != vb ? 1.0 : 0.0; break;
-            case HE_LT: y = va < vb ? 1.0 : 0.0; break;
-            case HE_LE: y = va <= vb ? 1.0 : 0.0; break;
-            case HE_GT: y = va > vb ? 1.0 : 0.0; break;
-            case HE_GE: y = va >= vb ? 1.0 : 0.0; break;
-            default: break;
-            }
-            d_store_f64(out, out_dt, i, y);
-        } else if (use_int) {
-            if (uns) {
-                const uint64_t va = d_load_u64(a, a_dt, ia);
-                const uint64_t vb = d_load_u64(b, b_dt, ib);
-                uint64_t y = 0;
-                switch (s.op) {
-                case HE_ADD: y = va + vb; break;
-                case HE_SUB: y = va - vb; break;
-                case HE_MUL: y = va * vb; break;
-                case HE_DIV: y = vb ? (va / vb) : 0ULL; break;
-                case HE_MAX: y = va > vb ? va : vb; break;
-                case HE_MIN: y = va < vb ? va : vb; break;
-                case HE_EQ: y = va == vb ? 1ULL : 0ULL; break;
-                case HE_NE: y = va != vb ? 1ULL : 0ULL; break;
-                case HE_LT: y = va < vb ? 1ULL : 0ULL; break;
-                case HE_LE: y = va <= vb ? 1ULL : 0ULL; break;
-                case HE_GT: y = va > vb ? 1ULL : 0ULL; break;
-                case HE_GE: y = va >= vb ? 1ULL : 0ULL; break;
-                default: break;
-                }
-                d_store_i64(out, out_dt, i, static_cast<int64_t>(y));
-            } else {
-                const int64_t va = d_load_i64(a, a_dt, ia);
-                const int64_t vb = d_load_i64(b, b_dt, ib);
-                int64_t y = 0;
-                switch (s.op) {
-                case HE_ADD: y = va + vb; break;
-                case HE_SUB: y = va - vb; break;
-                case HE_MUL: y = va * vb; break;
-                case HE_DIV: y = vb ? (va / vb) : 0LL; break;
-                case HE_MAX: y = va > vb ? va : vb; break;
-                case HE_MIN: y = va < vb ? va : vb; break;
-                case HE_EQ: y = va == vb ? 1LL : 0LL; break;
-                case HE_NE: y = va != vb ? 1LL : 0LL; break;
-                case HE_LT: y = va < vb ? 1LL : 0LL; break;
-                case HE_LE: y = va <= vb ? 1LL : 0LL; break;
-                case HE_GT: y = va > vb ? 1LL : 0LL; break;
-                case HE_GE: y = va >= vb ? 1LL : 0LL; break;
-                default: break;
-                }
-                d_store_i64(out, out_dt, i, y);
-            }
+    const bool is_cmp = s.op >= HE_EQ && s.op <= HE_GE;
+    const uint32_t via = is_cmp ? value_dtype(a_dt, b_dt) : value_dtype(a_dt, b_dt, out_dt);
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < s.count; i += stride) {
+        uint64_t la = 0, lb = 0;
+        offsets(s, i, la, lb);
+        if (via == HE_DTYPE_F64) {
+            store_f64_as_scalar(out, out_dt, i, apply_binary_f64(s.op, load_scalar_as_f64(a, a_dt, la),
+                                                                 load_scalar_as_f64(b, b_dt, lb)));
+        } else if (via == HE_DTYPE_F32) {
+            store_f32_as_scalar(out, out_dt, i, apply_binary(s.op, load_scalar_as_f32(a, a_dt, la),
+                                                             load_scalar_as_f32(b, b_dt, lb)));
+        } else if (via == HE_DTYPE_I64) {
+            store_i64_as_scalar(out, out_dt, i, apply_binary_i64(s.op, load_scalar_as_i64(a, a_dt, la),
+                                                                 load_scalar_as_i64(b, b_dt, lb)));
         } else {
-            const float va = load_scalar_as_f32(a, a_dt, ia);
-            const float vb = load_scalar_as_f32(b, b_dt, ib);
-            float y = 0.0f;
-            switch (s.op) {
-            case HE_ADD: y = va + vb; break;
-            case HE_SUB: y = va - vb; break;
-            case HE_MUL: y = va * vb; break;
-            case HE_DIV: y = va / vb; break;
-            case HE_POW: y = powf(va, vb); break;
-            case HE_MAX: y = (isnan(va) || isnan(vb)) ? NAN : (va > vb ? va : vb); break;
-            case HE_MIN: y = (isnan(va) || isnan(vb)) ? NAN : (va < vb ? va : vb); break;
-            case HE_EQ: y = va == vb ? 1.0f : 0.0f; break;
-            case HE_NE: y = va != vb ? 1.0f : 0.0f; break;
-            case HE_LT: y = va < vb ? 1.0f : 0.0f; break;
-            case HE_LE: y = va <= vb ? 1.0f : 0.0f; break;
-            case HE_GT: y = va > vb ? 1.0f : 0.0f; break;
-            case HE_GE: y = va >= vb ? 1.0f : 0.0f; break;
-            default: break;
-            }
-            store_f32_as_scalar(out, out_dt, i, y);
+            store_u64_as_scalar(out, out_dt, i, apply_binary_u64(s.op, load_scalar_as_u64(a, a_dt, la),
+                                                                 load_scalar_as_u64(b, b_dt, lb)));
         }
     }
 }
 
-__global__ void typed_select_kernel(HemeSpec s, uint32_t a_dt, uint32_t b_dt, uint32_t c_dt,
-                                    uint32_t out_dt, const void * __restrict__ a,
-                                    const void * __restrict__ b, const void * __restrict__ c,
-                                    void * __restrict__ out) {
-    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
-    const bool use_f64 = (out_dt == HE_DTYPE_F64 || b_dt == HE_DTYPE_F64 || c_dt == HE_DTYPE_F64);
-    const bool use_int = !use_f64 && d_is_int_dtype(out_dt) && d_is_int_dtype(b_dt) && d_is_int_dtype(c_dt);
-    for (uint64_t i = tid; i < s.count; i += stride) {
-        uint64_t ia = i, ib = i, ic = i;
-        if (s.rank > 0) {
-            uint64_t rem = i;
-            ia = 0; ib = 0; ic = 0;
-            for (int d = static_cast<int>(s.rank) - 1; d >= 0; --d) {
-                const uint64_t dim = s.dims[d];
-                const uint64_t cc = rem % dim;
-                rem /= dim;
-                ia += cc * s.left[d];
-                ib += cc * s.right[d];
-                ic += cc * s.left[d + 8];
-            }
-        }
-        const bool cond = (load_scalar_as_f32(a, a_dt, ia) != 0.0f);
-        if (use_f64) {
-            d_store_f64(out, out_dt, i, cond ? d_load_f64(b, b_dt, ib) : d_load_f64(c, c_dt, ic));
-        } else if (use_int) {
-            d_store_i64(out, out_dt, i, cond ? d_load_i64(b, b_dt, ib) : d_load_i64(c, c_dt, ic));
-        } else {
-            store_f32_as_scalar(out, out_dt, i, cond ? load_scalar_as_f32(b, b_dt, ib) : load_scalar_as_f32(c, c_dt, ic));
+// One element of a reduction. `at(c)` is element `c` of the row. Sums and products are computed in R.
+template <typename R, typename At>
+__device__ inline R reduce_row(uint64_t op, uint64_t cols, const At &at) {
+    if (op == HE_REDUCE_PROD) {
+        R acc = 1;
+        for (uint64_t c = 0; c < cols; ++c) acc *= at(c);
+        return acc;
+    }
+    if (op == HE_SUM || op == HE_MEAN) {
+        R acc = 0;
+        for (uint64_t c = 0; c < cols; ++c) acc += at(c);
+        return op == HE_MEAN ? acc / static_cast<R>(cols) : acc;
+    }
+    const bool is_arg = op == HE_ARGMAX || op == HE_ARGMIN;
+    const bool is_max = op == HE_REDUCE_MAX || op == HE_ARGMAX;
+    auto best = at(0);
+    uint64_t best_at = 0;
+    for (uint64_t c = 1; c < cols; ++c) {
+        const auto v = at(c);
+        if (!is_arg && v != v) {
+            best = v;
+        } else if (is_max ? v > best : v < best) {
+            best = v;
+            best_at = c;
         }
     }
+    return is_arg ? static_cast<R>(best_at) : static_cast<R>(best);
 }
 
 __global__ void typed_reduce_kernel(HemeSpec s, uint32_t a_dt, uint32_t out_dt,
                                     const void * __restrict__ a, void * __restrict__ out) {
-    const uint64_t out_idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (out_idx >= s.count) return;
-    const uint64_t cols = s.cols, inner = s.inner;
-    const uint64_t outer = out_idx / inner;
-    const uint64_t ii = out_idx % inner;
-    const uint64_t base = outer * cols * inner + ii;
-
-    if (a_dt == HE_DTYPE_F64 || out_dt == HE_DTYPE_F64) {
-        if (s.op == HE_SUM || s.op == HE_MEAN) {
-            double acc = 0.0;
-            for (uint64_t c = 0; c < cols; ++c) acc += d_load_f64(a, a_dt, base + c * inner);
-            d_store_f64(out, out_dt, out_idx, s.op == HE_MEAN ? (acc / double(cols)) : acc);
-            return;
-        }
-        if (s.op == HE_REDUCE_PROD) {
-            double acc = 1.0;
-            for (uint64_t c = 0; c < cols; ++c) acc *= d_load_f64(a, a_dt, base + c * inner);
-            d_store_f64(out, out_dt, out_idx, acc);
-            return;
-        }
-        double best = d_load_f64(a, a_dt, base);
-        uint64_t bi = 0;
-        const bool is_max = (s.op == HE_REDUCE_MAX || s.op == HE_ARGMAX);
-        for (uint64_t c = 1; c < cols; ++c) {
-            const double v = d_load_f64(a, a_dt, base + c * inner);
-            if (isnan(v) && !isnan(best)) { best = v; bi = c; }
-            else if (!isnan(best) && ((is_max && v > best) || (!is_max && v < best))) { best = v; bi = c; }
-        }
-        if (s.op == HE_ARGMAX || s.op == HE_ARGMIN) d_store_i64(out, out_dt, out_idx, static_cast<int64_t>(bi));
-        else d_store_f64(out, out_dt, out_idx, best);
-        return;
-    }
-
-    if (d_is_int_dtype(a_dt) && (d_is_int_dtype(out_dt) || s.op == HE_ARGMAX || s.op == HE_ARGMIN)) {
-        if (d_is_unsigned_dtype(a_dt)) {
-            if (s.op == HE_SUM || s.op == HE_MEAN) {
-                uint64_t acc = 0;
-                for (uint64_t c = 0; c < cols; ++c) acc += d_load_u64(a, a_dt, base + c * inner);
-                d_store_i64(out, out_dt, out_idx, static_cast<int64_t>(s.op == HE_MEAN ? (acc / cols) : acc));
-                return;
-            }
-            if (s.op == HE_REDUCE_PROD) {
-                uint64_t acc = 1;
-                for (uint64_t c = 0; c < cols; ++c) acc *= d_load_u64(a, a_dt, base + c * inner);
-                d_store_i64(out, out_dt, out_idx, static_cast<int64_t>(acc));
-                return;
-            }
-            uint64_t best = d_load_u64(a, a_dt, base);
-            uint64_t bi = 0;
-            const bool is_max = (s.op == HE_REDUCE_MAX || s.op == HE_ARGMAX);
-            for (uint64_t c = 1; c < cols; ++c) {
-                const uint64_t v = d_load_u64(a, a_dt, base + c * inner);
-                if ((is_max && v > best) || (!is_max && v < best)) { best = v; bi = c; }
-            }
-            d_store_i64(out, out_dt, out_idx, static_cast<int64_t>((s.op == HE_ARGMAX || s.op == HE_ARGMIN) ? bi : best));
-            return;
-        }
-        if (s.op == HE_SUM || s.op == HE_MEAN) {
-            int64_t acc = 0;
-            for (uint64_t c = 0; c < cols; ++c) acc += d_load_i64(a, a_dt, base + c * inner);
-            d_store_i64(out, out_dt, out_idx, s.op == HE_MEAN ? (acc / static_cast<int64_t>(cols)) : acc);
-            return;
-        }
-        if (s.op == HE_REDUCE_PROD) {
-            int64_t acc = 1;
-            for (uint64_t c = 0; c < cols; ++c) acc *= d_load_i64(a, a_dt, base + c * inner);
-            d_store_i64(out, out_dt, out_idx, acc);
-            return;
-        }
-        int64_t best = d_load_i64(a, a_dt, base);
-        uint64_t bi = 0;
-        const bool is_max = (s.op == HE_REDUCE_MAX || s.op == HE_ARGMAX);
-        for (uint64_t c = 1; c < cols; ++c) {
-            const int64_t v = d_load_i64(a, a_dt, base + c * inner);
-            if ((is_max && v > best) || (!is_max && v < best)) { best = v; bi = c; }
-        }
-        d_store_i64(out, out_dt, out_idx, (s.op == HE_ARGMAX || s.op == HE_ARGMIN) ? static_cast<int64_t>(bi) : best);
-        return;
-    }
-
-    // Native F16/BF16/FP8 direct reduce (no f32_tmp staging!)
-    if (s.op == HE_SUM || s.op == HE_MEAN) {
-        double acc = 0.0;
-        for (uint64_t c = 0; c < cols; ++c) acc += double(load_scalar_as_f32(a, a_dt, base + c * inner));
-        store_f32_as_scalar(out, out_dt, out_idx, float(s.op == HE_MEAN ? (acc / double(cols)) : acc));
-        return;
-    }
-    if (s.op == HE_REDUCE_PROD) {
-        double acc = 1.0;
-        for (uint64_t c = 0; c < cols; ++c) acc *= double(load_scalar_as_f32(a, a_dt, base + c * inner));
-        store_f32_as_scalar(out, out_dt, out_idx, float(acc));
-        return;
-    }
-    float best = load_scalar_as_f32(a, a_dt, base);
-    uint64_t bi = 0;
-    const bool is_max = (s.op == HE_REDUCE_MAX || s.op == HE_ARGMAX);
-    for (uint64_t c = 1; c < cols; ++c) {
-        const float v = load_scalar_as_f32(a, a_dt, base + c * inner);
-        if (isnan(v) && !isnan(best)) { best = v; bi = c; }
-        else if (!isnan(best) && ((is_max && v > best) || (!is_max && v < best))) { best = v; bi = c; }
-    }
-    store_f32_as_scalar(out, out_dt, out_idx, (s.op == HE_ARGMAX || s.op == HE_ARGMIN) ? float(bi) : best);
-}
-
-__global__ void typed_gather_kernel(HemeSpec s, uint32_t a_dt, uint32_t out_dt,
-                                    const void * __restrict__ a, void * __restrict__ out) {
-    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
-    for (uint64_t i = tid; i < s.count; i += stride) {
-        uint64_t rem = i, src = 0;
-        for (int d = static_cast<int>(s.rank) - 1; d >= 0; --d) {
-            const uint64_t dim = s.dims[d];
-            const uint64_t c = rem % dim;
-            rem /= dim;
-            src += c * s.left[d];
-        }
-        if (a_dt == HE_DTYPE_F64 || out_dt == HE_DTYPE_F64) {
-            d_store_f64(out, out_dt, i, d_load_f64(a, a_dt, src));
-        } else if (d_is_int_dtype(a_dt) && d_is_int_dtype(out_dt)) {
-            d_store_i64(out, out_dt, i, d_load_i64(a, a_dt, src));
-        } else {
-            store_f32_as_scalar(out, out_dt, i, load_scalar_as_f32(a, a_dt, src));
-        }
-    }
-}
-
-__global__ void typed_int_matmul_kernel(HemeSpec s, uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
-                                        const void * __restrict__ a, const void * __restrict__ b,
-                                        void * __restrict__ out, bool trans_a, bool trans_b) {
-    const uint64_t M = s.rows, N = s.cols, K = s.inner;
-    const uint64_t dst_elems = M * N;
-    const uint64_t batches = s.count / dst_elems;
-    const uint64_t gid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (gid >= s.count) return;
-    const uint64_t batch = gid / dst_elems;
-    const uint64_t rem = gid % dst_elems;
-    const uint64_t r = rem / N, c = rem % N;
-    if (batch >= batches) return;
-    uint64_t ab = 0, bb = 0;
-    if (s.rank > 0) d_strided_offsets(s, batch, ab, bb);
-    const uint64_t a_base = ab * M * K;
-    const uint64_t b_base = bb * K * N;
-    if (d_is_unsigned_dtype(a_dt) && d_is_unsigned_dtype(b_dt)) {
-        uint64_t acc = 0;
-        for (uint64_t k = 0; k < K; ++k) {
-            const uint64_t ai = trans_a ? (a_base + k * M + r) : (a_base + r * K + k);
-            const uint64_t bi = trans_b ? (b_base + c * K + k) : (b_base + k * N + c);
-            acc += d_load_u64(a, a_dt, ai) * d_load_u64(b, b_dt, bi);
-        }
-        d_store_i64(out, out_dt, gid, static_cast<int64_t>(acc));
+    const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= s.count) return;
+    const uint64_t start = row_start(s, i);
+    const bool is_arg = s.op == HE_ARGMAX || s.op == HE_ARGMIN;
+    const uint32_t via = is_arg ? value_dtype(a_dt) : value_dtype(a_dt, out_dt);
+    if (via == HE_DTYPE_F64) {
+        store_f64_as_scalar(out, out_dt, i, reduce_row<double>(s.op, s.cols, [&](uint64_t c) {
+            return load_scalar_as_f64(a, a_dt, start + c * s.inner);
+        }));
+    } else if (via == HE_DTYPE_F32) {
+        store_f32_as_scalar(out, out_dt, i, static_cast<float>(reduce_row<double>(s.op, s.cols, [&](uint64_t c) {
+            return load_scalar_as_f32(a, a_dt, start + c * s.inner);
+        })));
+    } else if (via == HE_DTYPE_I64) {
+        store_i64_as_scalar(out, out_dt, i, reduce_row<int64_t>(s.op, s.cols, [&](uint64_t c) {
+            return load_scalar_as_i64(a, a_dt, start + c * s.inner);
+        }));
     } else {
-        int64_t acc = 0;
-        for (uint64_t k = 0; k < K; ++k) {
-            const uint64_t ai = trans_a ? (a_base + k * M + r) : (a_base + r * K + k);
-            const uint64_t bi = trans_b ? (b_base + c * K + k) : (b_base + k * N + c);
-            acc += d_load_i64(a, a_dt, ai) * d_load_i64(b, b_dt, bi);
-        }
-        d_store_i64(out, out_dt, gid, acc);
+        store_u64_as_scalar(out, out_dt, i, reduce_row<uint64_t>(s.op, s.cols, [&](uint64_t c) {
+            return load_scalar_as_u64(a, a_dt, start + c * s.inner);
+        }));
     }
+}
+
+// Select, slice, concat, pad, gather_axis, index_select, unfold and fold.
+__global__ void typed_move_kernel(HemeSpec s, uint32_t via, uint32_t a_dt, uint32_t b_dt, uint32_t c_dt,
+                                  uint32_t out_dt, const void * __restrict__ a,
+                                  const void * __restrict__ b, const void * __restrict__ c,
+                                  void * __restrict__ out) {
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    const uint64_t axis = s.op == HE_CONCAT ? s.left[0] + s.left[1]
+                        : s.op == HE_PAD ? s.cols + s.left[0] + s.left[1] : s.cols;
+    const uint64_t src_axis = s.op == HE_PAD ? s.cols : s.left[0];
+    float fill = s.op == HE_PAD ? bits_to_float(static_cast<uint32_t>(s.flags)) : 0.0f;
+    if (!is_float_dtype(via)) fill = truncf(fill); // 0.5 is false
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < s.count; i += stride) {
+        if (s.op == HE_UNFOLD || s.op == HE_FOLD) {
+            window_value_typed(s, i, a, a_dt, out, out_dt);
+            continue;
+        }
+        if (s.op == HE_SELECT) {
+            if (load_scalar_as_f64(a, a_dt, i) != 0.0) copy_scalar(via, out, out_dt, i, b, b_dt, i);
+            else copy_scalar(via, out, out_dt, i, c, c_dt, i);
+            continue;
+        }
+        const uint64_t k = i % s.inner, row = i / s.inner;
+        const uint64_t o = row / axis, j = row % axis;
+        uint64_t at = j;
+        bool found = true;
+        if (s.op == HE_SLICE) {
+            at = s.left[1] + j * s.left[2];
+        } else if (s.op == HE_CONCAT && j >= src_axis) {
+            copy_scalar(via, out, out_dt, i, b, b_dt, (o * s.left[1] + j - src_axis) * s.inner + k);
+            continue;
+        } else if (s.op == HE_PAD) {
+            const uint64_t before = s.left[0], mode = s.left[2];
+            at = j - before;
+            if (j < before || at >= src_axis) {
+                found = mode != HE_PAD_CONSTANT;
+                if (mode == HE_PAD_REFLECT) at = j < before ? before - j : 2 * src_axis - 2 - at;
+                else at = j < before ? 0 : src_axis - 1;
+            }
+        } else if (s.op == HE_GATHER_AXIS || s.op == HE_INDEX_SELECT) {
+            found = decode_index_typed(b, b_dt, s.op == HE_GATHER_AXIS ? i : j, src_axis, at);
+        }
+        if (found) copy_scalar(via, out, out_dt, i, a, a_dt, (o * src_axis + at) * s.inner + k);
+        else store_f32_as_scalar(out, out_dt, i, fill);
+    }
+}
+
+// out[index] += src, for scatter_add and index_add. `out` is F64, F32, I64 or U64.
+__global__ void typed_add_at_kernel(HemeSpec s, uint32_t idx_dt, uint32_t src_dt, uint32_t out_dt,
+                                    const void * __restrict__ index, const void * __restrict__ src,
+                                    void * __restrict__ out) {
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    const uint64_t work = s.rows * s.cols * s.inner;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < work; i += stride) {
+        const uint64_t row = i / s.inner;
+        uint64_t at = 0;
+        if (!decode_index_typed(index, idx_dt, s.op == HE_SCATTER_ADD ? i : row % s.cols, s.left[0], at)) continue;
+        at = (row / s.cols * s.left[0] + at) * s.inner + i % s.inner;
+        if (out_dt == HE_DTYPE_F64) {
+            atomicAdd(static_cast<double *>(out) + at, load_scalar_as_f64(src, src_dt, i));
+        } else if (out_dt == HE_DTYPE_F32) {
+            atomicAdd(static_cast<float *>(out) + at, load_scalar_as_f32(src, src_dt, i));
+        } else {
+            atomicAdd(static_cast<unsigned long long *>(out) + at,
+                      static_cast<unsigned long long>(load_scalar_as_i64(src, src_dt, i)));
+        }
+    }
+}
+
+// Larger keys come first in a top-k. NaN has the smallest key.
+__device__ inline uint64_t topk_key(const void *p, uint32_t dt, uint64_t i, bool largest) {
+    constexpr uint64_t kSign = 1ULL << 63;
+    uint64_t key = 0;
+    if (is_float_dtype(dt)) {
+        double v = load_scalar_as_f64(p, dt, i);
+        if (v != v) return 0;
+        if (v == 0.0) v = 0.0; // -0 equals 0
+        memcpy(&key, &v, sizeof(key));
+        key = (key & kSign) ? ~key : (key | kSign);
+    } else {
+        key = is_signed_int_dtype(dt) ? static_cast<uint64_t>(load_scalar_as_i64(p, dt, i)) ^ kSign
+                                      : load_scalar_as_u64(p, dt, i);
+    }
+    return largest ? key : ~key;
+}
+
+__global__ void typed_topk_indices_kernel(HemeSpec s, uint32_t a_dt, uint32_t out_dt,
+                                          const void * __restrict__ a, void * __restrict__ out) {
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    const uint64_t slices = s.rows * s.inner, kept = s.left[0];
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < slices; i += stride) {
+        const uint64_t o = i / s.inner, m = i % s.inner;
+        uint64_t last_key = 0, last = 0;
+        for (uint64_t r = 0; r < kept; ++r) {
+            uint64_t key = 0, best = UINT64_MAX;
+            for (uint64_t j = 0; j < s.cols; ++j) {
+                const uint64_t v = topk_key(a, a_dt, (o * s.cols + j) * s.inner + m, s.flags != 0);
+                if (r > 0 && (v > last_key || (v == last_key && j <= last))) continue;
+                if (best == UINT64_MAX || v > key) { key = v; best = j; }
+            }
+            store_u64_as_scalar(out, out_dt, (o * kept + r) * s.inner + m, best);
+            last_key = key;
+            last = best;
+        }
+    }
+}
+
+// Matmul of integers, and of F64 mixed with other types.
+__global__ void typed_matmul_kernel(HemeSpec s, uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
+                                    const void * __restrict__ a, const void * __restrict__ b,
+                                    void * __restrict__ out, bool trans_a, bool trans_b) {
+    const uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= s.count) return;
+    const uint64_t M = s.rows, N = s.cols, K = s.inner;
+    const uint64_t batch = i / (M * N), r = i / N % M, c = i % N;
+    const uint64_t a_base = offset(s, batch, s.left) * M * K + (trans_a ? r : r * K);
+    const uint64_t b_base = offset(s, batch, s.right) * K * N + (trans_b ? c * K : c);
+    const uint64_t a_step = trans_a ? M : 1, b_step = trans_b ? 1 : N;
+    if (value_dtype(a_dt, b_dt, out_dt) == HE_DTYPE_F64) {
+        double acc = 0.0;
+        for (uint64_t k = 0; k < K; ++k) {
+            acc += load_scalar_as_f64(a, a_dt, a_base + k * a_step) * load_scalar_as_f64(b, b_dt, b_base + k * b_step);
+        }
+        store_f64_as_scalar(out, out_dt, i, acc);
+        return;
+    }
+    uint64_t acc = 0; // wraps around like a signed sum
+    for (uint64_t k = 0; k < K; ++k) {
+        acc += load_scalar_as_u64(a, a_dt, a_base + k * a_step) * load_scalar_as_u64(b, b_dt, b_base + k * b_step);
+    }
+    store_i64_as_scalar(out, out_dt, i, static_cast<int64_t>(acc));
 }
 
 // --- Wavefront-Size-Agnostic WMMA (RDNA3/4 Wave32) & MFMA (CDNA2/3 Wave64) FlashAttention Helpers ---
 // Uses hardware matrix-core intrinsics on GFX11/GFX12 (WMMA 16x16x16) and GFX90A/GFX940+ (MFMA 16x16x16)
 // for tiled 16x16 QK^T and PV/dOV^T/dSK/dS^TQ matrix tiles, with exact scalar fallback on all other targets.
 
-template <typename FragHalf>
-__device__ inline void mcore_mma_16x16x16(const float * __restrict__ sA, uint32_t lda,
+#if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
+// A value as the bits of F16 or BF16.
+__device__ inline short mcore_half(uint32_t dt, float v) {
+    return dt == HE_DTYPE_BF16 ? static_cast<short>(f32_to_bf16_rne(v))
+                               : __builtin_bit_cast(short, static_cast<_Float16>(v));
+}
+#endif
+
+// C += A * B. A and B are multiplied as `dt`, F16 or BF16, and added in F32.
+__device__ inline void mcore_mma_16x16x16(uint32_t dt, const float * __restrict__ sA, uint32_t lda,
                                           const float * __restrict__ sB, uint32_t ldb,
                                           float * __restrict__ sC, uint32_t ldc,
                                           uint32_t lane) {
 #if defined(__GFX11__) && defined(__HIP_DEVICE_COMPILE__)
     // RDNA3 Wave32 hardware WMMA 16x16x16 f16 -> f32 (16-element f16 operand vectors)
-    typedef _Float16 f16x16_t __attribute__((ext_vector_type(16)));
+    typedef short half16_t __attribute__((ext_vector_type(16)));
     typedef float f32x8_t __attribute__((ext_vector_type(8)));
-    f16x16_t va, vb;
+    half16_t va, vb;
     f32x8_t vc;
     const uint32_t row = lane & 15u;
     const uint32_t half_lane = lane >> 4;
 #pragma unroll
     for (uint32_t k = 0; k < 16u; ++k) {
-        va[k] = static_cast<_Float16>(sA[row * lda + k]);
-        vb[k] = static_cast<_Float16>(sB[k * ldb + row]);
+        va[k] = mcore_half(dt, sA[row * lda + k]);
+        vb[k] = mcore_half(dt, sB[k * ldb + row]);
     }
 #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
         vc[i] = sC[(i * 2u + half_lane) * ldc + row];
     }
-    vc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, vc);
+    vc = dt == HE_DTYPE_BF16 ? __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, vc)
+                             : __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, vc);
 #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
         sC[(i * 2u + half_lane) * ldc + row] = vc[i];
     }
 #elif defined(__GFX12__) && defined(__HIP_DEVICE_COMPILE__)
     // RDNA4 Wave32 hardware WMMA 16x16x16 f16 -> f32 (8-element f16 operand vectors per half-wave)
-    typedef _Float16 f16x8_t __attribute__((ext_vector_type(8)));
+    typedef short half8_t __attribute__((ext_vector_type(8)));
     typedef float f32x8_t __attribute__((ext_vector_type(8)));
-    f16x8_t va, vb;
+    half8_t va, vb;
     f32x8_t vc;
     const uint32_t row = lane & 15u;
     const uint32_t half_lane = lane >> 4;
 #pragma unroll
     for (uint32_t k = 0; k < 8u; ++k) {
-        va[k] = static_cast<_Float16>(sA[row * lda + half_lane * 8u + k]);
-        vb[k] = static_cast<_Float16>(sB[(half_lane * 8u + k) * ldb + row]);
+        va[k] = mcore_half(dt, sA[row * lda + half_lane * 8u + k]);
+        vb[k] = mcore_half(dt, sB[(half_lane * 8u + k) * ldb + row]);
     }
 #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
         vc[i] = sC[(half_lane * 8u + i) * ldc + row];
     }
-    vc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, vc);
+    vc = dt == HE_DTYPE_BF16 ? __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, vc)
+                             : __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, vc);
 #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
         sC[(half_lane * 8u + i) * ldc + row] = vc[i];
@@ -549,30 +336,30 @@ __device__ inline void mcore_mma_16x16x16(const float * __restrict__ sA, uint32_
 #elif (defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
     // CDNA2/3 Wave64 hardware MFMA 16x16x16 f16 -> f32:
     // C/D matrix mapping: row = lane % 16, col = (lane / 16) * 4 + i.
-    typedef _Float16 f16x4_t __attribute__((ext_vector_type(4)));
+    typedef short half4_t __attribute__((ext_vector_type(4)));
     typedef float f32x4_t __attribute__((ext_vector_type(4)));
-    f16x4_t va, vb;
+    half4_t va, vb;
     f32x4_t vc;
     const uint32_t rc = lane & 15u;
     const uint32_t grp = lane >> 4; // 0..3
 #pragma unroll
     for (uint32_t k = 0; k < 4u; ++k) {
-        va[k] = static_cast<_Float16>(sA[rc * lda + grp * 4u + k]);
-        vb[k] = static_cast<_Float16>(sB[(grp * 4u + k) * ldb + rc]);
+        va[k] = mcore_half(dt, sA[rc * lda + grp * 4u + k]);
+        vb[k] = mcore_half(dt, sB[(grp * 4u + k) * ldb + rc]);
     }
 #pragma unroll
     for (uint32_t i = 0; i < 4u; ++i) {
         vc[i] = sC[rc * ldc + grp * 4u + i];
     }
-    vc = __builtin_amdgcn_mfma_f32_16x16x16f16(va, vb, vc, 0, 0, 0);
+    vc = dt == HE_DTYPE_BF16 ? __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(va, vb, vc, 0, 0, 0)
+                             : __builtin_amdgcn_mfma_f32_16x16x16f16(va, vb, vc, 0, 0, 0);
 #pragma unroll
     for (uint32_t i = 0; i < 4u; ++i) {
         sC[rc * ldc + grp * 4u + i] = vc[i];
     }
 #else
-    (void)sA; (void)lda; (void)sB; (void)ldb; (void)sC; (void)ldc; (void)lane;
+    (void)dt; (void)sA; (void)lda; (void)sB; (void)ldb; (void)sC; (void)ldc; (void)lane;
 #endif
-    (void)sizeof(FragHalf);
 }
 
 // Matrix-core accelerated 16x16 FlashAttention forward kernel (F16/BF16 native inputs, Dh <= 256).
@@ -583,7 +370,7 @@ __global__ void flash_attn_fwd_mcore_kernel(
     uint32_t q_dtype, uint32_t mask_dtype,
     const void * __restrict__ Q, const void * __restrict__ K, const void * __restrict__ V,
     const float * __restrict__ scale_ptr, const void * __restrict__ mask, uint32_t mask_rows,
-    void * __restrict__ O, float * __restrict__ LSE,
+    void * __restrict__ O, float * __restrict__ M_L,
     int32_t window_size, bool causal) {
     constexpr uint32_t Tile = 16u;
     constexpr uint32_t Dc = (Dh < 64u) ? Dh : 64u;
@@ -630,12 +417,12 @@ __global__ void flash_attn_fwd_mcore_kernel(
                     }
                     __syncthreads();
 
-                    // Stream D in Dc-wide chunks for S = (Q*scale) * K^T
+                    // Stream D in Dc-wide chunks for S = Q * K^T
                     for (uint32_t dc = 0; dc < Dh; dc += Dc) {
                         for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
                             const uint32_t r = idx / Dc, d = idx % Dc;
                             const uint32_t qr = q0 + r, kr = k0 + r;
-                            sQ[r][d] = (qr < Tq) ? (load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) * scale) : 0.0f;
+                            sQ[r][d] = (qr < Tq) ? load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
                             sK[r][d] = (kr < Tk) ? load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
                         }
                         __syncthreads();
@@ -645,7 +432,7 @@ __global__ void flash_attn_fwd_mcore_kernel(
                         for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
                             for (uint32_t idx = tid; idx < 256u; idx += nt) sKT[idx >> 4][idx & 15u] = sK[idx & 15u][d0 + (idx >> 4)];
                             __syncthreads();
-                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sQ[0][d0], Dc + 1u, &sKT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
+                            if (tid < uint32_t(warpSize)) mcore_mma_16x16x16(q_dtype, &sQ[0][d0], Dc + 1u, &sKT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
                             __syncthreads();
                         }
 #else
@@ -676,12 +463,9 @@ __global__ void flash_attn_fwd_mcore_kernel(
                                     if (!causal && int64_t(q_pos) + window_size <= int64_t(kc)) ok = false;
                                 }
                                 if (ok) {
-                                    v = sS[r][c];
-                                    if (mask != nullptr) {
-                                        const uint64_t midx = uint64_t((bh_tq + qr) % mask_rows) * Tk + kc;
-                                        const float mv = load_scalar_as_f32(mask, mask_dtype, midx);
-                                        v = (mv == -INFINITY) ? -INFINITY : (v + mv);
-                                    }
+                                    const float mv = mask ? load_scalar_as_f32(
+                                        mask, mask_dtype, uint64_t((bh_tq + qr) % mask_rows) * Tk + kc) : 0.0f;
+                                    v = fmaf(sS[r][c], scale, mv);
                                 }
                             }
                             sS[r][c] = v;
@@ -712,7 +496,7 @@ __global__ void flash_attn_fwd_mcore_kernel(
                         __syncthreads();
 #if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
                         for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
-                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sS[0][0], Tile + 1u, &sV[0][d0], Dc + 1u, &sO[0][dc + d0], Dh + 1u, tid);
+                            if (tid < uint32_t(warpSize)) mcore_mma_16x16x16(q_dtype, &sS[0][0], Tile + 1u, &sV[0][d0], Dc + 1u, &sO[0][dc + d0], Dh + 1u, tid);
                             __syncthreads();
                         }
 #else
@@ -731,13 +515,16 @@ __global__ void flash_attn_fwd_mcore_kernel(
                     const uint32_t r = idx / Dh, d = idx % Dh;
                     const uint32_t qr = q0 + r;
                     if (qr < Tq) {
-                        const float inv_l = (sL[r] == 0.0f) ? 0.0f : (1.0f / sL[r]);
+                        const float inv_l = 1.0f / sL[r];
                         store_f32_as_scalar(O, q_dtype, q_base_h + uint64_t(qr) * q_stride + d, sO[r][d] * inv_l);
                     }
                 }
-                if (LSE != nullptr && tid < Tile) {
+                if (M_L != nullptr && tid < Tile) {
                     const uint32_t qr = q0 + tid;
-                    if (qr < Tq) LSE[bh_tq + qr] = (sL[tid] == 0.0f) ? -INFINITY : (sM[tid] + logf(sL[tid]));
+                    if (qr < Tq) {
+                        M_L[2ULL * (bh_tq + qr)] = sM[tid];
+                        M_L[2ULL * (bh_tq + qr) + 1ULL] = 1.0f / sL[tid];
+                    }
                 }
                 __syncthreads();
             }
@@ -753,8 +540,7 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
     const void * __restrict__ Q, const void * __restrict__ K, const void * __restrict__ V,
     const void * __restrict__ O, const void * __restrict__ dO,
     const float * __restrict__ scale_ptr, const void * __restrict__ mask, uint32_t mask_rows,
-    const float * __restrict__ lse_in, void * __restrict__ dQ,
-    float * __restrict__ lse_out, float * __restrict__ D_out) {
+    const float * __restrict__ M_L, void * __restrict__ dQ, float * __restrict__ D_out) {
     constexpr uint32_t Tile = 16u;
     constexpr uint32_t Dc = (Dh < 64u) ? Dh : 64u;
     __shared__ float sA[Tile][Dc + 1];
@@ -762,7 +548,8 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
     __shared__ float sS[Tile][Tile + 1];
     __shared__ float sDP[Tile][Tile + 1];
     __shared__ float sDQ[Tile][Dh + 1];
-    __shared__ float sLSE[Tile];
+    __shared__ float sM[Tile];
+    __shared__ float sInvL[Tile];
     __shared__ float sD[Tile];
 
     const uint32_t tid = threadIdx.x;
@@ -796,55 +583,13 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                             dv = fmaf(load_scalar_as_f32(O, q_dtype, off + d),
                                       load_scalar_as_f32(dO, q_dtype, off + d), dv);
                         }
-                        if (D_out) D_out[bh_tq + qr] = dv;
-                        sLSE[tid] = lse_in ? lse_in[bh_tq + qr] : -INFINITY;
-                    } else {
-                        sLSE[tid] = -INFINITY;
+                        D_out[bh_tq + qr] = dv;
+                        sM[tid] = M_L[2ULL * (bh_tq + qr)];
+                        sInvL[tid] = M_L[2ULL * (bh_tq + qr) + 1ULL];
                     }
                     sD[tid] = dv;
                 }
                 __syncthreads();
-
-                if (!lse_in) {
-                    if (tid < Tile) {
-                        const uint32_t qr = q0 + tid;
-                        if (qr < Tq) {
-                            const uint64_t qoff = q_base_h + uint64_t(qr) * q_stride;
-                            float mx = -INFINITY;
-                            for (uint32_t kc = 0; kc < Tk; ++kc) {
-                                float dot = 0.0f;
-                                for (uint32_t d = 0; d < Dh; ++d) {
-                                    dot = fmaf(load_scalar_as_f32(Q, q_dtype, qoff + d),
-                                               load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kc) * kv_stride + d), dot);
-                                }
-                                float v = dot * scale;
-                                if (mask != nullptr) {
-                                    const float mv = load_scalar_as_f32(mask, mask_dtype, uint64_t((bh_tq + qr) % mask_rows) * Tk + kc);
-                                    v = (mv == -INFINITY) ? -INFINITY : (v + mv);
-                                }
-                                if (v > mx) mx = v;
-                            }
-                            float se = 0.0f;
-                            for (uint32_t kc = 0; kc < Tk; ++kc) {
-                                float dot = 0.0f;
-                                for (uint32_t d = 0; d < Dh; ++d) {
-                                    dot = fmaf(load_scalar_as_f32(Q, q_dtype, qoff + d),
-                                               load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kc) * kv_stride + d), dot);
-                                }
-                                float v = dot * scale;
-                                if (mask != nullptr) {
-                                    const float mv = load_scalar_as_f32(mask, mask_dtype, uint64_t((bh_tq + qr) % mask_rows) * Tk + kc);
-                                    v = (mv == -INFINITY) ? -INFINITY : (v + mv);
-                                }
-                                if (v != -INFINITY) se += expf(v - mx);
-                            }
-                            const float lv = (se == 0.0f) ? -INFINITY : (mx + logf(se));
-                            sLSE[tid] = lv;
-                            if (lse_out) lse_out[bh_tq + qr] = lv;
-                        }
-                    }
-                    __syncthreads();
-                }
 
                 for (uint32_t k0 = 0; k0 < Tk; k0 += Tile) {
                     for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
@@ -866,7 +611,7 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                         for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
                             for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sB[idx & 15u][d0 + (idx >> 4)];
                             __syncthreads();
-                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
+                            if (tid < uint32_t(warpSize)) mcore_mma_16x16x16(q_dtype, &sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
                             __syncthreads();
                         }
 #else
@@ -889,7 +634,7 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                         for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
                             for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sB[idx & 15u][d0 + (idx >> 4)];
                             __syncthreads();
-                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sDP[0][0], Tile + 1u, tid);
+                            if (tid < uint32_t(warpSize)) mcore_mma_16x16x16(q_dtype, &sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sDP[0][0], Tile + 1u, tid);
                             __syncthreads();
                         }
 #else
@@ -907,16 +652,11 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                         const uint32_t r = idx / Tile, c = idx % Tile;
                         const uint32_t qr = q0 + r, kc = k0 + c;
                         float ds = 0.0f;
-                        if (qr < Tq && kc < Tk && sLSE[r] != -INFINITY) {
-                            float sc = sS[r][c] * scale;
-                            if (mask != nullptr) {
-                                const float mv = load_scalar_as_f32(mask, mask_dtype, uint64_t((bh_tq + qr) % mask_rows) * Tk + kc);
-                                sc = (mv == -INFINITY) ? -INFINITY : (sc + mv);
-                            }
-                            if (sc != -INFINITY) {
-                                const float p = expf(sc - sLSE[r]);
-                                ds = p * (sDP[r][c] - sD[r]) * scale;
-                            }
+                        if (qr < Tq && kc < Tk) {
+                            const float mv = mask ? load_scalar_as_f32(
+                                mask, mask_dtype, uint64_t((bh_tq + qr) % mask_rows) * Tk + kc) : 0.0f;
+                            const float p = expf(fmaf(sS[r][c], scale, mv) - sM[r]) * sInvL[r];
+                            ds = p * (sDP[r][c] - sD[r]) * scale;
                         }
                         sS[r][c] = ds;
                     }
@@ -931,7 +671,7 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
                         __syncthreads();
 #if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
                         for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
-                            if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sS[0][0], Tile + 1u, &sB[0][d0], Dc + 1u, &sDQ[0][dc + d0], Dh + 1u, tid);
+                            if (tid < uint32_t(warpSize)) mcore_mma_16x16x16(q_dtype, &sS[0][0], Tile + 1u, &sB[0][d0], Dc + 1u, &sDQ[0][dc + d0], Dh + 1u, tid);
                             __syncthreads();
                         }
 #else
@@ -957,24 +697,26 @@ __global__ void flash_attn_bwd_dq_mcore_kernel(
     }
 }
 
-// Matrix-core accelerated 16x16 FlashAttention backward dK/dV kernel (LDS <= 44.5 KB at Dh = 256).
+// Matrix-core accelerated 16x16 FlashAttention backward dK/dV kernel (LDS <= 45.6 KB at Dh = 256).
 template <unsigned Dh, bool Interleaved>
 __global__ void flash_attn_bwd_dkv_mcore_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     uint32_t q_dtype, uint32_t mask_dtype,
     const void * __restrict__ Q, const void * __restrict__ K, const void * __restrict__ V,
-    const void * __restrict__ dO, const float * __restrict__ LSE, const float * __restrict__ D_buf,
+    const void * __restrict__ dO, const float * __restrict__ M_L, const float * __restrict__ D_buf,
     const float * __restrict__ scale_ptr, const void * __restrict__ mask, uint32_t mask_rows,
     void * __restrict__ dK, void * __restrict__ dV) {
     constexpr uint32_t Tile = 16u;
     constexpr uint32_t Dc = (Dh < 64u) ? Dh : 64u;
     __shared__ float sA[Tile][Dc + 1];
     __shared__ float sB[Tile][Dc + 1];
+    __shared__ float sS[Tile][Tile + 1];
     __shared__ float sPT[Tile][Tile + 1];
     __shared__ float sDST[Tile][Tile + 1];
     __shared__ float sDK[Tile][Dh + 1];
     __shared__ float sDV[Tile][Dh + 1];
-    __shared__ float sLSE[Tile];
+    __shared__ float sM[Tile];
+    __shared__ float sInvL[Tile];
     __shared__ float sD[Tile];
 
     const uint32_t tid = threadIdx.x;
@@ -1009,11 +751,14 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                     for (uint32_t q0 = 0; q0 < Tq; q0 += Tile) {
                         if (tid < Tile) {
                             const uint32_t qr = q0 + tid;
-                            sLSE[tid] = (qr < Tq) ? LSE[bh_tq + qr] : -INFINITY;
-                            sD[tid] = (qr < Tq) ? D_buf[bh_tq + qr] : 0.0f;
+                            if (qr < Tq) {
+                                sM[tid] = M_L[2ULL * (bh_tq + qr)];
+                                sInvL[tid] = M_L[2ULL * (bh_tq + qr) + 1ULL];
+                                sD[tid] = D_buf[bh_tq + qr];
+                            }
                         }
                         for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
-                            sPT[idx / Tile][idx % Tile] = 0.0f;
+                            sS[idx / Tile][idx % Tile] = 0.0f;
                             sDST[idx / Tile][idx % Tile] = 0.0f;
                         }
                         __syncthreads();
@@ -1022,8 +767,8 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                             for (uint32_t idx = tid; idx < Tile * Dc; idx += nt) {
                                 const uint32_t r = idx / Dc, d = idx % Dc;
                                 const uint32_t kr = k0 + r, qr = q0 + r;
-                                sA[r][d] = (kr < Tk) ? load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
-                                sB[r][d] = (qr < Tq) ? load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
+                                sA[r][d] = (qr < Tq) ? load_scalar_as_f32(Q, q_dtype, q_base_h + uint64_t(qr) * q_stride + dc + d) : 0.0f;
+                                sB[r][d] = (kr < Tk) ? load_scalar_as_f32(K, q_dtype, kv_base + uint64_t(kr) * kv_stride + dc + d) : 0.0f;
                             }
                             __syncthreads();
 #if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
@@ -1031,15 +776,15 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                             for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
                                 for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sB[idx & 15u][d0 + (idx >> 4)];
                                 __syncthreads();
-                                if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sPT[0][0], Tile + 1u, tid);
+                                if (tid < uint32_t(warpSize)) mcore_mma_16x16x16(q_dtype, &sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sS[0][0], Tile + 1u, tid);
                                 __syncthreads();
                             }
 #else
                             for (uint32_t idx = tid; idx < Tile * Tile; idx += nt) {
                                 const uint32_t r = idx / Tile, c = idx % Tile;
-                                float acc = sPT[r][c];
+                                float acc = sS[r][c];
                                 for (uint32_t d = 0; d < Dc; ++d) acc = fmaf(sA[r][d], sB[c][d], acc);
-                                sPT[r][c] = acc;
+                                sS[r][c] = acc;
                             }
                             __syncthreads();
 #endif
@@ -1054,7 +799,7 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                             for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
                                 for (uint32_t idx = tid; idx < 256u; idx += nt) sTmpT[idx >> 4][idx & 15u] = sB[idx & 15u][d0 + (idx >> 4)];
                                 __syncthreads();
-                                if (tid < warpSize) mcore_mma_16x16x16<uint16_t>(&sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sDST[0][0], Tile + 1u, tid);
+                                if (tid < uint32_t(warpSize)) mcore_mma_16x16x16(q_dtype, &sA[0][d0], Dc + 1u, &sTmpT[0][0], 17u, &sDST[0][0], Tile + 1u, tid);
                                 __syncthreads();
                             }
 #else
@@ -1072,16 +817,11 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                             const uint32_t kr_l = idx / Tile, qr_l = idx % Tile;
                             const uint32_t kr = k0 + kr_l, qr = q0 + qr_l;
                             float p = 0.0f, ds = 0.0f;
-                            if (kr < Tk && qr < Tq && sLSE[qr_l] != -INFINITY) {
-                                float sc = sPT[kr_l][qr_l] * scale;
-                                if (mask != nullptr) {
-                                    const float mv = load_scalar_as_f32(mask, mask_dtype, uint64_t((bh_tq + qr) % mask_rows) * Tk + kr);
-                                    sc = (mv == -INFINITY) ? -INFINITY : (sc + mv);
-                                }
-                                if (sc != -INFINITY) {
-                                    p = expf(sc - sLSE[qr_l]);
-                                    ds = p * (sDST[kr_l][qr_l] - sD[qr_l]) * scale;
-                                }
+                            if (kr < Tk && qr < Tq) {
+                                const float mv = mask ? load_scalar_as_f32(
+                                    mask, mask_dtype, uint64_t((bh_tq + qr) % mask_rows) * Tk + kr) : 0.0f;
+                                p = expf(fmaf(sS[qr_l][kr_l], scale, mv) - sM[qr_l]) * sInvL[qr_l];
+                                ds = p * (sDST[kr_l][qr_l] - sD[qr_l]) * scale;
                             }
                             sPT[kr_l][qr_l] = p;
                             sDST[kr_l][qr_l] = ds;
@@ -1098,9 +838,9 @@ __global__ void flash_attn_bwd_dkv_mcore_kernel(
                             __syncthreads();
 #if (defined(__GFX11__) || defined(__GFX12__) || defined(__GFX90A__) || defined(__GFX940__) || defined(__GFX941__) || defined(__GFX942__)) && defined(__HIP_DEVICE_COMPILE__)
                             for (uint32_t d0 = 0; d0 < Dc; d0 += 16u) {
-                                if (tid < warpSize) {
-                                    mcore_mma_16x16x16<uint16_t>(&sPT[0][0], Tile + 1u, &sA[0][d0], Dc + 1u, &sDV[0][dc + d0], Dh + 1u, tid);
-                                    mcore_mma_16x16x16<uint16_t>(&sDST[0][0], Tile + 1u, &sB[0][d0], Dc + 1u, &sDK[0][dc + d0], Dh + 1u, tid);
+                                if (tid < uint32_t(warpSize)) {
+                                    mcore_mma_16x16x16(q_dtype, &sPT[0][0], Tile + 1u, &sA[0][d0], Dc + 1u, &sDV[0][dc + d0], Dh + 1u, tid);
+                                    mcore_mma_16x16x16(q_dtype, &sDST[0][0], Tile + 1u, &sB[0][d0], Dc + 1u, &sDK[0][dc + d0], Dh + 1u, tid);
                                 }
                                 __syncthreads();
                             }
@@ -1335,14 +1075,14 @@ __global__ void flash_attn_varlen_kernel(
     uint32_t q_lo = 0, q_hi = 0, k_lo = 0, k_hi = 0, seq_id = 0;
     bool found = false;
     for (uint32_t s = 0; s < p.num_seqs; ++s) {
-        const int64_t ql = d_load_i64(cu_seqlens, p.cu_dtype, s);
-        const int64_t qh = d_load_i64(cu_seqlens, p.cu_dtype, s + 1u);
+        const int64_t ql = load_scalar_as_i64(cu_seqlens, p.cu_dtype, s);
+        const int64_t qh = load_scalar_as_i64(cu_seqlens, p.cu_dtype, s + 1u);
         if (int64_t(tq_g) >= ql && int64_t(tq_g) < qh) {
             seq_id = s;
             q_lo = static_cast<uint32_t>(ql);
             q_hi = static_cast<uint32_t>(qh);
-            k_lo = static_cast<uint32_t>(d_load_i64(cu_seqlens, p.cu_dtype, (p.num_seqs + 1u) + s));
-            k_hi = static_cast<uint32_t>(d_load_i64(cu_seqlens, p.cu_dtype, (p.num_seqs + 1u) + s + 1u));
+            k_lo = static_cast<uint32_t>(load_scalar_as_i64(cu_seqlens, p.cu_dtype, (p.num_seqs + 1u) + s));
+            k_hi = static_cast<uint32_t>(load_scalar_as_i64(cu_seqlens, p.cu_dtype, (p.num_seqs + 1u) + s + 1u));
             found = true;
             break;
         }
@@ -1380,7 +1120,8 @@ __global__ void flash_attn_varlen_kernel(
                        load_scalar_as_f32(KV, p.kv_dtype, k_off + d), dot);
         }
         const float sc = dot * p.scale;
-        const float m_new = (m_i > sc) ? m_i : sc;
+        if (sc == -INFINITY) continue;
+        const float m_new = fmaxf(m_i, sc);
         const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
         const float pr = expf(sc - m_new);
         l_i = l_i * alpha + pr;
@@ -1394,9 +1135,8 @@ __global__ void flash_attn_varlen_kernel(
         }
         m_i = m_new;
     }
-    const float inv_l = (l_i == 0.0f) ? 0.0f : (1.0f / l_i);
     for (uint32_t d = 0; d < p.Dh; ++d) {
-        store_f32_as_scalar(O, p.out_dtype, q_off + d, acc[d] * inv_l);
+        store_f32_as_scalar(O, p.out_dtype, q_off + d, isinf(m_i) ? 0.0f : (acc[d] / l_i));
     }
 }
 

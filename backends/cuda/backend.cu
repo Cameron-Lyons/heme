@@ -267,7 +267,7 @@ struct Cuda {
         lt.configure(math_mode, cc_major, cc_minor);
         HE_TRY(status(cudaMalloc(&invalid, sizeof(*invalid))));
         HE_TRY(status(cudaMalloc(&mlp2_done, sizeof(*mlp2_done))));
-        HE_TRY(status(cudaMemset(mlp2_done, 0, sizeof(*mlp2_done))));
+        HE_TRY(settled(cudaMemset(mlp2_done, 0, sizeof(*mlp2_done))));
         HE_TRY(status(cudaMalloc(&reduce_scratch,
                                  size_t(max_reduce_rows) * max_reduce_parts * sizeof(double))));
 
@@ -1352,7 +1352,7 @@ struct Cuda {
 
     int ensure_scratch_for(const Slot *slots, uint64_t count, bool &has_typed_out) {
         has_typed_out = (storage_dtype != HE_DTYPE_F32);
-        size_t max_a = 0, max_b = 0, max_out = 0, max_tmp = 0;
+        size_t max_a = 0, max_b = 0, max_out = 0, max_channels = 0, max_tmp = 0;
         for (uint64_t j = 0; j < count; ++j) {
             if (slots[j].dtype != HE_DTYPE_F32) has_typed_out = true;
             const auto &s = slots[j].spec;
@@ -1366,11 +1366,15 @@ struct Cuda {
                 const bool native_ab =
                     (slots[s.a].dtype == HE_DTYPE_F16 && slots[s.b].dtype == HE_DTYPE_F16) ||
                     (slots[s.a].dtype == HE_DTYPE_BF16 && slots[s.b].dtype == HE_DTYPE_BF16 && cc_major >= 8);
-                if (!native_ab && (lt.uses_low_precision_cast() || slots[s.a].dtype != HE_DTYPE_F32 ||
-                                   slots[s.b].dtype != HE_DTYPE_F32)) {
-                    const size_t peak = a_need > b_need ? a_need : b_need;
+                const uint32_t to = lt.cast_target(slots[s.a].dtype, slots[s.b].dtype);
+                if (!native_ab && (slots[s.a].dtype != to || slots[s.b].dtype != to)) {
+                    const size_t peak = (a_need > b_need ? a_need : b_need) * (to == HE_DTYPE_F32 ? 2 : 1);
                     if (peak > max_a) max_a = peak;
                     if (peak > max_b) max_b = peak;
+                    // With shared weights, all batches are rows of one product.
+                    const size_t channels = static_cast<size_t>(batches * s.rows > s.cols ? batches * s.rows : s.cols);
+                    const bool to_fp8 = to == HE_DTYPE_F8_E4M3 || to == HE_DTYPE_F8_E5M2;
+                    if (to_fp8 && channels > max_channels) max_channels = channels;
                 }
                 if (slots[j].dtype != HE_DTYPE_F32 && o_need > max_out) max_out = o_need;
             } else if (has_typed_out && s.op != HE_LEAF && s.op < HE_CAST && s.op != HE_COPY) {
@@ -1386,11 +1390,11 @@ struct Cuda {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                                 cap_st != cudaStreamCaptureStatusNone);
-        if (!capturing && lt.needs_cast_scratch(max_a, max_b, max_out)) {
+        if (!capturing && lt.needs_cast_scratch(max_a, max_b, max_out, max_channels)) {
             invalidate_caches();
         }
         bool reallocated = false;
-        HE_TRY(lt.preallocate_cast_scratch(stream, max_a, max_b, reallocated, max_out));
+        HE_TRY(lt.preallocate_cast_scratch(stream, max_a, max_b, reallocated, max_out, max_channels));
         if (reallocated) invalidate_caches();
         if (max_tmp > 0) {
             for (unsigned s = 0; s < num_streams; ++s) {
@@ -1771,7 +1775,7 @@ struct Cuda {
         void *ptr = nullptr;
         HE_TRY(status(cudaMalloc(&ptr, bytes > 0 ? static_cast<size_t>(bytes) : 1)));
         if (bytes > 0) {
-            const int zrc = status(cudaMemset(ptr, 0, static_cast<size_t>(bytes)));
+            const int zrc = settled(cudaMemset(ptr, 0, static_cast<size_t>(bytes)));
             if (zrc != HE_OK) {
                 cudaFree(ptr);
                 return zrc;
@@ -1799,7 +1803,7 @@ struct Cuda {
         if (!h || !h->storage || byte_len != h->storage->byte_size) return HE_INVALID;
         if (byte_len == 0) return HE_OK;
         HE_TRY(status(cudaSetDevice(h->storage->device)));
-        return status(cudaMemcpy(h->storage->ptr, data, byte_len, cudaMemcpyHostToDevice));
+        return settled(cudaMemcpy(h->storage->ptr, data, byte_len, cudaMemcpyHostToDevice));
     }
 
     static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
@@ -1826,9 +1830,9 @@ struct Cuda {
         const auto *sp = static_cast<const uint8_t *>(sh->storage->ptr) + src_off;
         if (dh->storage->device == sh->storage->device) {
             HE_TRY(status(cudaSetDevice(dh->storage->device)));
-            return status(cudaMemcpy(dp, sp, byte_len, cudaMemcpyDeviceToDevice));
+            return settled(cudaMemcpy(dp, sp, byte_len, cudaMemcpyDeviceToDevice));
         }
-        return status(cudaMemcpyPeer(dp, dh->storage->device, sp, sh->storage->device, byte_len));
+        return settled(cudaMemcpyPeer(dp, dh->storage->device, sp, sh->storage->device, byte_len));
     }
 
     static void *buf_raw_ptr(void *buf) {

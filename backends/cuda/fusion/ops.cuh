@@ -108,7 +108,7 @@ inline bool try_fuse_mse_fwd_bwd(ScheduleState &st, uint64_t &i) {
     const uint64_t seed_slot = st.eff_a[idx[3]], inv_n_slot = st.eff_b[idx[3]];
     if (st.slots[y_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32 ||
         st.slots[seed_slot].dtype != HE_DTYPE_F32 || st.slots[inv_n_slot].dtype != HE_DTYPE_F32 ||
-        st.slots[idx[2]].dtype != HE_DTYPE_F32 || st.slots[idx[6]].dtype != HE_DTYPE_F32) {
+        !st.step_holds(i, idx[6], HE_DTYPE_F32)) {
         return false;
     }
     const float *py = st.slots[y_slot].data;

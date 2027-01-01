@@ -19,7 +19,7 @@ implementing **C ABI v4** (`HEME_ABI == 4`):
   capture/replay, and cached multi-node RCCL collectives.
 - **Vulkan 1.1+ compute** (`build/libheme_vulkan.so`): embedded SPIR-V
   compute shaders, full ABI v4 parity, 64-bit lo/hi addressing, register-blocked
-  `64×64` GEMM, cooperative matrix / FP16 / FP64 / FlashAttention backward
+  `64×64` GEMM, cooperative matrix / FP16 / FP64
   extensions, kernel fusion, dead-slot elision, reusable `VkCommandBuffer`
   replay caching, and local/multi-rank collectives across NVIDIA, AMD, Intel,
   and software Vulkan devices.
@@ -63,7 +63,7 @@ representation (`DType`):
 
 cuBLASLt supports zero-copy transpose flags (`TransA`/`TransB`), batched
 `AᵀB + sum` contractions, `matmul + transpose` fusion, native FP16/BF16/FP8
-storage, and hardware `BIAS` / `RELU_BIAS` / `GELU_BIAS` epilogues. Contiguous
+storage, and hardware `BIAS` / `GELU_BIAS` epilogues. Contiguous
 batches use strided batched GEMM, and shared right-hand weights stack rows into
 one product.
 

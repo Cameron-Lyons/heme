@@ -764,7 +764,7 @@ inline void dequant_block_to_f32(uint32_t dtype, const uint8_t *src, uint64_t co
 }
 
 // --- Async ordered worker streams & cross-stream events ---
-using CpuEvent = heme::WorkerEvent;
+using CpuEvent = std::shared_ptr<heme::WorkerEvent>; // queued work keeps a destroyed event alive
 using CpuStream = heme::WorkerStream;
 
 // --- Persistent device buffers, DLPack v1.0, pinned host memory, and POSIX shm IPC ---
@@ -848,6 +848,11 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
     uint32_t math_mode = HE_MATH_PEDANTIC_F32;
     float staged_objective_val = 0.0f;
     std::vector<CustomOpEntry> custom_ops;
+    std::mutex async_mu;
+    std::condition_variable async_cv;
+    size_t async_tasks = 0; // this session's tasks, on any stream
+    int lost_error = HE_OK; // of earlier work, and no call has returned it yet
+    std::mutex run_mu;      // schedules of one session share its slots, so they run one at a time
 
     static int device_count(int32_t *out) {
         if (!out) return HE_INVALID;
@@ -881,9 +886,23 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
     }
 
     void set_pool_active(bool) {}
-    void invalidate_caches() {}
+    void invalidate_caches() { lost_error = sync(); }
     int activate() { return HE_OK; }
-    int sync() { return HE_OK; }
+    int sync() {
+        std::unique_lock<std::mutex> lk(async_mu);
+        async_cv.wait(lk, [&] { return async_tasks == 0; });
+        return std::exchange(lost_error, HE_OK);
+    }
+
+    void enqueue(void *stream, std::function<int()> task) {
+        { std::lock_guard<std::mutex> lk(async_mu); ++async_tasks; }
+        static_cast<CpuStream *>(stream)->enqueue([this, task = std::move(task)]() {
+            const int rc = task();
+            std::lock_guard<std::mutex> lk(async_mu);
+            if (--async_tasks == 0) async_cv.notify_all();
+            return rc;
+        });
+    }
 
     int allocate(float **p, size_t n) {
         void *mem = aligned_alloc_bytes(n * sizeof(float));
@@ -945,6 +964,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
     }
 
     int execute_forward(const heme::Slot *slots, uint64_t count, uint8_t) {
+        std::lock_guard<std::mutex> lk(run_mu);
         return execute_slots(slots, count);
     }
 
@@ -967,6 +987,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
 
     int execute_train(const heme::Slot *slots, uint64_t size,
                       const heme::Update *updates, size_t changes, uint64_t objective) {
+        std::lock_guard<std::mutex> lk(run_mu);
         HE_TRY(execute_slots(slots, size));
         HE_TRY(begin_validation());
         for (size_t i = 0; i < changes; ++i) {
@@ -1011,6 +1032,8 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
     }
 
     int stream_destroy(void *stream) {
+        // The bindings ignore this result, so a later call returns the error.
+        if (const int rc = stream_sync(stream)) lost_error = rc;
         delete static_cast<CpuStream *>(stream);
         return HE_OK;
     }
@@ -1021,7 +1044,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
     }
 
     int event_create(void **event_out) {
-        auto *ev = new (std::nothrow) CpuEvent();
+        auto *ev = new (std::nothrow) CpuEvent(std::make_shared<heme::WorkerEvent>());
         if (!ev) return HE_ALLOC;
         *event_out = ev;
         return HE_OK;
@@ -1033,8 +1056,8 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
     }
 
     int event_record(void *event, void *stream) {
-        auto *ev = static_cast<CpuEvent *>(event);
-        if (!ev) return HE_INVALID;
+        if (!event) return HE_INVALID;
+        const CpuEvent ev = *static_cast<CpuEvent *>(event);
         uint64_t ticket = 0;
         ev->prepare_record(ticket);
         if (!stream) {
@@ -1049,8 +1072,8 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
     }
 
     int event_wait(void *stream, void *event) {
-        auto *ev = static_cast<CpuEvent *>(event);
-        if (!ev) return HE_INVALID;
+        if (!event) return HE_INVALID;
+        const CpuEvent ev = *static_cast<CpuEvent *>(event);
         const uint64_t ticket = ev->latest_target();
         if (ticket == 0) return HE_OK;
         if (!stream) {
@@ -1067,7 +1090,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
     int execute_forward_async(const heme::Slot *slots, uint64_t count, uint8_t phase, void *stream) {
         if (!stream) return execute_forward(slots, count, phase);
         std::vector<heme::Slot> snap(slots, slots + count);
-        static_cast<CpuStream *>(stream)->enqueue([this, snap = std::move(snap), count, phase]() {
+        enqueue(stream, [this, snap = std::move(snap), count, phase]() {
             return execute_forward(snap.data(), count, phase);
         });
         return HE_OK;
@@ -1080,21 +1103,20 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
             HE_TRY(execute_train(slots, size, updates, changes, objective));
             return finish_validation(loss_out);
         }
-        auto *cs = static_cast<CpuStream *>(stream);
         std::vector<heme::Slot> snap_s(slots, slots + size);
         std::vector<heme::Update> snap_u(updates, updates + changes);
-        cs->enqueue([this, snap_s = std::move(snap_s), snap_u = std::move(snap_u),
-                     size, changes, objective, loss_out]() {
+        enqueue(stream, [this, snap_s = std::move(snap_s), snap_u = std::move(snap_u),
+                         size, changes, objective, loss_out]() {
             HE_TRY(execute_train(snap_s.data(), size, snap_u.data(), changes, objective));
             return finish_validation(loss_out);
         });
-        return cs->sync();
+        return stream_sync(stream);
     }
 
     int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *stream) {
         if (!stream) return write_bytes(dst, src, bytes);
         std::vector<uint8_t> copy(src, src + bytes);
-        static_cast<CpuStream *>(stream)->enqueue([dst, copy = std::move(copy)]() {
+        enqueue(stream, [dst, copy = std::move(copy)]() {
             if (!copy.empty()) std::memcpy(dst, copy.data(), copy.size());
             return HE_OK;
         });
@@ -1103,7 +1125,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
 
     int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *stream) {
         if (!stream) return read_bytes(src, dst, bytes);
-        static_cast<CpuStream *>(stream)->enqueue([src, dst, bytes]() {
+        enqueue(stream, [src, dst, bytes]() {
             if (bytes > 0) std::memcpy(dst, src, bytes);
             return HE_OK;
         });
@@ -1701,7 +1723,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
                     const float sc = simd_dot_f32(qp, kp, Dh) * scale;
                     const float m_new = std::max(m_i, sc);
                     const float alpha = (m_i == -std::numeric_limits<float>::infinity()) ? 0.0f : std::exp(m_i - m_new);
-                    const float p = std::exp(sc - m_new);
+                    const float p = (sc == -std::numeric_limits<float>::infinity()) ? 0.0f : std::exp(sc - m_new);
                     if (alpha != 1.0f) {
                         for (uint64_t d = 0; d < Dh; ++d) acc[static_cast<size_t>(d)] *= alpha;
                     }
@@ -1714,7 +1736,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
                     }
                     simd_axpy_f32(p, vp, acc.data(), Dh);
                 }
-                const float inv_l = l_i > 0.0f ? (1.0f / l_i) : 0.0f;
+                const float inv_l = 1.0f / l_i;
                 for (uint64_t d = 0; d < Dh; ++d) {
                     heme::store_f32_as_scalar(dst.raw(), dst.dtype, q_base + d, acc[static_cast<size_t>(d)] * inv_l);
                 }
@@ -1799,7 +1821,7 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
                         const float sc = simd_dot_f32(qp, kp, Dh) * scale;
                         const float m_new = std::max(m_i, sc);
                         const float alpha = (m_i == -std::numeric_limits<float>::infinity()) ? 0.0f : std::exp(m_i - m_new);
-                        float p = std::exp(sc - m_new);
+                        float p = (sc == -std::numeric_limits<float>::infinity()) ? 0.0f : std::exp(sc - m_new);
                         if (alpha != 1.0f) {
                             for (uint64_t d = 0; d < Dh; ++d) acc[static_cast<size_t>(d)] *= alpha;
                         }
@@ -1808,8 +1830,8 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
                         if (dropout_p > 0.0f) {
                             const float u = heme::philox_uniform(dropout_seed, seq * Hq + h, qr * Tk + kr);
                             p = (u < dropout_p) ? 0.0f : (p * drop_scale);
-                            if (p == 0.0f) continue;
                         }
+                        if (p == 0.0f) continue;
                         const uint64_t v_base = kv_plane + ((sp.ks + kr) * Hkv + h_kv) * Dh;
                         const float *vp = fast_f32 ? (skv.data + v_base) : kv_buf.data();
                         if (!fast_f32) {
@@ -1817,7 +1839,8 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
                         }
                         simd_axpy_f32(p, vp, acc.data(), Dh);
                     }
-                    const float inv_l = l_i > 0.0f ? (1.0f / l_i) : 0.0f;
+                    if (std::isinf(m_i)) continue;
+                    const float inv_l = 1.0f / l_i;
                     for (uint64_t d = 0; d < Dh; ++d) {
                         heme::store_f32_as_scalar(dst.raw(), dst.dtype, q_base + d, acc[static_cast<size_t>(d)] * inv_l);
                     }

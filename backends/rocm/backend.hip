@@ -57,6 +57,12 @@ inline int hip_status(hipError_t err) {
     return HE_DEVICE;
 }
 
+// Also waits for the default stream. A hipMemcpy from the host or between devices may return before it is done, and the
+// streams of sessions do not wait for it.
+inline int hip_settled(hipError_t err) {
+    return hip_status(err == hipSuccess ? hipStreamSynchronize(nullptr) : err);
+}
+
 __host__ __device__ inline bool aligned16(const void *p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
@@ -1624,10 +1630,10 @@ __global__ void round_f32_kernel(uint64_t count, const float * __restrict__ src,
 
 __global__ void cast_scalar_kernel(uint32_t src_dtype, uint32_t dst_dtype, uint64_t count,
                                    const void * __restrict__ src, void * __restrict__ dst) {
+    const uint32_t via = value_dtype(src_dtype, dst_dtype);
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        const float v = load_scalar_as_f32(src, src_dtype, i);
-        store_f32_as_scalar(dst, dst_dtype, i, v);
+        copy_scalar(via, dst, dst_dtype, i, src, src_dtype, i);
     }
 }
 
@@ -2399,7 +2405,7 @@ __global__ void paged_attn_kernel(
                         const float al = (m_w == -INFINITY || m_new == -INFINITY)
                                              ? 0.0f
                                              : expf(m_w - m_new);
-                        const float pv = expf(score - m_new);
+                        const float pv = score == -INFINITY ? 0.0f : expf(score - m_new);
                         l_w = l_w * al + pv;
                         m_w = m_new;
 #pragma unroll
@@ -2469,7 +2475,7 @@ __global__ void paged_attn_kernel(
                         const float al = (m_w == -INFINITY || m_new == -INFINITY)
                                              ? 0.0f
                                              : expf(m_w - m_new);
-                        const float pv = expf(score - m_new);
+                        const float pv = score == -INFINITY ? 0.0f : expf(score - m_new);
                         l_w = l_w * al + pv;
                         m_w = m_new;
                         for (uint32_t c = 0; c < 8u; ++c) {
@@ -2495,22 +2501,16 @@ __global__ void paged_attn_kernel(
             if (tid < p.Dh) {
                 float m_all = -INFINITY;
 #pragma unroll
-                for (uint32_t w = 0; w < Groups; ++w) {
-                    if (sGroupL[w] > 0.0f) m_all = fmaxf(m_all, sGroupM[w]);
-                }
+                for (uint32_t w = 0; w < Groups; ++w) m_all = fmaxf(m_all, sGroupM[w]);
                 float l_all = 0.0f;
                 float o_all = 0.0f;
-                if (m_all != -INFINITY) {
 #pragma unroll
-                    for (uint32_t w = 0; w < Groups; ++w) {
-                        if (sGroupL[w] > 0.0f) {
-                            const float scale_w = expf(sGroupM[w] - m_all);
-                            l_all += sGroupL[w] * scale_w;
-                            o_all = fmaf(sGroupO[w][tid], scale_w, o_all);
-                        }
-                    }
+                for (uint32_t w = 0; w < Groups; ++w) { // NaN if every score is -inf
+                    const float scale_w = expf(sGroupM[w] - m_all);
+                    l_all += sGroupL[w] * scale_w;
+                    o_all = fmaf(sGroupO[w][tid], scale_w, o_all);
                 }
-                const float out_v = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+                const float out_v = ctx_len == 0u ? 0.0f : (o_all / l_all);
                 store_f32_as_scalar(O, p.out_dtype, q_base + tid, out_v);
             }
             __syncthreads();
@@ -2677,12 +2677,14 @@ __global__ void implicit_gemm_conv2d_kernel(
 }
 
 // Tiled FlashAttention forward (Dh=32/64/128/256, zero-barrier shuffle softmax, float4 Q/K/V/O, <= 16 KB LDS).
+// M_L gets each row's maximum score m and 1 / sum(exp(score - m)). The backward kernels compute the same scores again,
+// with the same operations in the same order, because a large score may not differ from m in its last bit.
 template <unsigned Dh, bool Interleaved>
 __global__ void flash_attn_fwd_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V,
     const float * __restrict__ scale_ptr, const float * __restrict__ mask, uint32_t mask_rows,
-    float * __restrict__ O, float * __restrict__ LSE,
+    float * __restrict__ O, float * __restrict__ M_L,
     int32_t window_size, bool causal) {
     constexpr uint32_t R = (Dh == 256u) ? 1u : ((Dh == 128u) ? 2u : 4u);
     constexpr uint32_t Groups = 4u;
@@ -2865,7 +2867,7 @@ __global__ void flash_attn_fwd_kernel(
                             if (allowed) {
                                 const float mv =
                                     mask ? mask[uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col] : 0.0f;
-                                sv = (mv != -INFINITY) ? (s[r] + mv) : -INFINITY;
+                                sv = s[r] + mv;
                             }
                         }
                         const float tmax = d_row32_reduce_max_f32(sv);
@@ -2945,14 +2947,15 @@ __global__ void flash_attn_fwd_kernel(
 #pragma unroll
                     for (uint32_t r = 0; r < R; ++r) {
                         const uint32_t lr = ty * R + r;
-                        const float inv_l = (l_i[r] == 0.0f) ? 0.0f : (1.0f / l_i[r]);
+                        const float inv_l = 1.0f / l_i[r];
 #pragma unroll
                         for (uint32_t c = 0; c < Dh / 32u; ++c) {
                             sQ[lr][tx + c * 32u] = acc[r][c] * inv_l;
                         }
                         const uint32_t qr = q_base + lr;
-                        if (LSE && qr < Tq && tx == 0u) {
-                            LSE[bh_tq + qr] = (l_i[r] == 0.0f) ? -INFINITY : (m_i[r] + logf(l_i[r]));
+                        if (M_L && qr < Tq && tx == 0u) {
+                            M_L[2ULL * (bh_tq + qr)] = m_i[r];
+                            M_L[2ULL * (bh_tq + qr) + 1ULL] = inv_l;
                         }
                     }
                     __syncthreads();
@@ -2971,11 +2974,12 @@ __global__ void flash_attn_fwd_kernel(
                     for (uint32_t r = 0; r < R; ++r) {
                         const uint32_t qr = q_base + ty * R + r;
                         if (qr < Tq) {
-                            const float inv_l = (l_i[r] == 0.0f) ? 0.0f : (1.0f / l_i[r]);
+                            const float inv_l = 1.0f / l_i[r];
                             float *po = O + q_head_base + uint64_t(qr) * q_row_stride;
                             for (uint32_t c = 0; c < Dh / 32u; ++c) po[tx + c * 32u] = acc[r][c] * inv_l;
-                            if (LSE && tx == 0u) {
-                                LSE[bh_tq + qr] = (l_i[r] == 0.0f) ? -INFINITY : (m_i[r] + logf(l_i[r]));
+                            if (M_L && tx == 0u) {
+                                M_L[2ULL * (bh_tq + qr)] = m_i[r];
+                                M_L[2ULL * (bh_tq + qr) + 1ULL] = inv_l;
                             }
                         }
                     }
@@ -2986,15 +2990,15 @@ __global__ void flash_attn_fwd_kernel(
     }
 }
 
-// Tiled FlashAttention backward Pass 1 (dQ + D_i + optional LSE recomputation; shuffle reductions + float4).
+// Tiled FlashAttention backward Pass 1 (dQ + D_i; shuffle reductions + float4).
 template <unsigned Dh, bool Interleaved>
 __global__ void flash_attn_bwd_dq_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V,
     const float * __restrict__ O, const float * __restrict__ dO,
     const float * __restrict__ scale_ptr, const float * __restrict__ mask, uint32_t mask_rows,
-    const float * __restrict__ lse_in,
-    float * __restrict__ dQ, float * __restrict__ lse_out, float * __restrict__ D_out) {
+    const float * __restrict__ M_L,
+    float * __restrict__ dQ, float * __restrict__ D_out) {
     constexpr uint32_t R = (Dh == 256u) ? 1u : ((Dh == 128u) ? 2u : 4u);
     constexpr uint32_t Groups = 4u;
     constexpr uint32_t Br = R * Groups;
@@ -3039,8 +3043,7 @@ __global__ void flash_attn_bwd_dq_kernel(
             const uint32_t bh_tq = (b * Hq + h) * Tq;
 
             for (uint32_t q_base = blockIdx.x * Br; q_base < Tq; q_base += gridDim.x * Br) {
-                float D_i[R];
-                float lse_i[R];
+                float D_i[R], m_i[R], inv_l[R];
                 for (uint32_t r = 0; r < R; ++r) {
                     const uint32_t lr = ty * R + r;
                     const uint32_t qr = q_base + lr;
@@ -3082,94 +3085,12 @@ __global__ void flash_attn_bwd_dq_kernel(
                     }
                     D_i[r] = d_row32_reduce_sum_f32(dot);
                     if (qr < Tq) {
-                        if (D_out && tx == 0u) D_out[bh_tq + qr] = D_i[r];
-                        lse_i[r] = lse_in ? lse_in[bh_tq + qr] : -INFINITY;
-                    } else {
-                        lse_i[r] = -INFINITY;
+                        if (tx == 0u) D_out[bh_tq + qr] = D_i[r];
+                        m_i[r] = M_L[2ULL * (bh_tq + qr)];
+                        inv_l[r] = M_L[2ULL * (bh_tq + qr) + 1ULL];
                     }
                 }
                 __syncthreads();
-
-                if (!lse_in) {
-                    float m_i[R], l_i[R];
-#pragma unroll
-                    for (uint32_t r = 0; r < R; ++r) {
-                        m_i[r] = -INFINITY;
-                        l_i[r] = 0.0f;
-                    }
-                    for (uint32_t k0 = 0; k0 < Tk; k0 += Bc) {
-                        const uint32_t k_col = k0 + tx;
-                        float s[R];
-#pragma unroll
-                        for (uint32_t r = 0; r < R; ++r) s[r] = 0.0f;
-                        for (uint32_t dc = 0; dc < Dchunks; ++dc) {
-                            const uint32_t d_off = dc * Dtile;
-                            if (k_vec4) {
-                                for (uint32_t idx = tid; idx < Bc * Dtile4; idx += 128u) {
-                                    const uint32_t kr = idx / Dtile4;
-                                    const uint32_t qd = idx & (Dtile4 - 1u);
-                                    const uint32_t k_idx = k0 + kr;
-                                    float4 kv{0.0f, 0.0f, 0.0f, 0.0f};
-                                    if (k_idx < Tk) {
-                                        kv = reinterpret_cast<const float4 *>(
-                                            K + kv_base + uint64_t(k_idx) * kv_row_stride + d_off)[qd];
-                                    }
-                                    const uint32_t d = qd << 2;
-                                    sKV[(d + 0u) * KStride + kr] = kv.x;
-                                    sKV[(d + 1u) * KStride + kr] = kv.y;
-                                    sKV[(d + 2u) * KStride + kr] = kv.z;
-                                    sKV[(d + 3u) * KStride + kr] = kv.w;
-                                }
-                            } else {
-                                for (uint32_t kr = ty; kr < Bc; kr += Groups) {
-                                    const uint32_t k_idx = k0 + kr;
-                                    if (k_idx < Tk) {
-                                        const float *pk = K + kv_base + uint64_t(k_idx) * kv_row_stride + d_off;
-                                        for (uint32_t d = tx; d < Dtile; d += 32u) sKV[d * KStride + kr] = pk[d];
-                                    } else {
-                                        for (uint32_t d = tx; d < Dtile; d += 32u) sKV[d * KStride + kr] = 0.0f;
-                                    }
-                                }
-                            }
-                            __syncthreads();
-                            if (k_col < Tk) {
-#pragma unroll 4
-                                for (uint32_t d = 0; d < Dtile; ++d) {
-                                    const float kv = sKV[d * KStride + tx];
-#pragma unroll
-                                    for (uint32_t r = 0; r < R; ++r) {
-                                        s[r] = fmaf(sQ[ty * R + r][d_off + d], kv, s[r]);
-                                    }
-                                }
-                            }
-                            __syncthreads();
-                        }
-#pragma unroll
-                        for (uint32_t r = 0; r < R; ++r) {
-                            const uint32_t qr = q_base + ty * R + r;
-                            float sv = -INFINITY;
-                            if (qr < Tq && k_col < Tk) {
-                                const float mv =
-                                    mask ? mask[uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col] : 0.0f;
-                                sv = (mv != -INFINITY) ? (s[r] + mv) : -INFINITY;
-                            }
-                            const float tmax = d_row32_reduce_max_f32(sv);
-                            const float m_new = fmaxf(m_i[r], tmax);
-                            const float al = (m_i[r] == -INFINITY || m_new == -INFINITY)
-                                                 ? 0.0f
-                                                 : expf(m_i[r] - m_new);
-                            const float pv = (sv == -INFINITY) ? 0.0f : expf(sv - m_new);
-                            const float lsum = d_row32_reduce_sum_f32(pv);
-                            l_i[r] = l_i[r] * al + lsum;
-                            m_i[r] = m_new;
-                        }
-                    }
-                    for (uint32_t r = 0; r < R; ++r) {
-                        const uint32_t qr = q_base + ty * R + r;
-                        lse_i[r] = (l_i[r] == 0.0f) ? -INFINITY : (m_i[r] + logf(l_i[r]));
-                        if (lse_out && qr < Tq && tx == 0u) lse_out[bh_tq + qr] = lse_i[r];
-                    }
-                }
 
                 float acc_dq[R][Dh / 32u];
 #pragma unroll
@@ -3188,7 +3109,8 @@ __global__ void flash_attn_bwd_dq_kernel(
                                 const uint32_t qr = q_base + ty * R + r;
                                 if (qr < Tq) {
                                     const uint32_t mr = (bh_tq + qr) % mask_rows;
-                                    if (mask[uint64_t(mr) * Tk + k_col] != -INFINITY) any_w = 1;
+                                    // A row that is NaN is NaN for every key.
+                                    if (mask[uint64_t(mr) * Tk + k_col] != -INFINITY || !isfinite(inv_l[r] * D_i[r])) any_w = 1;
                                 }
                             }
                         }
@@ -3295,13 +3217,11 @@ __global__ void flash_attn_bwd_dq_kernel(
                         const uint32_t lr = ty * R + r;
                         const uint32_t qr = q_base + lr;
                         float dsv = 0.0f;
-                        if (qr < Tq && k_col < Tk && lse_i[r] != -INFINITY) {
+                        if (qr < Tq && k_col < Tk) {
                             const float mv =
                                 mask ? mask[uint64_t((bh_tq + qr) % mask_rows) * Tk + k_col] : 0.0f;
-                            if (mv != -INFINITY) {
-                                const float pv = expf((s[r] + mv) - lse_i[r]);
-                                dsv = pv * (dp[r] - D_i[r]) * scale;
-                            }
+                            const float pv = expf((s[r] + mv) - m_i[r]) * inv_l[r];
+                            dsv = pv * (dp[r] - D_i[r]) * scale;
                         }
                         sDS[lr][tx] = dsv;
                     }
@@ -3399,7 +3319,7 @@ template <unsigned Dh, bool Interleaved>
 __global__ void flash_attn_bwd_dkv_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V,
-    const float * __restrict__ dO, const float * __restrict__ lse, const float * __restrict__ D,
+    const float * __restrict__ dO, const float * __restrict__ M_L, const float * __restrict__ D,
     const float * __restrict__ scale_ptr, const float * __restrict__ mask, uint32_t mask_rows,
     float * __restrict__ dK, float * __restrict__ dV) {
     constexpr uint32_t Kc = (Dh == 256u) ? 1u : ((Dh == 128u) ? 2u : 4u);
@@ -3420,8 +3340,6 @@ __global__ void flash_attn_bwd_dkv_kernel(
     __shared__ float sBuf[QTileFloats];
     __shared__ float sP[Bc][QStride];
     __shared__ float sDS[Bc][QStride];
-    __shared__ float sLse[Br];
-    __shared__ float sD[Br];
 
     const uint32_t tx = threadIdx.x;
     const uint32_t ty = threadIdx.y;
@@ -3501,15 +3419,21 @@ __global__ void flash_attn_bwd_dkv_kernel(
                     const uint32_t bh_tq = (b * Hq + h) * Tq;
 
                     for (uint32_t q0 = 0; q0 < Tq; q0 += Br) {
+                        const uint32_t q_col = q0 + tx;
+                        float m_q = 0.0f, inv_l = 0.0f, d_q = 0.0f;
+                        if (q_col < Tq) {
+                            m_q = M_L[2ULL * (bh_tq + q_col)];
+                            inv_l = M_L[2ULL * (bh_tq + q_col) + 1ULL];
+                            d_q = D[bh_tq + q_col];
+                        }
                         if (mask) {
-                            const uint32_t q_col = q0 + tx;
                             int any_w = 0;
                             if (q_col < Tq) {
                                 const uint32_t mr = (bh_tq + q_col) % mask_rows;
 #pragma unroll
                                 for (uint32_t r = 0; r < Kc; ++r) {
                                     const uint32_t kr = k_base + ty * Kc + r;
-                                    if (kr < Tk && mask[uint64_t(mr) * Tk + kr] != -INFINITY) {
+                                    if (kr < Tk && (mask[uint64_t(mr) * Tk + kr] != -INFINITY || !isfinite(inv_l * d_q))) {
                                         any_w = 1;
                                     }
                                 }
@@ -3517,13 +3441,6 @@ __global__ void flash_attn_bwd_dkv_kernel(
                             if (__syncthreads_or(any_w) == 0) continue;
                         }
 
-                        if (ty == 0u) {
-                            const uint32_t q_col = q0 + tx;
-                            sLse[tx] = q_col < Tq ? lse[bh_tq + q_col] : -INFINITY;
-                            sD[tx] = q_col < Tq ? D[bh_tq + q_col] : 0.0f;
-                        }
-
-                        const uint32_t q_col = q0 + tx;
                         float s[Kc];
                         float dp[Kc];
 #pragma unroll
@@ -3545,10 +3462,10 @@ __global__ void flash_attn_bwd_dkv_kernel(
                                             Q + q_head_base + uint64_t(q_idx) * q_row_stride + d_off)[qd];
                                     }
                                     const uint32_t d = qd << 2;
-                                    sBuf[(d + 0u) * QStride + qr] = qv.x;
-                                    sBuf[(d + 1u) * QStride + qr] = qv.y;
-                                    sBuf[(d + 2u) * QStride + qr] = qv.z;
-                                    sBuf[(d + 3u) * QStride + qr] = qv.w;
+                                    sBuf[(d + 0u) * QStride + qr] = qv.x * scale;
+                                    sBuf[(d + 1u) * QStride + qr] = qv.y * scale;
+                                    sBuf[(d + 2u) * QStride + qr] = qv.z * scale;
+                                    sBuf[(d + 3u) * QStride + qr] = qv.w * scale;
                                 }
                             } else {
                                 for (uint32_t qr = ty; qr < Br; qr += Groups) {
@@ -3556,7 +3473,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
                                     if (q_idx < Tq) {
                                         const float *pq = Q + q_head_base + uint64_t(q_idx) * q_row_stride + d_off;
                                         for (uint32_t d = tx; d < Dtile; d += 32u) {
-                                            sBuf[d * QStride + qr] = pq[d];
+                                            sBuf[d * QStride + qr] = pq[d] * scale;
                                         }
                                     } else {
                                         for (uint32_t d = tx; d < Dtile; d += 32u) {
@@ -3626,21 +3543,17 @@ __global__ void flash_attn_bwd_dkv_kernel(
                             __syncthreads();
                         }
 
-                        const float lse_q = sLse[tx];
-                        const float d_q = sD[tx];
 #pragma unroll
                         for (uint32_t r = 0; r < Kc; ++r) {
                             const uint32_t lr = ty * Kc + r;
                             const uint32_t kr = k_base + lr;
                             float pv = 0.0f;
                             float dsv = 0.0f;
-                            if (kr < Tk && q_col < Tq && lse_q != -INFINITY) {
+                            if (kr < Tk && q_col < Tq) {
                                 const float mv =
                                     mask ? mask[uint64_t((bh_tq + q_col) % mask_rows) * Tk + kr] : 0.0f;
-                                if (mv != -INFINITY) {
-                                    pv = expf((s[r] * scale + mv) - lse_q);
-                                    dsv = pv * (dp[r] - d_q) * scale;
-                                }
+                                pv = expf((s[r] + mv) - m_q) * inv_l;
+                                dsv = pv * (dp[r] - d_q) * scale;
                             }
                             sP[lr][tx] = pv;
                             sDS[lr][tx] = dsv;
@@ -5459,7 +5372,7 @@ inline int launch_flash_attn_fwd_typed(
     uint32_t Dh, bool interleaved, uint32_t q_dtype, uint32_t mask_dtype,
     const void *Q, const void *K, const void *V,
     const float *scale_ptr, const void *mask, uint32_t mask_rows,
-    void *O, float *LSE = nullptr, int32_t window_size = 0, bool causal = false) {
+    void *O, float *M_L = nullptr, int32_t window_size = 0, bool causal = false) {
     const dim3 block(64u);
     const dim3 grid(grid_size((Tq + 15u) / 16u), grid_size(Hq), grid_size(B));
     auto run = [&](auto dh_tag) {
@@ -5467,11 +5380,11 @@ inline int launch_flash_attn_fwd_typed(
         if (interleaved) {
             flash_attn_fwd_mcore_kernel<D, true><<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, scale_ptr, mask, mask_rows,
-                O, LSE, window_size, causal);
+                O, M_L, window_size, causal);
         } else {
             flash_attn_fwd_mcore_kernel<D, false><<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, scale_ptr, mask, mask_rows,
-                O, LSE, window_size, causal);
+                O, M_L, window_size, causal);
         }
     };
     if (Dh == 32u) run(std::integral_constant<unsigned, 32u>{});
@@ -5486,7 +5399,7 @@ inline int launch_flash_attn_fwd(
     hipStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     uint32_t Dh, bool interleaved, const float *Q, const float *K, const float *V,
     const float *scale_ptr, const float *mask, uint32_t mask_rows,
-    float *O, float *LSE = nullptr, int32_t window_size = 0, bool causal = false) {
+    float *O, float *M_L = nullptr, int32_t window_size = 0, bool causal = false) {
     const dim3 block(32u, 4u);
     const uint32_t br = (Dh == 256u) ? 4u : ((Dh == 128u) ? 8u : 16u);
     const dim3 grid(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
@@ -5494,10 +5407,10 @@ inline int launch_flash_attn_fwd(
         constexpr unsigned D = decltype(dh_tag)::value;
         if (interleaved) {
             flash_attn_fwd_kernel<D, true><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, M_L, window_size, causal);
         } else {
             flash_attn_fwd_kernel<D, false><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE, window_size, causal);
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, M_L, window_size, causal);
         }
     };
     if (Dh == 32u) run(std::integral_constant<unsigned, 32u>{});
@@ -5513,27 +5426,26 @@ inline int launch_flash_attn_bwd_typed(
     uint32_t Dh, bool interleaved, uint32_t q_dtype, uint32_t mask_dtype,
     const void *Q, const void *K, const void *V, const void *O, const void *dO,
     const float *scale_ptr, const void *mask, uint32_t mask_rows,
-    const float *lse_in, float *lse_scratch, float *D_scratch,
+    const float *M_L, float *D_scratch,
     void *dQ, void *dK, void *dV) {
     const dim3 block(64u);
     const dim3 grid_dq(grid_size((Tq + 15u) / 16u), grid_size(Hq), grid_size(B));
     const dim3 grid_dkv(grid_size((Tk + 15u) / 16u), grid_size(Hkv), grid_size(B));
-    const float *lse_for_dkv = lse_in ? lse_in : lse_scratch;
     auto run_pair = [&](auto dh_tag) {
         constexpr unsigned D = decltype(dh_tag)::value;
         if (interleaved) {
             flash_attn_bwd_dq_mcore_kernel<D, true><<<grid_dq, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, O, dO,
-                scale_ptr, mask, mask_rows, lse_in, dQ, lse_scratch, D_scratch);
+                scale_ptr, mask, mask_rows, M_L, dQ, D_scratch);
             flash_attn_bwd_dkv_mcore_kernel<D, true><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, dO, lse_for_dkv, D_scratch,
+                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, dO, M_L, D_scratch,
                 scale_ptr, mask, mask_rows, dK, dV);
         } else {
             flash_attn_bwd_dq_mcore_kernel<D, false><<<grid_dq, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, O, dO,
-                scale_ptr, mask, mask_rows, lse_in, dQ, lse_scratch, D_scratch);
+                scale_ptr, mask, mask_rows, M_L, dQ, D_scratch);
             flash_attn_bwd_dkv_mcore_kernel<D, false><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, dO, lse_for_dkv, D_scratch,
+                B, Hq, Hkv, Tq, Tk, q_dtype, mask_dtype, Q, K, V, dO, M_L, D_scratch,
                 scale_ptr, mask, mask_rows, dK, dV);
         }
     };
@@ -5550,29 +5462,28 @@ inline int launch_flash_attn_bwd(
     uint32_t Dh, bool interleaved,
     const float *Q, const float *K, const float *V, const float *O, const float *dO,
     const float *scale_ptr, const float *mask, uint32_t mask_rows,
-    const float *lse_in, float *lse_scratch, float *D_scratch,
+    const float *M_L, float *D_scratch,
     float *dQ, float *dK, float *dV) {
     const dim3 block(32u, 4u);
     const uint32_t br = (Dh == 256u) ? 4u : ((Dh == 128u) ? 8u : 16u);
     const uint32_t bc = br;
     const dim3 grid_dq(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
     const dim3 grid_dkv(grid_size((Tk + bc - 1u) / bc), grid_size(Hkv), grid_size(B));
-    const float *lse_for_dkv = lse_in ? lse_in : lse_scratch;
     auto run_pair = [&](auto dh_tag) {
         constexpr unsigned D = decltype(dh_tag)::value;
         if (interleaved) {
             flash_attn_bwd_dq_kernel<D, true><<<grid_dq, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch);
+                M_L, dQ, D_scratch);
             flash_attn_bwd_dkv_kernel<D, true><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, M_L, D_scratch,
                 scale_ptr, mask, mask_rows, dK, dV);
         } else {
             flash_attn_bwd_dq_kernel<D, false><<<grid_dq, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch);
+                M_L, dQ, D_scratch);
             flash_attn_bwd_dkv_kernel<D, false><<<grid_dkv, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
+                B, Hq, Hkv, Tq, Tk, Q, K, V, dO, M_L, D_scratch,
                 scale_ptr, mask, mask_rows, dK, dV);
         }
     };
@@ -5981,18 +5892,12 @@ struct RocmScheduleState {
         return true;
     }
 
-    bool slots_all_f32(uint64_t lo, uint64_t hi) const {
-        for (uint64_t k = lo; k <= hi && k < count; ++k) {
-            if (slots[k].dtype != HE_DTYPE_F32) return false;
-        }
-        return true;
-    }
-
     std::vector<uint64_t> eff_a;
     std::vector<uint64_t> eff_b;
     std::vector<uint64_t> eff_c;
     std::vector<uint64_t> last_user;
     std::vector<uint32_t> use_count;
+    std::vector<uint8_t> f32_op; // the op reads and writes only F32
     std::vector<uint8_t> is_update_src;
     std::vector<uint8_t> checked;
     std::vector<uint8_t> elide_transpose;
@@ -6025,6 +5930,7 @@ struct RocmScheduleState {
         flash_match_idx.assign(count, -1);
         flash_bwd_match_idx.assign(count, -1);
         swiglu_match_idx.assign(count, -1);
+        f32_op.assign(count, 0);
         for (uint64_t j = 0; j < count; ++j) {
             eff_a[j] = slots[j].spec.a;
             eff_b[j] = slots[j].spec.b;
@@ -6049,6 +5955,7 @@ struct RocmScheduleState {
             if (training) return j != objective && !is_update_src[j];
             return raw_uses[j] > 0 && j + 1 < count;
         };
+        auto same_dtype = [&](uint64_t x, uint64_t y) { return slots[x].dtype == slots[y].dtype; };
 
         // The pre-passes read some slots later than the graph does. Not with the pool, which may have
         // given their memory away by then.
@@ -6063,12 +5970,12 @@ struct RocmScheduleState {
                 if (has_a(sp) && alias_of[eff_a[j]] < j) eff_a[j] = alias_of[eff_a[j]];
                 if (has_b(sp) && alias_of[eff_b[j]] < j) eff_b[j] = alias_of[eff_b[j]];
                 if (has_c(sp) && alias_of[eff_c[j]] < j) eff_c[j] = alias_of[eff_c[j]];
-                if (sp.op == HE_RELU && sp.rank == 0) {
+                if (sp.op == HE_RELU && sp.rank == 0 && same_dtype(j, eff_a[j])) {
                     relu_of[eff_a[j]] = j;
                 } else if (sp.op == HE_POSITIVE && sp.rank == 0 && relu_of[eff_a[j]] < j) {
                     eff_a[j] = relu_of[eff_a[j]];
                 } else if (sp.op == HE_EXP && sp.rank == 0) {
-                    if (exp_of[eff_a[j]] < j && can_elide_slot(j)) {
+                    if (exp_of[eff_a[j]] < j && same_dtype(j, exp_of[eff_a[j]]) && can_elide_slot(j)) {
                         alias_of[j] = exp_of[eff_a[j]];
                         elide_op[j] = 1;
                         elided_slots[j] = 1;
@@ -6081,7 +5988,8 @@ struct RocmScheduleState {
                         const uint64_t src1 = eff_a[j];
                         uint64_t tb1 = 0, tr1 = 0, tc1 = 0;
                         if (match_transpose_spec(slots[src1].spec, tb1, tr1, tc1) &&
-                            tb1 == tb2 && tr1 == tc2 && tc1 == tr2) {
+                            tb1 == tb2 && tr1 == tc2 && tc1 == tr2 &&
+                            same_dtype(j, src1) && same_dtype(j, eff_a[src1])) {
                             alias_of[j] = eff_a[src1];
                             elide_op[j] = 1;
                             elided_slots[j] = 1;
@@ -6096,20 +6004,24 @@ struct RocmScheduleState {
         for (uint64_t j = 0; j < count; ++j) {
             const auto &sp = slots[j].spec;
             if (sp.op == HE_LEAF || elide_op[j]) continue;
+            f32_op[j] = slots[j].dtype == HE_DTYPE_F32;
             if (has_a(sp)) {
                 const uint64_t a = eff_a[j];
                 if (j > last_user[a]) last_user[a] = j;
                 ++use_count[a];
+                f32_op[j] &= slots[a].dtype == HE_DTYPE_F32;
             }
             if (has_b(sp)) {
                 const uint64_t b = eff_b[j];
                 if (j > last_user[b]) last_user[b] = j;
                 ++use_count[b];
+                f32_op[j] &= slots[b].dtype == HE_DTYPE_F32;
             }
             if (has_c(sp)) {
                 const uint64_t c = eff_c[j];
                 if (j > last_user[c]) last_user[c] = j;
                 ++use_count[c];
+                f32_op[j] &= slots[c].dtype == HE_DTYPE_F32;
             }
         }
 
@@ -6120,7 +6032,7 @@ struct RocmScheduleState {
             if (!can_elide_slot(t) || use_count[t] == 0 || elide_op[t]) continue;
             uint64_t tb = 0, tr = 0, tc = 0;
             if (!match_transpose_spec(slots[t].spec, tb, tr, tc)) continue;
-            if (slots[t].spec.count != tb * tr * tc) continue;
+            if (slots[t].spec.count != tb * tr * tc || !same_dtype(t, eff_a[t])) continue;
 
             bool ok = true;
             for (uint64_t j = t + 1; j <= last_user[t] && ok; ++j) {
@@ -6179,7 +6091,7 @@ struct RocmScheduleState {
             const uint64_t q_slot = raw_a;
             const uint64_t k_slot = eff_a[raw_b];
 
-            const uint64_t n_sc = next_op(i + 1);
+            const uint64_t n_sc = next_op(i + 1, false);
             if (n_sc >= count) continue;
             const auto &sp_sc = slots[n_sc].spec;
             if (sp_sc.op != HE_MUL || sp_sc.rank != 1 || sp_sc.left[0] != 1 ||
@@ -6189,7 +6101,7 @@ struct RocmScheduleState {
             const uint64_t scale_slot = eff_b[n_sc];
             if (!is_external(scale_slot, i) || scale_slot == raw_b) continue;
 
-            uint64_t cur = next_op(n_sc + 1);
+            uint64_t cur = next_op(n_sc + 1, false);
             if (cur >= count) continue;
             bool has_mask = false;
             uint64_t mask_slot = 0, masked_slot = 0, mask_rows = 1;
@@ -6210,7 +6122,7 @@ struct RocmScheduleState {
                 has_mask = true;
                 mask_slot = cur_b;
                 masked_slot = cur;
-                ls_slot = next_op(cur + 1);
+                ls_slot = next_op(cur + 1, false);
             }
             if (ls_slot >= count) continue;
             const auto &sp_ls = slots[ls_slot].spec;
@@ -6218,8 +6130,8 @@ struct RocmScheduleState {
                 sp_ls.inner != 1 || sp_ls.cols != Tk || sp_ls.count != s_sc.count) {
                 continue;
             }
-            const uint64_t exp_slot = next_op(ls_slot + 1);
-            const uint64_t hd_slot = exp_slot < count ? next_op(exp_slot + 1) : count;
+            const uint64_t exp_slot = next_op(ls_slot + 1, false);
+            const uint64_t hd_slot = exp_slot < count ? next_op(exp_slot + 1, false) : count;
             if (hd_slot >= count) continue;
             if (!is_flat_op(slots[exp_slot].spec, HE_EXP, s_sc.count) ||
                 eff_a[exp_slot] != ls_slot) {
@@ -6235,6 +6147,24 @@ struct RocmScheduleState {
             }
             const uint64_t v_slot = eff_b[hd_slot];
             if (!is_external(v_slot, i) || v_slot == raw_b) continue;
+
+            // The kernels compute in F32 and read and write one dtype. The slots they skip must hold
+            // that dtype or F32.
+            const uint32_t fa_dt = slots[q_slot].dtype;
+            auto skips_ok = [&](uint64_t s) {
+                return slots[s].dtype == HE_DTYPE_F32 || slots[s].dtype == fa_dt;
+            };
+            auto all_fa_dt = [&](std::initializer_list<uint64_t> ids) {
+                for (uint64_t s : ids) if (slots[s].dtype != fa_dt) return false;
+                return true;
+            };
+            if ((fa_dt != HE_DTYPE_F32 && fa_dt != HE_DTYPE_F16 && fa_dt != HE_DTYPE_BF16) ||
+                !all_fa_dt({k_slot, v_slot, hd_slot}) ||
+                slots[scale_slot].dtype != HE_DTYPE_F32 || (has_mask && !skips_ok(mask_slot)) ||
+                !skips_ok(i) || !skips_ok(n_sc) || (has_mask && !skips_ok(masked_slot)) ||
+                !skips_ok(ls_slot) || !skips_ok(exp_slot)) {
+                continue;
+            }
 
             if (!training) {
                 uint64_t kv_batches = batches, gqa_group = 1;
@@ -6259,7 +6189,7 @@ struct RocmScheduleState {
                 uint32_t B_dim = 1u, Hq_dim = static_cast<uint32_t>(batches);
                 uint32_t Hkv_dim = static_cast<uint32_t>(kv_batches);
 
-                const uint64_t mg_slot = next_op(hd_slot + 1);
+                const uint64_t mg_slot = next_op(hd_slot + 1, false);
                 if (mg_slot < count) {
                     uint64_t q0, q1, q2, q3, k0, k1, k2, k3, v0, v1, v2, v3, m0, m1, m2, m3;
                     const uint32_t expected_k_uses = elide_gqa ? 1u : 2u;
@@ -6290,7 +6220,8 @@ struct RocmScheduleState {
 
                 if (!dead_after(i, end_slot) || !dead_after(n_sc, end_slot) ||
                     (has_mask && !dead_after(masked_slot, end_slot)) ||
-                    !dead_after(ls_slot, end_slot) || !dead_after(exp_slot, end_slot)) {
+                    !dead_after(ls_slot, end_slot) || !dead_after(exp_slot, end_slot) ||
+                    !all_fa_dt({k_src, v_src, q_in, k_in, v_in, out_slot})) {
                     continue;
                 }
 
@@ -6350,7 +6281,7 @@ struct RocmScheduleState {
                     b[0] = b0;
                     bool seq_ok = true;
                     for (unsigned k = 1; k < 10; ++k) {
-                        b[k] = next_op(b[k - 1] + 1);
+                        b[k] = next_op(b[k - 1] + 1, false);
                         if (b[k] >= count) { seq_ok = false; break; }
                     }
                     if (!seq_ok) continue;
@@ -6422,6 +6353,12 @@ struct RocmScheduleState {
                         !dead_after(b[8], b[9])) {
                         continue;
                     }
+                    // The score gradient b[6] is multiplied as the kernels' dtype.
+                    if (!all_fa_dt({do_slot, b[1], b[6], b[7], b[9]}) || !skips_ok(b[0]) ||
+                        !skips_ok(b[2]) || !skips_ok(b[3]) || !skips_ok(b[4]) ||
+                        !skips_ok(b[5]) || !skips_ok(b[8])) {
+                        continue;
+                    }
 
                     FlashAttnMatch fm;
                     fm.end_slot = hd_slot;
@@ -6472,7 +6409,7 @@ struct RocmScheduleState {
                 continue;
             }
             const auto &sm = slots[m].spec;
-            if (!is_flat_op(sm, HE_MUL, sm.count)) continue;
+            if (!f32_op[m] || !is_flat_op(sm, HE_MUL, sm.count)) continue;
             const uint64_t ma = eff_a[m], mb = eff_b[m];
             if (ma == mb) continue;
 
@@ -6483,7 +6420,7 @@ struct RocmScheduleState {
                     return false;
                 }
                 const auto &sc = slots[cand].spec;
-                if (!is_flat_op(sc, HE_SILU, sm.count)) return false;
+                if (!f32_op[cand] || !is_flat_op(sc, HE_SILU, sm.count)) return false;
                 if (!can_elide_slot(cand) || use_count[cand] != 1u || !dead_after(cand, m)) {
                     return false;
                 }
@@ -6511,11 +6448,11 @@ struct RocmScheduleState {
     }
 
     // The next op of a fused step. The head of a matched SwiGLU or attention step is never part of
-    // another step, because it reads elided slots.
-    uint64_t next_op(uint64_t pos) const {
+    // another step, because it reads elided slots. Most fused kernels know only F32.
+    uint64_t next_op(uint64_t pos, bool only_f32 = true) const {
         pos = next_any_op(pos);
         return pos < count && (swiglu_match_idx[pos] >= 0 || flash_match_idx[pos] >= 0 ||
-                               flash_bwd_match_idx[pos] >= 0) ? count : pos;
+                               flash_bwd_match_idx[pos] >= 0 || (only_f32 && !f32_op[pos])) ? count : pos;
     }
 
     bool is_external(uint64_t slot, uint64_t match_start) const {
@@ -6631,7 +6568,7 @@ inline bool try_fuse_flash_attn_bwd(RocmScheduleState &st, uint64_t &i) {
             st.slots[bm.o_slot].raw(), st.slots[bm.do_slot].raw(),
             st.slots[bm.scale_slot].data,
             bm.has_mask ? st.slots[bm.mask_slot].raw() : nullptr, bm.mask_rows,
-            st.slots[bm.lse_slot].data, nullptr, st.slots[bm.d_scratch_slot].data,
+            st.slots[bm.lse_slot].data, st.slots[bm.d_scratch_slot].data,
             st.slots[bm.dq_slot].raw(), st.slots[bm.dk_slot].raw(), st.slots[bm.dv_slot].raw());
     } else {
         st.error = rocm_dev::launch_flash_attn_bwd(
@@ -6640,7 +6577,7 @@ inline bool try_fuse_flash_attn_bwd(RocmScheduleState &st, uint64_t &i) {
             st.slots[bm.o_slot].data, st.slots[bm.do_slot].data,
             st.slots[bm.scale_slot].data,
             bm.has_mask ? st.slots[bm.mask_slot].data : nullptr, bm.mask_rows,
-            st.slots[bm.lse_slot].data, nullptr, st.slots[bm.d_scratch_slot].data,
+            st.slots[bm.lse_slot].data, st.slots[bm.d_scratch_slot].data,
             st.slots[bm.dq_slot].data, st.slots[bm.dk_slot].data, st.slots[bm.dv_slot].data);
     }
     i = bm.end_slot + 1;
@@ -7064,7 +7001,8 @@ inline bool try_fuse_layernorm_bwd(RocmScheduleState &st, uint64_t &i) {
     const uint64_t orig_mean_slot = st.eff_b[centered_slot];
     const auto &sp_mean = st.slots[orig_mean_slot].spec;
     if (sp_mean.op != HE_MEAN || st.eff_a[orig_mean_slot] != orig_x_slot ||
-        sp_mean.count != rows || sp_mean.cols != cols || sp_mean.inner != 1) {
+        sp_mean.count != rows || sp_mean.cols != cols || sp_mean.inner != 1 ||
+        !st.f32_op[norm_slot] || !st.f32_op[centered_slot] || !st.f32_op[orig_mean_slot]) {
         return false;
     }
     if (!is_flat_op(sp10, HE_MUL, total) ||
@@ -7285,7 +7223,7 @@ inline bool try_fuse_rmsnorm_bwd(RocmScheduleState &st, uint64_t &i) {
     if (sp_norm.op != HE_MUL || sp_norm.rank != 2 ||
         sp_norm.dims[0] != rows || sp_norm.dims[1] != cols ||
         sp_norm.left[0] != cols || sp_norm.left[1] != 1 ||
-        sp_norm.right[0] != 1 || sp_norm.right[1] != 0 ||
+        sp_norm.right[0] != 1 || sp_norm.right[1] != 0 || !st.f32_op[norm_slot] ||
         st.eff_a[norm_slot] != x_slot || st.eff_b[norm_slot] != inv_rms_slot) {
         return false;
     }
@@ -8618,8 +8556,6 @@ inline bool try_fuse_cross_entropy_rows(RocmScheduleState &st, uint64_t &i) {
     if (!is_flat_op(s3, HE_NEG, rows) || st.eff_a[n3] != n2) return false;
     if (!st.dead_after(n1, n3) || !st.dead_after(n2, n3)) return false;
     const uint64_t x_slot = st.eff_a[i];
-    if (st.slots[x_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32 ||
-        st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n3].dtype != HE_DTYPE_F32) return false;
     const bool keep_lp = !st.dead_after(i, n3);
     std::vector<uint64_t> writes = {n3};
     if (keep_lp) writes.push_back(i);
@@ -8646,8 +8582,6 @@ inline bool try_fuse_bias_permute_0213(RocmScheduleState &st, uint64_t &i) {
     if (c_dim == 0 || !is_row_bcast_2d(s0, HE_ADD, s1.count / c_dim, c_dim)) return false;
     if (!st.dead_after(i, n1)) return false;
     const uint64_t x_slot = st.eff_a[i], b_slot = st.eff_b[i];
-    if (st.slots[x_slot].dtype != HE_DTYPE_F32 || st.slots[b_slot].dtype != HE_DTYPE_F32 ||
-        st.slots[n1].dtype != HE_DTYPE_F32) return false;
     if (!st.pool_slots_safe({x_slot, b_slot}, {n1})) return false;
     st.elide_if_dead(i, n1);
     const unsigned blocks = rocm_dev::grid_size((s1.count + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
@@ -8670,8 +8604,6 @@ inline bool try_fuse_mse_fwd_bwd(RocmScheduleState &st, uint64_t &i) {
     if (s2.op != HE_MEAN || st.eff_a[n2] != n1 || s2.cols != s0.count || s2.inner != 1 || s2.count != 1) return false;
     if (!st.dead_after(i, n2) || !st.dead_after(n1, n2)) return false;
     const uint64_t p_slot = st.eff_a[i], t_slot = st.eff_b[i];
-    if (st.slots[p_slot].dtype != HE_DTYPE_F32 || st.slots[t_slot].dtype != HE_DTYPE_F32 ||
-        st.slots[n2].dtype != HE_DTYPE_F32) return false;
     if (!st.pool_slots_safe({p_slot, t_slot}, {n2})) return false;
     st.elide_if_dead(i, n2);
     st.elide_if_dead(n1, n2);
@@ -8689,7 +8621,7 @@ inline bool try_match_mlp2_train(const RocmScheduleState &st, size_t changes,
     uint64_t ops[19];
     uint64_t cur = st.next_op(0);
     for (unsigned k = 0; k < 19; ++k) {
-        if (cur >= st.count || st.slots[cur].dtype != HE_DTYPE_F32) return false;
+        if (cur >= st.count) return false;
         ops[k] = cur;
         cur = st.next_op(cur + 1);
     }
@@ -8809,7 +8741,7 @@ inline bool try_match_mlp2_train(const RocmScheduleState &st, size_t changes,
 inline bool try_fuse_next(RocmScheduleState &st, uint64_t &i) {
     if (try_fuse_flash_attn_fwd(st, i)) return true;
     if (try_fuse_flash_attn_bwd(st, i)) return true;
-    if (st.slots[i].dtype != HE_DTYPE_F32) return false;
+    if (!st.f32_op[i]) return false;
     return try_fuse_swiglu_prematched(st, i) ||
            try_fuse_implicit_gemm_conv2d(st, i) ||
            try_fuse_residual_layernorm(st, i) ||
@@ -9538,6 +9470,7 @@ struct Rocm {
     uint32_t storage_dtype = HE_DTYPE_F32;
     bool pool_active = false;
     bool comm_pending = false;
+    int lost_error = HE_OK; // of earlier work, and no call has returned it yet
 
     hipStream_t stream = nullptr;
     hipStream_t comm_stream = nullptr;
@@ -9659,7 +9592,7 @@ struct Rocm {
     void set_pool_active(bool active) { pool_active = active; }
 
     void invalidate_caches() {
-        if (stream && !is_capturing()) (void)hipStreamSynchronize(stream);
+        if (stream && !is_capturing()) lost_error = sync();
         graph_cache.destroy();
         forward_masks.clear();
     }
@@ -9733,7 +9666,11 @@ struct Rocm {
         if (stream) (void)hipStreamDestroy(stream);
     }
 
-    int sync() { return rocm_dev::hip_status(hipStreamSynchronize(stream)); }
+    int sync() {
+        const int rc = rocm_dev::hip_status(hipStreamSynchronize(stream));
+        const int earlier = std::exchange(lost_error, HE_OK);
+        return rc != HE_OK ? rc : earlier;
+    }
 
     int allocate(float **ptr, size_t n) {
         if (!ptr) return HE_INVALID;
@@ -9880,7 +9817,8 @@ struct Rocm {
                     const size_t ob = static_cast<size_t>(s.count) * sizeof(float);
                     if (ob > need_gemm_out) need_gemm_out = ob;
                 }
-            } else if (s.op != HE_LEAF && s.op < HE_CAST && s.op != HE_COPY) {
+            } else if (s.op == HE_LOG_SOFTMAX || s.op == HE_RAND_UNIFORM ||
+                       s.op == HE_SCATTER_ADD || s.op == HE_INDEX_ADD) {
                 const bool has_a = has_a_operand(s);
                 const bool has_b = has_b_operand(s);
                 const bool has_c = has_c_operand(s);
@@ -9890,7 +9828,8 @@ struct Rocm {
                     (has_b && slots[s.b].dtype != HE_DTYPE_F32) ||
                     (has_c && slots[s.c].dtype != HE_DTYPE_F32);
                 if (any_typed) {
-                    if (s.count > need_tmp) need_tmp = static_cast<size_t>(s.count);
+                    const uint64_t words = s.op == HE_SCATTER_ADD || s.op == HE_INDEX_ADD ? 2 * s.count : s.count;
+                    if (words > need_tmp) need_tmp = static_cast<size_t>(words);
                     if (has_a && slots[s.a].spec.count > need_tmp)
                         need_tmp = static_cast<size_t>(slots[s.a].spec.count);
                     if (has_b && slots[s.b].spec.count > need_tmp)
@@ -9961,13 +9900,13 @@ struct Rocm {
     int launch_matmul_typed(const HemeSpec &s, uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
                             const void *a, const void *b, void *out,
                             bool trans_a = false, bool trans_b = false,
-                            const void *bias = nullptr,
-                            rocm_dev::RocmGemmEpilogue epi = rocm_dev::kRocmEpiNone) {
-        // Exact native integer matmul (I8/U8/I16/U16/I32/U32/I64/U64/BOOL) without F32 truncation.
-        if (rocm_dev::d_is_int_dtype(a_dt) && rocm_dev::d_is_int_dtype(b_dt) &&
-            rocm_dev::d_is_int_dtype(out_dt) && epi == rocm_dev::kRocmEpiNone) {
+                            const void *bias = nullptr) {
+        // Integers, and F64 mixed with other types, do not fit in F32.
+        const bool all_f64 = a_dt == HE_DTYPE_F64 && b_dt == HE_DTYPE_F64 && out_dt == HE_DTYPE_F64;
+        if (!all_f64 && rocm_dev::value_dtype(a_dt, b_dt, out_dt) != HE_DTYPE_F32) {
+            if (bias != nullptr) return HE_UNSUPPORTED;
             const unsigned blocks = rocm_dev::grid_size((s.count + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
-            rocm_dev::typed_int_matmul_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
+            rocm_dev::typed_matmul_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
                 s, a_dt, b_dt, out_dt, a, b, out, trans_a, trans_b);
             return rocm_dev::hip_status(hipGetLastError());
         }
@@ -9985,8 +9924,7 @@ struct Rocm {
         const float beta = 0.0f;
 
         // Native IEEE-754 double GEMM via rocblas_dgemm / rocblas_dgemm_strided_batched.
-        if (a_dt == HE_DTYPE_F64 && b_dt == HE_DTYPE_F64 && out_dt == HE_DTYPE_F64 &&
-            epi == rocm_dev::kRocmEpiNone) {
+        if (all_f64) {
             const double dalpha = 1.0, dbeta = 0.0;
             const rocblas_int rm = static_cast<rocblas_int>(s.rows);
             const rocblas_int lda = trans_a ? rm : k;
@@ -10035,19 +9973,19 @@ struct Rocm {
         // becomes col-major C^T[n, rows] = op(B)^T[n, k] * op(A)^T[k, rows].
         auto run_gemm = [&](const void *lhs, const void *rhs, void *dst,
                             uint64_t eff_rows, uint64_t bc_u64, bool batched) -> int {
-            // Fast path: native hipBLASLt FP8 / FP16 / BF16 / F32 GEMM with fused BIAS/RELU/GELU epilogue.
-            if ((native_fp8 || epi != rocm_dev::kRocmEpiNone) &&
+            // Fast path: native hipBLASLt FP8 / FP16 / BF16 / F32 GEMM with fused BIAS epilogue.
+            if ((native_fp8 || bias != nullptr) &&
                 blas_lt.try_gemm(stream, a_dt, b_dt, out_dt,
                                  static_cast<int64_t>(eff_rows), static_cast<int64_t>(s.cols),
                                  static_cast<int64_t>(s.inner), trans_a, trans_b,
-                                 lhs, rhs, dst, bias, epi,
+                                 lhs, rhs, dst, bias,
                                  batched ? static_cast<int64_t>(bc_u64) : 1LL,
                                  batched ? static_cast<int64_t>(lhs_elems) : 0LL,
                                  batched ? static_cast<int64_t>(rhs_elems) : 0LL,
                                  batched ? static_cast<int64_t>(dst_elems) : 0LL)) {
                 return HE_OK;
             }
-            if (epi != rocm_dev::kRocmEpiNone) return HE_UNSUPPORTED;
+            if (bias != nullptr) return HE_UNSUPPORTED;
 
             const rocblas_int rm = static_cast<rocblas_int>(eff_rows);
             const rocblas_int lda = trans_a ? rm : k;
@@ -10572,38 +10510,62 @@ struct Rocm {
                            has_c ? slots[c_slot].data : nullptr, dst.data);
         }
 
-        // Native non-F32 general kernels (F64, I64, U64, I32, U32, I16, U16, I8, U8, BOOL, F16, BF16, FP8)
-        // executing directly on typed device buffers without f32_tmp truncation!
+        // Everything but log_softmax and rand_uniform works on the typed slots themselves.
         const unsigned blocks_1d = rocm_dev::grid_size((s.count + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
-        if (s.op == HE_COPY || is_unary_op(s.op)) {
+        const uint32_t a_dt = has_a ? slots[a_slot].dtype : dst.dtype;
+        const uint32_t b_dt = has_b ? slots[b_slot].dtype : dst.dtype;
+        const uint32_t c_dt = has_c ? slots[c_slot].dtype : dst.dtype;
+        const void *a_raw = has_a ? slots[a_slot].raw() : nullptr;
+        const void *b_raw = has_b ? slots[b_slot].raw() : nullptr;
+        const void *c_raw = has_c ? slots[c_slot].raw() : nullptr;
+        if (s.op == HE_COPY || s.op == HE_GATHER || is_unary_op(s.op)) {
             rocm_dev::typed_unary_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
-                s, slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+                s, a_dt, dst.dtype, a_raw, dst.raw());
             return rocm_dev::hip_status(hipGetLastError());
         }
         if (is_binary_op(s.op)) {
             rocm_dev::typed_binary_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
-                s, slots[a_slot].dtype, slots[b_slot].dtype, dst.dtype,
-                slots[a_slot].raw(), slots[b_slot].raw(), dst.raw());
-            return rocm_dev::hip_status(hipGetLastError());
-        }
-        if (s.op == HE_SELECT) {
-            rocm_dev::typed_select_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
-                s, slots[a_slot].dtype, slots[b_slot].dtype, slots[c_slot].dtype, dst.dtype,
-                slots[a_slot].raw(), slots[b_slot].raw(), slots[c_slot].raw(), dst.raw());
+                s, a_dt, b_dt, dst.dtype, a_raw, b_raw, dst.raw());
             return rocm_dev::hip_status(hipGetLastError());
         }
         if (is_reduce_op(s.op)) {
             rocm_dev::typed_reduce_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
-                s, slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+                s, a_dt, dst.dtype, a_raw, dst.raw());
             return rocm_dev::hip_status(hipGetLastError());
         }
-        if (s.op == HE_GATHER) {
-            rocm_dev::typed_gather_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
-                s, slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
+        if (s.op == HE_SELECT || s.op == HE_SLICE || s.op == HE_CONCAT || s.op == HE_PAD ||
+            s.op == HE_GATHER_AXIS || s.op == HE_INDEX_SELECT || s.op == HE_UNFOLD || s.op == HE_FOLD) {
+            const uint32_t via = s.op == HE_SELECT ? rocm_dev::value_dtype(b_dt, c_dt, dst.dtype)
+                               : s.op == HE_CONCAT ? rocm_dev::value_dtype(a_dt, b_dt, dst.dtype)
+                                                   : rocm_dev::value_dtype(a_dt, dst.dtype);
+            rocm_dev::typed_move_kernel<<<blocks_1d, rocm_dev::kBlockSize, 0, stream>>>(
+                s, via, a_dt, b_dt, c_dt, dst.dtype, a_raw, b_raw, c_raw, dst.raw());
+            return rocm_dev::hip_status(hipGetLastError());
+        }
+        if (s.op == HE_SCATTER_ADD || s.op == HE_INDEX_ADD) {
+            // Atomic sums need a wide type, so a narrow result is summed in scratch memory.
+            const uint32_t sum_dt = rocm_dev::value_dtype(a_dt, c_dt, dst.dtype);
+            void *sum = dst.raw();
+            if (dst.dtype != sum_dt) {
+                HE_TRY(ensure_f32_tmp(2 * static_cast<size_t>(s.count)));
+                sum = f32_tmp_out;
+            }
+            HE_TRY(rocm_dev::launch_cast(stream, a_dt, sum_dt, s.count, a_raw, sum));
+            const uint64_t work = s.rows * s.cols * s.inner;
+            const unsigned blocks = rocm_dev::grid_size((work + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
+            rocm_dev::typed_add_at_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
+                s, b_dt, c_dt, sum_dt, b_raw, c_raw, sum);
+            HE_TRY(rocm_dev::hip_status(hipGetLastError()));
+            return sum == dst.raw() ? HE_OK : rocm_dev::launch_cast(stream, sum_dt, dst.dtype, s.count, sum, dst.raw());
+        }
+        if (s.op == HE_TOPK_INDICES) {
+            const uint64_t slices = s.rows * s.inner;
+            const unsigned blocks = rocm_dev::grid_size((slices + rocm_dev::kBlockSize - 1) / rocm_dev::kBlockSize);
+            rocm_dev::typed_topk_indices_kernel<<<blocks, rocm_dev::kBlockSize, 0, stream>>>(
+                s, a_dt, dst.dtype, a_raw, dst.raw());
             return rocm_dev::hip_status(hipGetLastError());
         }
 
-        // Remaining spatial/indexing non-F32 ops fallback via reusable FP32 staging buffers.
         size_t need = static_cast<size_t>(s.count);
         if (has_a && slots[a_slot].spec.count > need) need = static_cast<size_t>(slots[a_slot].spec.count);
         if (has_b && slots[b_slot].spec.count > need) need = static_cast<size_t>(slots[b_slot].spec.count);
@@ -10678,63 +10640,42 @@ struct Rocm {
         return rocm_dev::hip_status(hipGetLastError());
     }
 
-    // Try hipBLASLt fused GEMM + BIAS + RELU/GELU epilogue (single kernel!).
-    bool try_fuse_gemm_epilogue(RocmScheduleState &state, uint64_t &i, int &err) {
+    // Try hipBLASLt fused GEMM + BIAS epilogue (single kernel!). Its RELU loses NaN and its GELU is
+    // the tanh approximation, so those run on their own.
+    bool try_fuse_gemm_bias(RocmScheduleState &state, uint64_t &i, int &err) {
         if (!state.elide_dead) return false;
         const Slot *slots = state.slots;
         const auto &sm = slots[i].spec;
-        if (sm.op != HE_MATMUL) return false;
-        const uint64_t n1 = state.next_op(i + 1);
-        if (n1 >= state.count) return false;
-        const auto &s1 = slots[n1].spec;
-        uint64_t bias_slot = UINT64_MAX;
-        uint64_t end_slot = i;
-        rocm_dev::RocmGemmEpilogue epi = rocm_dev::kRocmEpiNone;
-
-        if (sm.cols > 0 && is_row_bcast_2d(s1, HE_ADD, sm.count / sm.cols, sm.cols) &&
-            state.eff_a[n1] == i && state.eff_b[n1] != i && state.dead_after(i, n1)) {
-            bias_slot = state.eff_b[n1];
-            end_slot = n1;
-            epi = rocm_dev::kRocmEpiBias;
-            const uint64_t n2 = state.next_op(n1 + 1);
-            if (n2 < state.count && state.eff_a[n2] == n1 && state.dead_after(n1, n2)) {
-                if (is_flat_op(slots[n2].spec, HE_RELU, sm.count)) {
-                    epi = rocm_dev::kRocmEpiReluBias;
-                    end_slot = n2;
-                } else if (is_flat_op(slots[n2].spec, HE_GELU, sm.count)) {
-                    epi = rocm_dev::kRocmEpiGeluBias;
-                    end_slot = n2;
-                }
-            }
-        } else if (state.eff_a[n1] == i && state.dead_after(i, n1)) {
-            if (is_flat_op(s1, HE_RELU, sm.count)) {
-                epi = rocm_dev::kRocmEpiRelu;
-                end_slot = n1;
-            } else if (is_flat_op(s1, HE_GELU, sm.count)) {
-                epi = rocm_dev::kRocmEpiGelu;
-                end_slot = n1;
-            }
+        if (sm.op != HE_MATMUL || sm.cols == 0) return false;
+        const uint64_t n1 = state.next_op(i + 1, false);
+        if (n1 >= state.count ||
+            !is_row_bcast_2d(slots[n1].spec, HE_ADD, sm.count / sm.cols, sm.cols) ||
+            state.eff_a[n1] != i || state.eff_b[n1] == i || !state.dead_after(i, n1)) {
+            return false;
         }
-        if (epi == rocm_dev::kRocmEpiNone) return false;
+        const uint64_t bias_slot = state.eff_b[n1];
+        // The library computes in F32 and reads the bias in the output dtype.
+        const uint32_t out_dt = slots[n1].dtype;
+        if ((out_dt != HE_DTYPE_F32 && out_dt != HE_DTYPE_F16 && out_dt != HE_DTYPE_BF16) ||
+            (slots[i].dtype != HE_DTYPE_F32 && slots[i].dtype != out_dt) ||
+            slots[bias_slot].dtype != out_dt) {
+            return false;
+        }
 
         uint64_t a_slot = state.eff_a[i], b_slot = state.eff_b[i];
         bool trans_a = false, trans_b = false;
         if (state.elide_transpose[a_slot]) { trans_a = true; a_slot = state.eff_a[a_slot]; }
         if (state.elide_transpose[b_slot]) { trans_b = true; b_slot = state.eff_a[b_slot]; }
-        std::vector<uint64_t> reads = {a_slot, b_slot};
-        if (bias_slot != UINT64_MAX) reads.push_back(bias_slot);
-        if (!state.pool_slots_safe(reads, {end_slot})) return false;
+        if (!state.pool_slots_safe({a_slot, b_slot, bias_slot}, {n1})) return false;
 
         const int rc = launch_matmul_typed(
-            sm, slots[a_slot].dtype, slots[b_slot].dtype, slots[end_slot].dtype,
-            slots[a_slot].raw(), slots[b_slot].raw(), slots[end_slot].raw(),
-            trans_a, trans_b,
-            bias_slot != UINT64_MAX ? slots[bias_slot].raw() : nullptr, epi);
+            sm, slots[a_slot].dtype, slots[b_slot].dtype, out_dt,
+            slots[a_slot].raw(), slots[b_slot].raw(), slots[n1].raw(),
+            trans_a, trans_b, slots[bias_slot].raw());
         if (rc == HE_UNSUPPORTED) return false;
-        state.elide_if_dead(i, end_slot);
-        if (end_slot != n1) state.elide_if_dead(n1, end_slot);
+        state.elide_if_dead(i, n1);
         err = rc;
-        i = end_slot + 1;
+        i = n1 + 1;
         return true;
     }
 
@@ -10771,7 +10712,7 @@ struct Rocm {
         // can never corrupt live inputs!
         auto try_pooled_fuse = [&](uint64_t &idx) -> bool {
             if (!pool_active) return try_fuse_next(state, idx);
-            if (slots[idx].dtype != HE_DTYPE_F32) return false;
+            if (!state.f32_op[idx]) return false;
             return try_fuse_cross_entropy_rows(state, idx) ||
                    try_fuse_bias_permute_0213(state, idx) ||
                    try_fuse_mse_fwd_bwd(state, idx);
@@ -10804,7 +10745,7 @@ struct Rocm {
             if (allow_full_fusion) {
                 HE_TRY(flush_dag());
                 int gerr = HE_OK;
-                if (try_fuse_gemm_epilogue(state, i, gerr)) {
+                if (try_fuse_gemm_bias(state, i, gerr)) {
                     HE_TRY(gerr);
                     continue;
                 }
@@ -10985,25 +10926,25 @@ struct Rocm {
 
     // --- ABI v4.1 Streams, Events, Async Execution & Non-Blocking Collective Sync ---
 
+    // A stream is the session itself, so its work runs on `stream` in order: schedules share the slots and the
+    // scratch buffers of the session.
     int stream_create(void **stream_out) {
         if (!stream_out) return HE_INVALID;
-        HE_TRY(activate());
-        hipStream_t s = nullptr;
-        HE_TRY(rocm_dev::hip_status(hipStreamCreateWithFlags(&s, hipStreamNonBlocking)));
-        *stream_out = static_cast<void *>(s);
+        *stream_out = this;
         return HE_OK;
     }
 
     int stream_destroy(void *s) {
-        if (!s) return HE_OK;
-        HE_TRY(activate());
-        return rocm_dev::hip_status(hipStreamDestroy(static_cast<hipStream_t>(s)));
+        auto &rt = *static_cast<Rocm *>(s);
+        HE_TRY(rt.activate());
+        rt.lost_error = rt.sync(); // the bindings ignore this result, so a later call returns the error
+        return HE_OK;
     }
 
     int stream_sync(void *s) {
-        HE_TRY(activate());
-        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
-        return rocm_dev::hip_status(hipStreamSynchronize(hs));
+        Rocm &rt = s ? *static_cast<Rocm *>(s) : *this;
+        HE_TRY(rt.activate());
+        return rt.sync();
     }
 
     int event_create(void **event_out) {
@@ -11024,72 +10965,61 @@ struct Rocm {
     int event_record(void *ev, void *s) {
         if (!ev) return HE_INVALID;
         HE_TRY(activate());
-        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        const hipStream_t hs = s ? static_cast<Rocm *>(s)->stream : stream;
         return rocm_dev::hip_status(hipEventRecord(static_cast<hipEvent_t>(ev), hs));
     }
 
     int event_wait(void *s, void *ev) {
         if (!ev) return HE_INVALID;
         HE_TRY(activate());
-        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        const hipStream_t hs = s ? static_cast<Rocm *>(s)->stream : stream;
         return rocm_dev::hip_status(hipStreamWaitEvent(hs, static_cast<hipEvent_t>(ev), 0));
     }
 
+    // Work on a stream of another session runs on this session's own stream, and the host keeps the order.
     int execute_forward_async(const Slot *slots, uint64_t count, uint8_t phase, void *s) {
+        if (!s || s == this) return execute_forward(slots, count, phase);
+        HE_TRY(stream_sync(s));
         HE_TRY(activate());
-        hipStream_t target = s ? static_cast<hipStream_t>(s) : stream;
-        hipStream_t saved = stream;
-        if (target != saved) {
-            stream = target;
-            (void)rocblas_set_stream(blas, target);
-        }
-        const int rc = execute_schedule(slots, count, false, true, nullptr, 0, 0, phase);
-        if (target != saved) {
-            stream = saved;
-            (void)rocblas_set_stream(blas, saved);
-        }
-        return rc;
+        HE_TRY(execute_forward(slots, count, phase));
+        return sync();
     }
 
     int execute_train_async(const Slot *slots, uint64_t size,
                             const Update *updates, size_t changes, uint64_t objective,
                             void *s, float *loss_out) {
-        HE_TRY(activate());
-        hipStream_t target = s ? static_cast<hipStream_t>(s) : stream;
-        hipStream_t saved = stream;
-        if (target != saved) {
-            stream = target;
-            (void)rocblas_set_stream(blas, target);
+        if (s && s != this) {
+            HE_TRY(stream_sync(s));
+            HE_TRY(activate());
         }
-        const int rc = execute_schedule(slots, size, true, true, updates, changes, objective, 0);
-        if (target != saved) {
-            stream = saved;
-            (void)rocblas_set_stream(blas, saved);
-        }
-        HE_TRY(rc);
-        HE_TRY(rocm_dev::hip_status(hipStreamSynchronize(target)));
-        if (loss_out) *loss_out = host_val->loss;
-        return host_val->failed ? HE_NONFINITE : HE_OK;
+        HE_TRY(execute_train(slots, size, updates, changes, objective));
+        return finish_validation(loss_out);
     }
 
     int write_bytes_async(void *dst, const uint8_t *src, size_t bytes, void *s) {
         if (bytes == 0) return HE_OK;
-        HE_TRY(activate());
-        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
-        return rocm_dev::hip_status(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, hs));
+        if (s && s != this) {
+            HE_TRY(stream_sync(s));
+            HE_TRY(activate());
+            return write_bytes(dst, src, bytes);
+        }
+        return rocm_dev::hip_status(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream));
     }
 
     int read_bytes_async(const void *src, uint8_t *dst, size_t bytes, void *s) {
         if (bytes == 0) return HE_OK;
-        HE_TRY(activate());
-        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
-        return rocm_dev::hip_status(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, hs));
+        if (s && s != this) {
+            HE_TRY(stream_sync(s));
+            HE_TRY(activate());
+            return read_bytes(src, dst, bytes);
+        }
+        return rocm_dev::hip_status(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, stream));
     }
 
     int collective_wait(void *, void *s) {
         HE_TRY(activate());
         if (!comm_pending) return HE_OK;
-        hipStream_t hs = s ? static_cast<hipStream_t>(s) : stream;
+        const hipStream_t hs = s ? static_cast<Rocm *>(s)->stream : stream;
         return rocm_dev::hip_status(hipStreamWaitEvent(hs, comm_done_ev, 0));
     }
 
@@ -11144,7 +11074,7 @@ struct Rocm {
         if (!h || !h->storage || (!data && byte_len) || byte_len > h->storage->bytes) return HE_INVALID;
         if (!byte_len) return HE_OK;
         HE_TRY(rocm_dev::hip_status(hipSetDevice(h->storage->device)));
-        return rocm_dev::hip_status(hipMemcpy(h->storage->ptr, data, byte_len, hipMemcpyHostToDevice));
+        return rocm_dev::hip_settled(hipMemcpy(h->storage->ptr, data, byte_len, hipMemcpyHostToDevice));
     }
 
     static int buf_read(void *buf, uint8_t *data, size_t byte_len) {
@@ -11166,10 +11096,10 @@ struct Rocm {
         const auto *src_p = static_cast<const uint8_t *>(sh->storage->ptr) + src_off;
         if (dh->storage->device == sh->storage->device) {
             HE_TRY(rocm_dev::hip_status(hipSetDevice(dh->storage->device)));
-            return rocm_dev::hip_status(hipMemcpy(dst_p, src_p, byte_len, hipMemcpyDeviceToDevice));
+            return rocm_dev::hip_settled(hipMemcpy(dst_p, src_p, byte_len, hipMemcpyDeviceToDevice));
         }
-        return rocm_dev::hip_status(hipMemcpyPeer(dst_p, dh->storage->device,
-                                                  src_p, sh->storage->device, byte_len));
+        return rocm_dev::hip_settled(hipMemcpyPeer(dst_p, dh->storage->device,
+                                                   src_p, sh->storage->device, byte_len));
     }
 
     static void *buf_raw_ptr(void *buf) {
@@ -11190,13 +11120,13 @@ struct Rocm {
 
     static int copy_slot_d2d(Rocm *dst_rt, void *dst, Rocm *src_rt, const void *src, size_t bytes) {
         if (!dst_rt || !src_rt || (!bytes)) return (!dst_rt || !src_rt) ? HE_INVALID : HE_OK;
+        HE_TRY(src_rt->sync());
         if (dst_rt->device == src_rt->device) {
             HE_TRY(dst_rt->activate());
             HE_TRY(rocm_dev::hip_status(
                 hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, dst_rt->stream)));
             return dst_rt->sync();
         }
-        HE_TRY(src_rt->sync());
         HE_TRY(dst_rt->sync());
         return rocm_dev::hip_status(hipMemcpyPeer(dst, dst_rt->device, src, src_rt->device, bytes));
     }
@@ -11204,9 +11134,23 @@ struct Rocm {
     static int exec_eager_op(int32_t dev, const HemeSpec *spec,
                              void *const *in_bufs, size_t in_count,
                              void *out_buf, uint32_t math_mode) {
-        if (!spec || !out_buf) return HE_INVALID;
-        auto *oh = static_cast<RocmDeviceBufHandle *>(out_buf);
-        if (!oh->storage) return HE_INVALID;
+        if (!spec || !out_buf || in_count > 3) return HE_INVALID;
+        Slot slots[4]{};
+        for (size_t k = 0; k <= in_count; ++k) {
+            auto *h = static_cast<RocmDeviceBufHandle *>(k < in_count ? in_bufs[k] : out_buf);
+            if (!h || !h->storage || h->storage->device != dev) return HE_INVALID;
+            HemeSpec leaf{};
+            leaf.op = HE_LEAF;
+            leaf.count = h->storage->count;
+            leaf.dtype = h->storage->dtype;
+            slots[k] = Slot{leaf, static_cast<float *>(h->storage->ptr), h->storage->dtype, h->storage->bytes};
+        }
+        Slot &out = slots[in_count];
+        HemeSpec op = *spec;
+        op.dtype = out.dtype;
+        if (op.count != out.spec.count || !valid(op, slots, in_count, 0, true, out.dtype)) return HE_INVALID;
+        out.spec = op;
+
         static std::mutex eager_mu;
         static std::vector<std::unique_ptr<Rocm>> eager_rts;
         std::lock_guard<std::mutex> lock(eager_mu);
@@ -11220,31 +11164,7 @@ struct Rocm {
         Rocm &rt = *eager_rts[static_cast<size_t>(dev)];
         HE_TRY(rt.activate());
         rt.math_mode = math_mode;
-
-        Slot slots[4]{};
-        HemeSpec sp = *spec;
-        auto fill_in = [&](size_t idx, uint64_t &slot_ref) -> int {
-            if (idx >= in_count || !in_bufs || !in_bufs[idx]) return HE_INVALID;
-            auto *ih = static_cast<RocmDeviceBufHandle *>(in_bufs[idx]);
-            if (!ih->storage) return HE_INVALID;
-            slots[idx].spec.op = HE_LEAF;
-            slots[idx].spec.count = ih->storage->count;
-            slots[idx].spec.dtype = ih->storage->dtype;
-            slots[idx].dtype = ih->storage->dtype;
-            slots[idx].byte_size = ih->storage->bytes;
-            slots[idx].data = static_cast<float *>(ih->storage->ptr);
-            slot_ref = static_cast<uint64_t>(idx);
-            return HE_OK;
-        };
-        if (has_a_operand(sp)) HE_TRY(fill_in(0, sp.a));
-        if (has_b_operand(sp)) HE_TRY(fill_in(1, sp.b));
-        if (has_c_operand(sp)) HE_TRY(fill_in(2, sp.c));
-        slots[3].spec = sp;
-        slots[3].dtype = oh->storage->dtype;
-        slots[3].byte_size = oh->storage->bytes;
-        slots[3].data = static_cast<float *>(oh->storage->ptr);
-
-        HE_TRY(rt.compute_slot(slots, 3, sp.a, sp.b, sp.c));
+        HE_TRY(rt.compute_slot(slots, in_count, op.a, op.b, op.c));
         return rt.sync();
     }
 
@@ -11321,7 +11241,7 @@ struct Rocm {
             const hipMemcpyKind kind = (t.device.device_type == kDLROCM)
                                            ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
             HE_TRY(rocm_dev::hip_status(hipSetDevice(dev)));
-            const int rc = rocm_dev::hip_status(
+            const int rc = rocm_dev::hip_settled(
                 hipMemcpy(nh->storage->ptr, src, static_cast<size_t>(bytes64), kind));
             if (dlm->deleter) dlm->deleter(dlm);
             if (rc != HE_OK) { buf_free(nb); return rc; }

@@ -142,6 +142,8 @@ __device__ HEME_FORCEINLINE float fa_load_mask(const void *mask, uint64_t idx, u
 // Interleaved=true consumes/produces [B, T, H, Dh] directly; Interleaved=false uses [B, H, T, Dh].
 // Uses Dh sub-tiling (Dtile=64) for Dh>=128, float4 global vectorization, single-load mask
 // caching, and zero-modulo mask indexing when mask_rows == Tq.
+// LSE gets two floats per row, the largest score m and 1 / sum(exp(s - m)). The backward kernels
+// compute the same scores in the same order, so their weights are exp(s - m) times the second one.
 template <unsigned Dh, bool Interleaved>
 __global__ void flash_attn_fwd_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
@@ -164,7 +166,6 @@ __global__ void flash_attn_fwd_kernel(
     __shared__ float sQ[Br][Dh + 1];
     __shared__ float sKV[KVFloats];
     __shared__ float sP[Br][KStride];
-    __shared__ uint32_t sActive[Warps];
 #ifndef __CUDACC__
     __shared__ float host_fscratch[Warps * warp_size];
     __shared__ int host_iscratch[Warps * warp_size];
@@ -284,12 +285,7 @@ __global__ void flash_attn_fwd_kernel(
                                 }
                             }
                         }
-                        const bool w_active = warp_any(any_w, host_iscratch);
-                        if (tx == 0) sActive[ty] = w_active ? 1u : 0u;
-                        __syncthreads();
-                        const bool tile_active =
-                            (sActive[0] | sActive[1] | sActive[2] | sActive[3]) != 0u;
-                        if (!tile_active) continue;
+                        if (!block_any(any_w, host_iscratch)) continue;
                     }
 
                     // 1) Compute S = Q @ K^T in Dtile sub-tiles reusing sKV.
@@ -377,10 +373,7 @@ __global__ void flash_attn_fwd_kernel(
                                 if (k_col + ws <= q_pos) allowed = false;
                                 if (!causal && q_pos + ws <= k_col) allowed = false;
                             }
-                            if (allowed) {
-                                const float mv = mv_reg[r];
-                                sv = (mv != -CUDART_INF_F) ? (s[r] + mv) : -CUDART_INF_F;
-                            }
+                            if (allowed) sv = s[r] + mv_reg[r];
                         }
                         const float tmax = combine_subwarp<float, true, warp_size>(sv, host_fscratch);
                         const float m_new = fmaxf(m_i[r], tmax);
@@ -492,14 +485,15 @@ __global__ void flash_attn_fwd_kernel(
                 for (uint32_t r = 0; r < R; ++r) {
                     const uint32_t qr = q_base + ty * R + r;
                     if (qr < Tq) {
-                        const float inv_l = (l_i[r] == 0.0f) ? 0.0f : (1.0f / l_i[r]);
+                        const float inv_l = 1.0f / l_i[r];
                         float *po = O + q_head_base + uint64_t(qr) * q_row_stride;
 #ifdef __CUDACC__
 #pragma unroll
 #endif
                         for (uint32_t c = 0; c < Dh / 32; ++c) po[tx + c * 32u] = acc[r][c] * inv_l;
                         if (LSE && tx == 0) {
-                            LSE[bh_tq + qr] = (l_i[r] == 0.0f) ? -CUDART_INF_F : (m_i[r] + logf(l_i[r]));
+                            LSE[2 * uint64_t(bh_tq + qr)] = m_i[r];
+                            LSE[2 * uint64_t(bh_tq + qr) + 1] = inv_l;
                         }
                     }
                 }
@@ -539,7 +533,6 @@ __global__ void flash_attn_bwd_dq_kernel(
     __shared__ float sKV[KVFloats];
     __shared__ float sKKeep[CacheK ? (Dtile * KStride) : 1];
     __shared__ float sDS[Br][KStride];
-    __shared__ uint32_t sActive[Warps];
 #ifndef __CUDACC__
     __shared__ float host_fscratch[Warps * warp_size];
     __shared__ int host_iscratch[Warps * warp_size];
@@ -573,7 +566,7 @@ __global__ void flash_attn_bwd_dq_kernel(
 
             for (uint32_t q_base = blockIdx.x * Br; q_base < Tq; q_base += gridDim.x * Br) {
                 float D_i[R];
-                float lse_i[R];
+                float m_i[R], inv_l[R];
 #ifdef __CUDACC__
 #pragma unroll
 #endif
@@ -596,24 +589,19 @@ __global__ void flash_attn_bwd_dq_kernel(
                         }
                     }
                     D_i[r] = combine_subwarp<float, false, warp_size>(dot, host_fscratch);
-                    if (qr < Tq) {
-                        if (D_out && tx == 0) D_out[bh_tq + qr] = D_i[r];
-                        lse_i[r] = lse_in ? lse_in[bh_tq + qr] : -CUDART_INF_F;
-                    } else {
-                        lse_i[r] = -CUDART_INF_F;
-                    }
+                    if (D_out && qr < Tq && tx == 0) D_out[bh_tq + qr] = D_i[r];
+                    const bool stored = lse_in && qr < Tq;
+                    m_i[r] = stored ? lse_in[2 * uint64_t(bh_tq + qr)] : -CUDART_INF_F;
+                    inv_l[r] = stored ? lse_in[2 * uint64_t(bh_tq + qr) + 1] : 0.0f;
                 }
                 __syncthreads();
 
                 if (!lse_in) {
-                    float m_i[R], l_i[R];
+                    float l_i[R];
 #ifdef __CUDACC__
 #pragma unroll
 #endif
-                    for (uint32_t r = 0; r < R; ++r) {
-                        m_i[r] = -CUDART_INF_F;
-                        l_i[r] = 0.0f;
-                    }
+                    for (uint32_t r = 0; r < R; ++r) l_i[r] = 0.0f;
                     for (uint32_t k0 = 0; k0 < Tk; k0 += Bc) {
                         const uint32_t k_col = k0 + tx;
                         float s[R];
@@ -663,8 +651,7 @@ __global__ void flash_attn_bwd_dq_kernel(
                             float sv = -CUDART_INF_F;
                             if (qr < Tq && k_col < Tk) {
                                 const uint32_t mr = simple_mask ? qr : ((bh_tq + qr) % mask_rows);
-                                const float mv = mask ? mask[uint64_t(mr) * Tk + k_col] : 0.0f;
-                                sv = (mv != -CUDART_INF_F) ? (s[r] + mv) : -CUDART_INF_F;
+                                sv = s[r] + (mask ? mask[uint64_t(mr) * Tk + k_col] : 0.0f);
                             }
                             const float tmax = combine_subwarp<float, true, warp_size>(sv, host_fscratch);
                             const float m_new = fmaxf(m_i[r], tmax);
@@ -684,16 +671,21 @@ __global__ void flash_attn_bwd_dq_kernel(
 #endif
                     for (uint32_t r = 0; r < R; ++r) {
                         const uint32_t qr = q_base + ty * R + r;
-                        lse_i[r] = (l_i[r] == 0.0f) ? -CUDART_INF_F : (m_i[r] + logf(l_i[r]));
-                        if (lse_out && qr < Tq && tx == 0) lse_out[bh_tq + qr] = lse_i[r];
+                        if (qr < Tq) inv_l[r] = 1.0f / l_i[r];
+                        if (lse_out && qr < Tq && tx == 0) {
+                            lse_out[2 * uint64_t(bh_tq + qr)] = m_i[r];
+                            lse_out[2 * uint64_t(bh_tq + qr) + 1] = inv_l[r];
+                        }
                     }
                 }
 
                 float acc_dq[R][Dh / 32];
+                bool nan_row = false; // gets NaN from its masked keys too
 #ifdef __CUDACC__
 #pragma unroll
 #endif
                 for (uint32_t r = 0; r < R; ++r) {
+                    if (!isfinite(inv_l[r] * D_i[r])) nan_row = true;
 #ifdef __CUDACC__
 #pragma unroll
 #endif
@@ -709,7 +701,7 @@ __global__ void flash_attn_bwd_dq_kernel(
                     for (uint32_t r = 0; r < R; ++r) mv_reg[r] = 0.0f;
 
                     if (mask) {
-                        bool any_w = false;
+                        bool any_w = nan_row;
                         if (k_col < Tk) {
 #ifdef __CUDACC__
 #pragma unroll
@@ -724,12 +716,7 @@ __global__ void flash_attn_bwd_dq_kernel(
                                 }
                             }
                         }
-                        const bool w_active = warp_any(any_w, host_iscratch);
-                        if (tx == 0) sActive[ty] = w_active ? 1u : 0u;
-                        __syncthreads();
-                        const bool tile_active =
-                            (sActive[0] | sActive[1] | sActive[2] | sActive[3]) != 0u;
-                        if (!tile_active) continue;
+                        if (!block_any(any_w, host_iscratch)) continue;
                     }
 
                     float s[R];
@@ -863,12 +850,9 @@ __global__ void flash_attn_bwd_dq_kernel(
                         const uint32_t lr = ty * R + r;
                         const uint32_t qr = q_base + lr;
                         float dsv = 0.0f;
-                        if (qr < Tq && k_col < Tk && lse_i[r] != -CUDART_INF_F) {
-                            const float mv = mv_reg[r];
-                            if (mv != -CUDART_INF_F) {
-                                const float pv = fast_expf((s[r] + mv) - lse_i[r]);
-                                dsv = pv * (dp[r] - D_i[r]) * scale;
-                            }
+                        if (qr < Tq && k_col < Tk) {
+                            const float pv = fast_expf((s[r] + mv_reg[r]) - m_i[r]) * inv_l[r];
+                            dsv = pv * (dp[r] - D_i[r]) * scale;
                         }
                         sDS[lr][tx] = dsv;
                     }
@@ -1016,9 +1000,8 @@ __global__ void flash_attn_bwd_dkv_kernel(
     __shared__ float sQKeep[CacheQdO ? (Dtile * QStride) : 1];
     __shared__ float sP[Bc][QStride];
     __shared__ float sDS[Bc][QStride];
-    __shared__ float sLse[Br];
+    __shared__ float sLse[Br][2];
     __shared__ float sD[Br];
-    __shared__ uint32_t sActive[Warps];
 #ifndef __CUDACC__
     __shared__ int host_iscratch[Warps * warp_size];
 #else
@@ -1096,6 +1079,13 @@ __global__ void flash_attn_bwd_dkv_kernel(
 
                     for (uint32_t q0 = 0; q0 < Tq; q0 += Br) {
                         const uint32_t q_col = q0 + tx;
+                        bool nan_row = false; // gives NaN to its masked keys too
+                        if (ty == 0) {
+                            sLse[tx][0] = q_col < Tq ? lse[2 * uint64_t(bh_tq + q_col)] : 0.0f;
+                            sLse[tx][1] = q_col < Tq ? lse[2 * uint64_t(bh_tq + q_col) + 1] : 0.0f;
+                            sD[tx] = q_col < Tq ? D[bh_tq + q_col] : 0.0f;
+                            nan_row = !isfinite(sLse[tx][1] * sD[tx]);
+                        }
                         float mv_reg[Kc];
 #ifdef __CUDACC__
 #pragma unroll
@@ -1103,7 +1093,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
                         for (uint32_t r = 0; r < Kc; ++r) mv_reg[r] = 0.0f;
 
                         if (mask) {
-                            bool any_w = false;
+                            bool any_w = nan_row;
                             if (q_col < Tq) {
                                 const uint32_t mr = simple_mask ? q_col : ((bh_tq + q_col) % mask_rows);
 #ifdef __CUDACC__
@@ -1118,17 +1108,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
                                     }
                                 }
                             }
-                            const bool w_active = warp_any(any_w, host_iscratch);
-                            if (tx == 0) sActive[ty] = w_active ? 1u : 0u;
-                            __syncthreads();
-                            const bool tile_active =
-                                (sActive[0] | sActive[1] | sActive[2] | sActive[3]) != 0u;
-                            if (!tile_active) continue;
-                        }
-
-                        if (ty == 0) {
-                            sLse[tx] = q_col < Tq ? lse[bh_tq + q_col] : -CUDART_INF_F;
-                            sD[tx] = q_col < Tq ? D[bh_tq + q_col] : 0.0f;
+                            if (!block_any(any_w, host_iscratch)) continue;
                         }
 
                         float s[Kc];
@@ -1141,7 +1121,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
                             dp[r] = 0.0f;
                         }
 
-                        // 1) Recompute S = K @ Q^T (for Dh <= 64, keep Q in sQKeep for step 5!).
+                        // 1) Recompute S = K @ (Q*scale)^T (for Dh <= 64, keep Q in sQKeep for step 5!).
                         float *q_buf = CacheQdO ? sQKeep : sBuf;
                         for (uint32_t dc = 0; dc < Dchunks; ++dc) {
                             const uint32_t d_off = dc * Dtile;
@@ -1158,10 +1138,10 @@ __global__ void flash_attn_bwd_dkv_kernel(
                                             Q + q_head_base + uint64_t(q_idx) * q_row_stride + d_off) + qd);
                                     }
                                     const uint32_t d = qd << 2;
-                                    q_buf[(d + 0) * QStride + qr] = qv.x;
-                                    q_buf[(d + 1) * QStride + qr] = qv.y;
-                                    q_buf[(d + 2) * QStride + qr] = qv.z;
-                                    q_buf[(d + 3) * QStride + qr] = qv.w;
+                                    q_buf[(d + 0) * QStride + qr] = qv.x * scale;
+                                    q_buf[(d + 1) * QStride + qr] = qv.y * scale;
+                                    q_buf[(d + 2) * QStride + qr] = qv.z * scale;
+                                    q_buf[(d + 3) * QStride + qr] = qv.w * scale;
                                 }
                             } else {
                                 for (uint32_t qr = ty; qr < Br; qr += Warps) {
@@ -1171,7 +1151,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
 #ifdef __CUDACC__
 #pragma unroll
 #endif
-                                        for (uint32_t d = tx; d < Dtile; d += 32u) q_buf[d * QStride + qr] = pq[d];
+                                        for (uint32_t d = tx; d < Dtile; d += 32u) q_buf[d * QStride + qr] = pq[d] * scale;
                                     } else {
 #ifdef __CUDACC__
 #pragma unroll
@@ -1255,7 +1235,8 @@ __global__ void flash_attn_bwd_dkv_kernel(
                         }
 
                         // 3) Compute P^T and dS^T into sP[Bc][Br] and sDS[Bc][Br].
-                        const float lse_q = sLse[tx];
+                        const float m_q = sLse[tx][0];
+                        const float inv_l = sLse[tx][1];
                         const float d_q = sD[tx];
 #ifdef __CUDACC__
 #pragma unroll
@@ -1265,12 +1246,9 @@ __global__ void flash_attn_bwd_dkv_kernel(
                             const uint32_t kr = k_base + lr;
                             float pv = 0.0f;
                             float dsv = 0.0f;
-                            if (kr < Tk && q_col < Tq && lse_q != -CUDART_INF_F) {
-                                const float mv = mv_reg[r];
-                                if (mv != -CUDART_INF_F) {
-                                    pv = fast_expf((s[r] * scale + mv) - lse_q);
-                                    dsv = pv * (dp[r] - d_q) * scale;
-                                }
+                            if (kr < Tk && q_col < Tq) {
+                                pv = fast_expf((s[r] + mv_reg[r]) - m_q) * inv_l;
+                                dsv = pv * (dp[r] - d_q);
                             }
                             sP[lr][tx] = pv;
                             sDS[lr][tx] = dsv;
@@ -1279,7 +1257,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
 
                         const uint32_t q_end = (Tq - q0) < Br ? (Tq - q0) : Br;
 
-                        // 4 & 5) Accumulate dV += P^T @ dO and dK += dS^T @ Q.
+                        // 4 & 5) Accumulate dV += P^T @ dO and dK += dS^T @ (Q*scale).
                         if constexpr (CacheQdO) {
                             // Zero HBM reloads! Both dO (in sBuf) and Q (in sQKeep) are already in SMEM!
 #ifdef __CUDACC__
@@ -1385,10 +1363,10 @@ __global__ void flash_attn_bwd_dkv_kernel(
                                                 Q + q_head_base + uint64_t(q_idx) * q_row_stride + d_off) + qd);
                                         }
                                         const uint32_t d = qd << 2;
-                                        sBuf[qr * QRowStride + d + 0] = qv.x;
-                                        sBuf[qr * QRowStride + d + 1] = qv.y;
-                                        sBuf[qr * QRowStride + d + 2] = qv.z;
-                                        sBuf[qr * QRowStride + d + 3] = qv.w;
+                                        sBuf[qr * QRowStride + d + 0] = qv.x * scale;
+                                        sBuf[qr * QRowStride + d + 1] = qv.y * scale;
+                                        sBuf[qr * QRowStride + d + 2] = qv.z * scale;
+                                        sBuf[qr * QRowStride + d + 3] = qv.w * scale;
                                     }
                                 } else {
                                     for (uint32_t qr = ty; qr < Br; qr += Warps) {
@@ -1398,7 +1376,7 @@ __global__ void flash_attn_bwd_dkv_kernel(
 #ifdef __CUDACC__
 #pragma unroll
 #endif
-                                            for (uint32_t d = tx; d < Dtile; d += 32u) sBuf[qr * QRowStride + d] = pq[d];
+                                            for (uint32_t d = tx; d < Dtile; d += 32u) sBuf[qr * QRowStride + d] = pq[d] * scale;
                                         } else {
 #ifdef __CUDACC__
 #pragma unroll
@@ -1492,7 +1470,6 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, true, IoT> {
         __shared__ alignas(16) uint16_t sQ[Br][SmemStride];
         __shared__ alignas(16) uint16_t sKV[Bc][SmemStride];
         __shared__ alignas(8) float sO_hi[SplitO ? Br : 1][SmemOStride];
-        __shared__ uint32_t sActive[Warps];
 
         const uint32_t tx = threadIdx.x;
         const uint32_t ty = threadIdx.y;
@@ -1636,13 +1613,7 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, true, IoT> {
                                     if (kc1 < Tk && fa_load_mask(mask, uint64_t(mr1) * Tk + kc1, mask_dtype) != -CUDART_INF_F) any_w = true;
                                 }
                             }
-                            const bool w_active = __any_sync(0xffffffffu, any_w) != 0;
-                            if (tx == 0) sActive[ty] = w_active ? 1u : 0u;
-                            __syncthreads();
-                            uint32_t any_blk = 0u;
-#pragma unroll
-                            for (uint32_t w = 0; w < Warps; ++w) any_blk |= sActive[w];
-                            if (!any_blk) continue;
+                            if (!block_any(any_w, nullptr)) continue;
                         }
 
                         if constexpr (!IsF32Io) {
@@ -1804,11 +1775,7 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, true, IoT> {
                                 if (kc + ws <= q_pos) return -CUDART_INF_F;
                                 if (!causal && q_pos + ws <= kc) return -CUDART_INF_F;
                             }
-                            if (mask) {
-                                const float mv = fa_load_mask(mask, uint64_t(mr) * Tk + kc, mask_dtype);
-                                return (mv != -CUDART_INF_F) ? (sv * scale + mv) : -CUDART_INF_F;
-                            }
-                            return sv * scale;
+                            return fmaf(sv, scale, mask ? fa_load_mask(mask, uint64_t(mr) * Tk + kc, mask_dtype) : 0.0f);
                         };
 
                         float rmax0 = -CUDART_INF_F, rmax1 = -CUDART_INF_F;
@@ -1942,8 +1909,8 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, true, IoT> {
                         }
                     };
 
-                    const float inv_l0 = (l_i[0] == 0.0f) ? 0.0f : (1.0f / l_i[0]);
-                    const float inv_l1 = (l_i[1] == 0.0f) ? 0.0f : (1.0f / l_i[1]);
+                    const float inv_l0 = 1.0f / l_i[0];
+                    const float inv_l1 = 1.0f / l_i[1];
                     if (qr0 < Tq) {
                         IoT *po0 = O + q_head_base + uint64_t(qr0) * q_row_stride;
 #pragma unroll
@@ -1962,7 +1929,8 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, true, IoT> {
                             }
                         }
                         if (LSE && tid_in_grp == 0u) {
-                            LSE[bh_tq + qr0] = (l_i[0] == 0.0f) ? -CUDART_INF_F : (m_i[0] + logf(l_i[0]));
+                            LSE[2 * uint64_t(bh_tq + qr0)] = m_i[0];
+                            LSE[2 * uint64_t(bh_tq + qr0) + 1] = inv_l0;
                         }
                     }
                     if (qr1 < Tq) {
@@ -1983,7 +1951,8 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, true, IoT> {
                             }
                         }
                         if (LSE && tid_in_grp == 0u) {
-                            LSE[bh_tq + qr1] = (l_i[1] == 0.0f) ? -CUDART_INF_F : (m_i[1] + logf(l_i[1]));
+                            LSE[2 * uint64_t(bh_tq + qr1)] = m_i[1];
+                            LSE[2 * uint64_t(bh_tq + qr1) + 1] = inv_l1;
                         }
                     }
                     __syncthreads();
@@ -2129,7 +2098,7 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, false, IoT> {
                                 if (allowed) {
                                     const uint32_t mr = simple_mask ? qr : ((bh_tq + qr) % mask_rows);
                                     const float mv = mask ? fa_load_mask(mask, uint64_t(mr) * Tk + k_col, mask_dtype) : 0.0f;
-                                    sv = (mv != -CUDART_INF_F) ? (sS[ty][r][tx] * scale + mv) : -CUDART_INF_F;
+                                    sv = fmaf(sS[ty][r][tx], scale, mv);
                                 }
                             }
                             const float tmax = combine_subwarp<float, true, warp_size>(sv, host_fscratch);
@@ -2184,14 +2153,14 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, false, IoT> {
                     for (uint32_t r = 0; r < 16u; ++r) {
                         const uint32_t qr = q_base + ty * 16u + r;
                         if (qr < Tq) {
-                            const float lv = sL[ty][r];
-                            const float inv_l = (lv == 0.0f) ? 0.0f : (1.0f / lv);
+                            const float inv_l = 1.0f / sL[ty][r];
                             IoT *po = O + q_head_base + uint64_t(qr) * q_row_stride;
                             for (uint32_t d = tx; d < Dh; d += 32u) {
                                 po[d] = from_f32(sO[ty][r][d] * inv_l);
                             }
                             if (LSE && tx == 0) {
-                                LSE[bh_tq + qr] = (lv == 0.0f) ? -CUDART_INF_F : (sM[ty][r] + logf(lv));
+                                LSE[2 * uint64_t(bh_tq + qr)] = sM[ty][r];
+                                LSE[2 * uint64_t(bh_tq + qr) + 1] = inv_l;
                             }
                         }
                     }
@@ -2507,7 +2476,8 @@ __global__ void flash_attn_varlen_fwd_kernel(
 #pragma unroll
 #endif
                                 for (uint32_t r = 0; r < R; ++r) {
-                                    acc[r][c_reg] = fmaf(sP[ty * R + r][k], vv, acc[r][c_reg]);
+                                    const float pv = sP[ty * R + r][k];
+                                    if (pv != 0.0f) acc[r][c_reg] = fmaf(pv, vv, acc[r][c_reg]);
                                 }
                             }
                         }
@@ -2518,9 +2488,11 @@ __global__ void flash_attn_varlen_fwd_kernel(
                 for (uint32_t r = 0; r < R; ++r) {
                     const uint32_t qr = q_base + ty * R + r;
                     if (qr < Tq) {
-                        const float inv_l = (l_i[r] == 0.0f) ? 0.0f : (1.0f / l_i[r]);
+                        const float inv_l = 1.0f / l_i[r];
                         float *po = O + q_head_base + uint64_t(qr) * q_row_stride;
-                        for (uint32_t c = 0; c < Dh / 32; ++c) po[tx + c * 32u] = acc[r][c] * inv_l;
+                        for (uint32_t c = 0; c < Dh / 32; ++c) {
+                            po[tx + c * 32u] = isfinite(m_i[r]) ? acc[r][c] * inv_l : 0.0f;
+                        }
                         if (LSE && tx == 0) {
                             LSE[uint64_t(q_start + qr) * Hq + h] =
                                 (l_i[r] == 0.0f) ? -CUDART_INF_F : (m_i[r] + logf(l_i[r]));
@@ -2712,7 +2684,7 @@ __global__ void paged_attn_kernel(
                     const float al = (m_w == -CUDART_INF_F || m_new == -CUDART_INF_F)
                                          ? 0.0f
                                          : fast_expf(m_w - m_new);
-                    const float pv = fast_expf(score - m_new);
+                    const float pv = (score == -CUDART_INF_F) ? 0.0f : fast_expf(score - m_new);
                     l_w = l_w * al + pv;
                     m_w = m_new;
                     if (f32_vec4) {
@@ -2812,24 +2784,18 @@ __global__ void paged_attn_kernel(
 #ifdef __CUDACC__
 #pragma unroll
 #endif
-                for (uint32_t w = 0; w < Warps; ++w) {
-                    if (sWarpL[w] > 0.0f) m_all = fmaxf(m_all, sWarpM[w]);
-                }
+                for (uint32_t w = 0; w < Warps; ++w) m_all = fmaxf(m_all, sWarpM[w]);
                 float l_all = 0.0f;
                 float o_all = 0.0f;
-                if (m_all != -CUDART_INF_F) {
 #ifdef __CUDACC__
 #pragma unroll
 #endif
-                    for (uint32_t w = 0; w < Warps; ++w) {
-                        if (sWarpL[w] > 0.0f) {
-                            const float scale_w = fast_expf(sWarpM[w] - m_all);
-                            l_all += sWarpL[w] * scale_w;
-                            o_all = fmaf(sWarpO[w][tid], scale_w, o_all);
-                        }
-                    }
+                for (uint32_t w = 0; w < Warps; ++w) {
+                    const float scale_w = fast_expf(sWarpM[w] - m_all);
+                    l_all += sWarpL[w] * scale_w;
+                    o_all = fmaf(sWarpO[w][tid], scale_w, o_all);
                 }
-                const float out_v = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+                const float out_v = ctx_len ? (o_all / l_all) : 0.0f;
                 store_f32_as_scalar(O, p.out_dtype, q_base + tid, out_v);
             }
             __syncthreads();
@@ -2989,7 +2955,7 @@ __global__ void paged_attn_gqa_kernel(
                             const float m_new = fmaxf(m_w[g], score[g]);
                             const float al = (m_w[g] == -CUDART_INF_F || m_new == -CUDART_INF_F)
                                                  ? 0.0f : fast_expf(m_w[g] - m_new);
-                            const float pv = fast_expf(score[g] - m_new);
+                            const float pv = (score[g] == -CUDART_INF_F) ? 0.0f : fast_expf(score[g] - m_new);
                             l_w[g] = l_w[g] * al + pv;
                             m_w[g] = m_new;
                             if (active_lane) {
@@ -3025,24 +2991,18 @@ __global__ void paged_attn_gqa_kernel(
 #ifdef __CUDACC__
 #pragma unroll
 #endif
-                    for (uint32_t w = 0; w < Warps; ++w) {
-                        if (sWarpL[g][w] > 0.0f) m_all = fmaxf(m_all, sWarpM[g][w]);
-                    }
+                    for (uint32_t w = 0; w < Warps; ++w) m_all = fmaxf(m_all, sWarpM[g][w]);
                     float l_all = 0.0f;
                     float o_all = 0.0f;
-                    if (m_all != -CUDART_INF_F) {
 #ifdef __CUDACC__
 #pragma unroll
 #endif
-                        for (uint32_t w = 0; w < Warps; ++w) {
-                            if (sWarpL[g][w] > 0.0f) {
-                                const float scale_w = fast_expf(sWarpM[g][w] - m_all);
-                                l_all += sWarpL[g][w] * scale_w;
-                                o_all = fmaf(sWarpO[w][tid], scale_w, o_all);
-                            }
-                        }
+                    for (uint32_t w = 0; w < Warps; ++w) {
+                        const float scale_w = fast_expf(sWarpM[g][w] - m_all);
+                        l_all += sWarpL[g][w] * scale_w;
+                        o_all = fmaf(sWarpO[w][tid], scale_w, o_all);
                     }
-                    const float out_v = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+                    const float out_v = ctx_len ? (o_all / l_all) : 0.0f;
                     const uint64_t o_base = (uint64_t(seq) * p.Hq + h0 + g) * p.Dh;
                     store_f32_as_scalar(O, p.out_dtype, o_base + tid, out_v);
                 }
@@ -3090,8 +3050,7 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
         __shared__ alignas(16) uint16_t sKV[Bc][SmemStride];
         __shared__ alignas(8) float sDQ_hi[SplitO ? Br : 1][SmemOStride];
         __shared__ float sD_row[Br];
-        __shared__ float sLse_row[Br];
-        __shared__ uint32_t sActive[Warps];
+        __shared__ float sLse_row[Br][2];
 
         const uint32_t tx = threadIdx.x;
         const uint32_t ty = threadIdx.y;
@@ -3151,7 +3110,8 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
                         if (tx == 0u) {
                             sD_row[lr] = dot;
                             if (qr < Tq && D_out) D_out[bh_tq + qr] = dot;
-                            sLse_row[lr] = (qr < Tq && lse_in) ? lse_in[bh_tq + qr] : -CUDART_INF_F;
+                            sLse_row[lr][0] = (qr < Tq && lse_in) ? lse_in[2 * uint64_t(bh_tq + qr)] : 0.0f;
+                            sLse_row[lr][1] = (qr < Tq && lse_in) ? lse_in[2 * uint64_t(bh_tq + qr) + 1] : 0.0f;
                         }
                     }
                     if constexpr (SplitO) {
@@ -3203,11 +3163,7 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
                             __syncthreads();
                             auto mask_sv = [&](uint32_t qr, uint32_t mr, uint32_t kc, float sv) -> float {
                                 if (qr >= Tq || kc >= Tk) return -CUDART_INF_F;
-                                if (mask) {
-                                    const float mv = fa_load_mask(mask, uint64_t(mr) * Tk + kc, mask_dtype);
-                                    return (mv != -CUDART_INF_F) ? (sv * scale + mv) : -CUDART_INF_F;
-                                }
-                                return sv * scale;
+                                return fmaf(sv, scale, mask ? fa_load_mask(mask, uint64_t(mr) * Tk + kc, mask_dtype) : 0.0f);
                             };
                             float rmax0 = -CUDART_INF_F, rmax1 = -CUDART_INF_F;
 #pragma unroll
@@ -3249,20 +3205,28 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
                             m_i[1] = m_new1;
                         }
                         if (tid_in_grp == 0u) {
-                            const float lse0 = (l_i[0] == 0.0f) ? -CUDART_INF_F : (m_i[0] + logf(l_i[0]));
-                            const float lse1 = (l_i[1] == 0.0f) ? -CUDART_INF_F : (m_i[1] + logf(l_i[1]));
-                            sLse_row[ty * 16u + group_id] = lse0;
-                            sLse_row[ty * 16u + group_id + 8u] = lse1;
-                            if (lse_out && qr0 < Tq) lse_out[bh_tq + qr0] = lse0;
-                            if (lse_out && qr1 < Tq) lse_out[bh_tq + qr1] = lse1;
+                            const uint32_t qr[2] = {qr0, qr1};
+                            for (uint32_t i = 0; i < 2u; ++i) {
+                                if (qr[i] >= Tq) continue;
+                                sLse_row[ty * 16u + group_id + i * 8u][0] = m_i[i];
+                                sLse_row[ty * 16u + group_id + i * 8u][1] = 1.0f / l_i[i];
+                                if (lse_out) {
+                                    lse_out[2 * uint64_t(bh_tq + qr[i])] = m_i[i];
+                                    lse_out[2 * uint64_t(bh_tq + qr[i]) + 1] = 1.0f / l_i[i];
+                                }
+                            }
                         }
                         __syncthreads();
                     }
 
                     const float d_val0 = sD_row[ty * 16u + group_id];
                     const float d_val1 = sD_row[ty * 16u + group_id + 8u];
-                    const float lse_val0 = sLse_row[ty * 16u + group_id];
-                    const float lse_val1 = sLse_row[ty * 16u + group_id + 8u];
+                    const float m0 = sLse_row[ty * 16u + group_id][0];
+                    const float m1 = sLse_row[ty * 16u + group_id + 8u][0];
+                    const float inv_l0 = sLse_row[ty * 16u + group_id][1];
+                    const float inv_l1 = sLse_row[ty * 16u + group_id + 8u][1];
+                    // Such a row gets NaN from its masked keys too.
+                    const bool nan_row = !isfinite(inv_l0 * d_val0) || !isfinite(inv_l1 * d_val1);
 
                     float dq_reg[RegONTiles][4];
 #pragma unroll
@@ -3273,7 +3237,7 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
 
                     for (uint32_t k0 = 0; k0 < Tk; k0 += Bc) {
                         if (mask) {
-                            bool any_w = false;
+                            bool any_w = nan_row;
                             for (uint32_t nt = 0; nt < SNTiles; ++nt) {
                                 const uint32_t kc0 = k0 + nt * 8u + tid_in_grp * 2u;
                                 const uint32_t kc1 = kc0 + 1u;
@@ -3286,12 +3250,7 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
                                     if (kc1 < Tk && fa_load_mask(mask, uint64_t(mr1) * Tk + kc1, mask_dtype) != -CUDART_INF_F) any_w = true;
                                 }
                             }
-                            if (tx == 0u) sActive[ty] = __any_sync(0xffffffffu, any_w) ? 1u : 0u;
-                            __syncthreads();
-                            uint32_t any_blk = 0u;
-#pragma unroll
-                            for (uint32_t w = 0; w < Warps; ++w) any_blk |= sActive[w];
-                            if (!any_blk) continue;
+                            if (!block_any(any_w, nullptr)) continue;
                         }
 
                         // 1) S = Q @ K^T
@@ -3337,11 +3296,10 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
 
                         // 3) Pack dS = P * (dP - D) * scale into register operand A for mma.sync.
                         auto calc_ds = [&](uint32_t qr, uint32_t mr, uint32_t kc,
-                                           float sv, float dpv, float lsev, float dv) -> float {
-                            if (qr >= Tq || kc >= Tk || lsev == -CUDART_INF_F) return 0.0f;
+                                           float sv, float dpv, float m, float inv_l, float dv) -> float {
+                            if (qr >= Tq || kc >= Tk) return 0.0f;
                             const float mv = mask ? fa_load_mask(mask, uint64_t(mr) * Tk + kc, mask_dtype) : 0.0f;
-                            if (mv == -CUDART_INF_F) return 0.0f;
-                            const float pv = fast_expf((sv * scale + mv) - lsev);
+                            const float pv = fast_expf(fmaf(sv, scale, mv) - m) * inv_l;
                             return pv * (dpv - dv) * scale;
                         };
                         uint32_t ds_reg[SNTiles / 2][4];
@@ -3349,10 +3307,10 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
                         for (uint32_t nt = 0; nt < SNTiles; ++nt) {
                             const uint32_t kc0 = k0 + nt * 8u + tid_in_grp * 2u;
                             const uint32_t kc1 = kc0 + 1u;
-                            const float ds00 = calc_ds(qr0, mr0, kc0, s_reg[nt][0], dp_reg[nt][0], lse_val0, d_val0);
-                            const float ds01 = calc_ds(qr0, mr0, kc1, s_reg[nt][1], dp_reg[nt][1], lse_val0, d_val0);
-                            const float ds10 = calc_ds(qr1, mr1, kc0, s_reg[nt][2], dp_reg[nt][2], lse_val1, d_val1);
-                            const float ds11 = calc_ds(qr1, mr1, kc1, s_reg[nt][3], dp_reg[nt][3], lse_val1, d_val1);
+                            const float ds00 = calc_ds(qr0, mr0, kc0, s_reg[nt][0], dp_reg[nt][0], m0, inv_l0, d_val0);
+                            const float ds01 = calc_ds(qr0, mr0, kc1, s_reg[nt][1], dp_reg[nt][1], m0, inv_l0, d_val0);
+                            const float ds10 = calc_ds(qr1, mr1, kc0, s_reg[nt][2], dp_reg[nt][2], m1, inv_l1, d_val1);
+                            const float ds11 = calc_ds(qr1, mr1, kc1, s_reg[nt][3], dp_reg[nt][3], m1, inv_l1, d_val1);
                             const uint32_t kt = nt >> 1;
                             const uint32_t half_off = (nt & 1u) << 1;
                             ds_reg[kt][half_off + 0] = pack2_half16<IsBf16>(ds00, ds01);
@@ -3473,9 +3431,8 @@ struct FlashAttnHalfBwdDkvRunner<Dh, IsBf16, Interleaved, Warps, true> {
         __shared__ alignas(16) uint16_t sQBuf[Br][SmemStride];
         __shared__ alignas(8) float sDK_hi[SplitAcc ? Bc : 1][SmemAccStride];
         __shared__ alignas(8) float sDV_hi[SplitAcc ? Bc : 1][SmemAccStride];
-        __shared__ float sLse[Br];
+        __shared__ float sLse[Br][2];
         __shared__ float sD[Br];
-        __shared__ uint32_t sActive[Warps];
 
         const uint32_t tx = threadIdx.x;
         const uint32_t ty = threadIdx.y;
@@ -3547,8 +3504,16 @@ struct FlashAttnHalfBwdDkvRunner<Dh, IsBf16, Interleaved, Warps, true> {
                         const uint32_t bh_tq = (b * Hq + h) * Tq;
 
                         for (uint32_t q0 = 0; q0 < Tq; q0 += Br) {
+                            bool nan_row = false; // gives NaN to its masked keys too
+                            if (tid < Br) {
+                                const uint32_t qr = q0 + tid;
+                                sLse[tid][0] = (qr < Tq) ? lse[2 * uint64_t(bh_tq + qr)] : 0.0f;
+                                sLse[tid][1] = (qr < Tq) ? lse[2 * uint64_t(bh_tq + qr) + 1] : 0.0f;
+                                sD[tid] = (qr < Tq) ? D[bh_tq + qr] : 0.0f;
+                                nan_row = !isfinite(sLse[tid][1] * sD[tid]);
+                            }
                             if (mask) {
-                                bool any_w = false;
+                                bool any_w = nan_row;
                                 for (uint32_t nt = 0; nt < SNTiles; ++nt) {
                                     const uint32_t qc0 = q0 + nt * 8u + tid_in_grp * 2u;
                                     const uint32_t qc1 = qc0 + 1u;
@@ -3563,18 +3528,7 @@ struct FlashAttnHalfBwdDkvRunner<Dh, IsBf16, Interleaved, Warps, true> {
                                         if (kr1 < Tk && fa_load_mask(mask, uint64_t(mr) * Tk + kr1, mask_dtype) != -CUDART_INF_F) any_w = true;
                                     }
                                 }
-                                if (tx == 0u) sActive[ty] = __any_sync(0xffffffffu, any_w) ? 1u : 0u;
-                                __syncthreads();
-                                uint32_t any_blk = 0u;
-#pragma unroll
-                                for (uint32_t w = 0; w < Warps; ++w) any_blk |= sActive[w];
-                                if (!any_blk) continue;
-                            }
-
-                            if (tid < Br) {
-                                const uint32_t qr = q0 + tid;
-                                sLse[tid] = (qr < Tq) ? lse[bh_tq + qr] : -CUDART_INF_F;
-                                sD[tid] = (qr < Tq) ? D[bh_tq + qr] : 0.0f;
+                                if (!block_any(any_w, nullptr)) continue;
                             }
 
                             // 1) S^T = K @ Q^T
@@ -3621,17 +3575,15 @@ struct FlashAttnHalfBwdDkvRunner<Dh, IsBf16, Interleaved, Warps, true> {
                             auto calc_p_ds = [&](uint32_t kr, uint32_t ql, float sv, float dpv,
                                                  float &p_out, float &ds_out) {
                                 const uint32_t qc = q0 + ql;
-                                const float lsev = sLse[ql];
-                                if (kr >= Tk || qc >= Tq || lsev == -CUDART_INF_F) {
+                                if (kr >= Tk || qc >= Tq) {
                                     p_out = 0.0f; ds_out = 0.0f; return;
                                 }
                                 float mv = 0.0f;
                                 if (mask) {
                                     const uint32_t mr = simple_mask ? qc : ((bh_tq + qc) % mask_rows);
                                     mv = fa_load_mask(mask, uint64_t(mr) * Tk + kr, mask_dtype);
-                                    if (mv == -CUDART_INF_F) { p_out = 0.0f; ds_out = 0.0f; return; }
                                 }
-                                p_out = fast_expf((sv * scale + mv) - lsev);
+                                p_out = fast_expf(fmaf(sv, scale, mv) - sLse[ql][0]) * sLse[ql][1];
                                 ds_out = p_out * (dpv - sD[ql]) * scale;
                             };
                             uint32_t pt_reg[4], dst_reg[4];
@@ -3815,12 +3767,13 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, false> {
                         const float D_i = combine_subwarp<float, false, warp_size>(dot, host_fscratch);
                         if (qr < Tq && D_out && tx == 0u) D_out[bh_tq + qr] = D_i;
 
-                        float lse_i = -CUDART_INF_F;
+                        float m_i = -CUDART_INF_F, inv_l = 0.0f;
                         const uint32_t mr = (mask && qr < Tq) ? (simple_mask ? qr : ((bh_tq + qr) % mask_rows)) : 0u;
                         if (qr < Tq && lse_in) {
-                            lse_i = lse_in[bh_tq + qr];
+                            m_i = lse_in[2 * uint64_t(bh_tq + qr)];
+                            inv_l = lse_in[2 * uint64_t(bh_tq + qr) + 1];
                         } else if (qr < Tq) {
-                            float m_val = -CUDART_INF_F, l_val = 0.0f;
+                            float l_val = 0.0f;
                             const uint16_t *pq = Q + q_head_base + uint64_t(qr) * q_row_stride;
                             for (uint32_t k = 0; k < Tk; ++k) {
                                 const uint16_t *pk = K + kv_base + uint64_t(k) * kv_row_stride;
@@ -3829,20 +3782,20 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, false> {
                                     s_part = fmaf(decode_half16<IsBf16>(pq[d]),
                                                   decode_half16<IsBf16>(pk[d]), s_part);
                                 }
-                                float sv = combine_subwarp<float, false, warp_size>(s_part, host_fscratch) * scale;
-                                if (mask) {
-                                    const float mv = fa_load_mask(mask, uint64_t(mr) * Tk + k, mask_dtype);
-                                    sv = (mv == -CUDART_INF_F) ? -CUDART_INF_F : (sv + mv);
-                                }
-                                const float m_new = fmaxf(m_val, sv);
-                                const float al = (m_val == -CUDART_INF_F || m_new == -CUDART_INF_F)
-                                                     ? 0.0f : fast_expf(m_val - m_new);
+                                const float mv = mask ? fa_load_mask(mask, uint64_t(mr) * Tk + k, mask_dtype) : 0.0f;
+                                const float sv = fmaf(combine_subwarp<float, false, warp_size>(s_part, host_fscratch), scale, mv);
+                                const float m_new = fmaxf(m_i, sv);
+                                const float al = (m_i == -CUDART_INF_F || m_new == -CUDART_INF_F)
+                                                     ? 0.0f : fast_expf(m_i - m_new);
                                 const float pv = (sv == -CUDART_INF_F) ? 0.0f : fast_expf(sv - m_new);
                                 l_val = l_val * al + pv;
-                                m_val = m_new;
+                                m_i = m_new;
                             }
-                            lse_i = (l_val == 0.0f) ? -CUDART_INF_F : (m_val + logf(l_val));
-                            if (lse_out && tx == 0u) lse_out[bh_tq + qr] = lse_i;
+                            inv_l = 1.0f / l_val;
+                            if (lse_out && tx == 0u) {
+                                lse_out[2 * uint64_t(bh_tq + qr)] = m_i;
+                                lse_out[2 * uint64_t(bh_tq + qr) + 1] = inv_l;
+                            }
                         }
 
                         if (qr < Tq) {
@@ -3863,14 +3816,9 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, false> {
                                 }
                                 const float sv = combine_subwarp<float, false, warp_size>(s_part, host_fscratch);
                                 const float dpv = combine_subwarp<float, false, warp_size>(dp_part, host_fscratch);
-                                float dsv = 0.0f;
-                                if (lse_i != -CUDART_INF_F) {
-                                    const float mv = mask ? fa_load_mask(mask, uint64_t(mr) * Tk + k, mask_dtype) : 0.0f;
-                                    if (mv != -CUDART_INF_F) {
-                                        const float pv = fast_expf((sv * scale + mv) - lse_i);
-                                        dsv = pv * (dpv - D_i) * scale;
-                                    }
-                                }
+                                const float mv = mask ? fa_load_mask(mask, uint64_t(mr) * Tk + k, mask_dtype) : 0.0f;
+                                const float pv = fast_expf(fmaf(sv, scale, mv) - m_i) * inv_l;
+                                const float dsv = pv * (dpv - D_i) * scale;
                                 for (uint32_t c = 0; c < Dh / 32; ++c) {
                                     acc[c] = fmaf(dsv, decode_half16<IsBf16>(pk[tx + c * 32u]), acc[c]);
                                 }
@@ -3955,18 +3903,14 @@ struct FlashAttnHalfBwdDkvRunner<Dh, IsBf16, Interleaved, Warps, false> {
                                 const float sv = combine_subwarp<float, false, warp_size>(s_part, host_fscratch);
                                 const float dpv = combine_subwarp<float, false, warp_size>(dp_part, host_fscratch);
                                 if (kr < Tk) {
-                                    const float lsev = lse[bh_tq + q];
-                                    if (lsev != -CUDART_INF_F) {
-                                        const uint32_t mr = simple_mask ? q : ((bh_tq + q) % mask_rows);
-                                        const float mv = mask ? fa_load_mask(mask, uint64_t(mr) * Tk + kr, mask_dtype) : 0.0f;
-                                        if (mv != -CUDART_INF_F) {
-                                            const float pv = fast_expf((sv * scale + mv) - lsev);
-                                            const float dsv = pv * (dpv - D[bh_tq + q]) * scale;
-                                            for (uint32_t c = 0; c < Dh / 32; ++c) {
-                                                acc_dv[c] = fmaf(pv, decode_half16<IsBf16>(pdo[tx + c * 32u]), acc_dv[c]);
-                                                acc_dk[c] = fmaf(dsv, decode_half16<IsBf16>(pq[tx + c * 32u]), acc_dk[c]);
-                                            }
-                                        }
+                                    const float *ml = lse + 2 * uint64_t(bh_tq + q);
+                                    const uint32_t mr = simple_mask ? q : ((bh_tq + q) % mask_rows);
+                                    const float mv = mask ? fa_load_mask(mask, uint64_t(mr) * Tk + kr, mask_dtype) : 0.0f;
+                                    const float pv = fast_expf(fmaf(sv, scale, mv) - ml[0]) * ml[1];
+                                    const float dsv = pv * (dpv - D[bh_tq + q]) * scale;
+                                    for (uint32_t c = 0; c < Dh / 32; ++c) {
+                                        acc_dv[c] = fmaf(pv, decode_half16<IsBf16>(pdo[tx + c * 32u]), acc_dv[c]);
+                                        acc_dk[c] = fmaf(dsv, decode_half16<IsBf16>(pq[tx + c * 32u]), acc_dk[c]);
                                     }
                                 }
                             }
@@ -4084,10 +4028,11 @@ __global__ void flash_attn_varlen_generic_kernel(
             dot_local = fmaf(sQ[d], load_scalar_as_f32(KV, kv_dt, k_off + d), dot_local);
         }
         const float sv = combine_block<float, false>(dot_local, sRed);
+        if (sv == -CUDART_INF_F) continue;
         const float m_new = fmaxf(m_val, sv);
-        const float al = (m_val == -CUDART_INF_F || m_new == -CUDART_INF_F)
+        const float al = (m_val == -CUDART_INF_F)
                              ? 0.0f : fast_expf(m_val - m_new);
-        float pv = (sv == -CUDART_INF_F) ? 0.0f : fast_expf(sv - m_new);
+        float pv = fast_expf(sv - m_new);
         l_val = l_val * al + pv;
         m_val = m_new;
         if (dropout_p > 0.0f && pv != 0.0f) {
@@ -4096,12 +4041,13 @@ __global__ void flash_attn_varlen_generic_kernel(
             pv = (u < dropout_p) ? 0.0f : (pv * drop_scale);
         }
         for (uint32_t d = threadIdx.x; d < Dh; d += blockDim.x) {
-            sO[d] = fmaf(pv, load_scalar_as_f32(KV, kv_dt, v_off + d), sO[d] * al);
+            const float prev = sO[d] * al;
+            sO[d] = pv != 0.0f ? fmaf(pv, load_scalar_as_f32(KV, kv_dt, v_off + d), prev) : prev;
         }
     }
-    const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    const float inv_l = 1.0f / l_val;
     for (uint32_t d = threadIdx.x; d < Dh; d += blockDim.x) {
-        store_f32_as_scalar(O, out_dt, q_off + d, sO[d] * inv_l);
+        store_f32_as_scalar(O, out_dt, q_off + d, isfinite(m_val) ? sO[d] * inv_l : 0.0f);
     }
 }
 

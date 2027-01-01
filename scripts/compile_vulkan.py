@@ -24,7 +24,6 @@ SHADER_SPECS = (
     ("fused", "vulkan1.1"),
     ("attention", "vulkan1.1"),
     ("optimizer", "vulkan1.1"),
-    ("attention_bwd", "vulkan1.1"),
     ("f64_ops", "vulkan1.1"),
     ("storage16", "vulkan1.2"),
     ("gemm_coopmat", "vulkan1.3"),

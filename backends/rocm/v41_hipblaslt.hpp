@@ -18,15 +18,6 @@
 namespace heme {
 namespace rocm_dev {
 
-enum RocmGemmEpilogue : uint32_t {
-    kRocmEpiNone = 0u,
-    kRocmEpiBias = 1u,
-    kRocmEpiRelu = 2u,
-    kRocmEpiReluBias = 3u,
-    kRocmEpiGelu = 4u,
-    kRocmEpiGeluBias = 5u
-};
-
 #if HEME_ROCM_HAS_HIPBLASLT
 inline bool rocm_hip_dtype_fp8(uint32_t dt, hipDataType &out) {
 // HIP_R_8F_E4M3 / HIP_R_8F_E5M2 are enum values (not preprocessor macros), introduced in ROCm 6.3+.
@@ -72,12 +63,12 @@ struct HipblasLtHelper {
         if (handle) { (void)hipblasLtDestroy(handle); handle = nullptr; }
     }
 
-    // Row-major C[m, n] = op(A)[m, k] * op(B)[k, n] (+ optional bias & ReLU/GELU epilogue)
+    // Row-major C[m, n] = op(A)[m, k] * op(B)[k, n] (+ optional bias)
     // mapped to col-major C^T[n, m] = op(B)^T[n, k] * op(A)^T[k, m].
     bool try_gemm(hipStream_t stream, uint32_t a_dt, uint32_t b_dt, uint32_t out_dt,
                   int64_t m, int64_t n, int64_t k, bool trans_a, bool trans_b,
                   const void *a, const void *b, void *out,
-                  const void *bias = nullptr, RocmGemmEpilogue epi = kRocmEpiNone,
+                  const void *bias = nullptr,
                   int64_t batch_count = 1, int64_t stride_a = 0, int64_t stride_b = 0,
                   int64_t stride_c = 0) {
         if (!handle && init() != HE_OK) return false;
@@ -106,20 +97,11 @@ struct HipblasLtHelper {
             hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_TRANSB, &op_a, sizeof(op_a)) != HIPBLAS_STATUS_SUCCESS) {
             cleanup(); return false;
         }
-        if (epi != kRocmEpiNone) {
-            hipblasLtEpilogue_t ep = HIPBLASLT_EPILOGUE_DEFAULT;
-            if (epi == kRocmEpiBias) ep = HIPBLASLT_EPILOGUE_BIAS;
-            else if (epi == kRocmEpiRelu) ep = HIPBLASLT_EPILOGUE_RELU;
-            else if (epi == kRocmEpiReluBias) ep = HIPBLASLT_EPILOGUE_RELU_BIAS;
-            else if (epi == kRocmEpiGelu) ep = HIPBLASLT_EPILOGUE_GELU;
-            else if (epi == kRocmEpiGeluBias) ep = HIPBLASLT_EPILOGUE_GELU_BIAS;
-            if (hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep)) != HIPBLAS_STATUS_SUCCESS) {
+        if (bias != nullptr) {
+            const hipblasLtEpilogue_t ep = HIPBLASLT_EPILOGUE_BIAS;
+            if (hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep)) != HIPBLAS_STATUS_SUCCESS ||
+                hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)) != HIPBLAS_STATUS_SUCCESS) {
                 cleanup(); return false;
-            }
-            if (bias != nullptr) {
-                if (hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)) != HIPBLAS_STATUS_SUCCESS) {
-                    cleanup(); return false;
-                }
             }
         }
 
@@ -170,7 +152,7 @@ struct HipblasLtHelper {
     bool try_gemm(hipStream_t, uint32_t, uint32_t, uint32_t,
                   int64_t, int64_t, int64_t, bool, bool,
                   const void *, const void *, void *,
-                  const void * = nullptr, RocmGemmEpilogue = kRocmEpiNone,
+                  const void * = nullptr,
                   int64_t = 1, int64_t = 0, int64_t = 0, int64_t = 0) {
         return false;
     }

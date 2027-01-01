@@ -259,7 +259,7 @@ void store_scalar_out(uint base_byte, uint dt, uint idx, float v) {
             buf_out_u[(base_byte >> 2u) + idx] = uint(int(v));
             return;
         case DTYPE_U32:
-            buf_out_u[(base_byte >> 2u) + idx] = uint(max(v, 0.0));
+            buf_out_u[(base_byte >> 2u) + idx] = uint(v > 0.0 ? v : 0.0);
             return;
         case DTYPE_I64: {
             uvec2 iv = f32_to_i64(v);
@@ -1117,25 +1117,21 @@ void run_grouped_gemm(VkOpSpec sp) {
 
 // --- OP_PAGED_ATTN (Subgroup-accelerated GQA + sliding window + arbitrary Dh <= 256) ---
 
-void merge_and_store_attn_warps(uint tid, uint Dh, uint o_off, uint o_dt, uint q_base) {
+// Stores the sum of the 8 warps, or `no_max` if the largest score is not finite. A sum of weights of NaN makes the row NaN.
+void merge_and_store_attn_warps(uint tid, uint Dh, uint o_off, uint o_dt, uint q_base, float no_max) {
     if (tid < Dh) {
         float m_all = -heme_inf();
-        for (uint w = 0u; w < 8u; ++w) {
-            if (s_pool[520u + w] > 0.0) m_all = max(m_all, s_pool[512u + w]);
-        }
+        for (uint w = 0u; w < 8u; ++w) m_all = heme_max_nan(m_all, s_pool[512u + w]);
         float l_all = 0.0;
         float o_all = 0.0;
-        if (m_all != -heme_inf()) {
-            for (uint w = 0u; w < 8u; ++w) {
-                float lw = s_pool[520u + w];
-                if (lw > 0.0) {
-                    float sw = exp(s_pool[512u + w] - m_all);
-                    l_all += lw * sw;
-                    o_all = fma(s_pool[528u + w * 256u + tid], sw, o_all);
-                }
-            }
+        for (uint w = 0u; w < 8u; ++w) {
+            float m_w = s_pool[512u + w];
+            float l_w = s_pool[520u + w];
+            float sw = (m_w == -heme_inf()) ? 0.0 : exp(m_w - m_all);
+            l_all += heme_isnan(l_w) ? l_w : l_w * sw;
+            o_all = fma(s_pool[528u + w * 256u + tid], sw, o_all);
         }
-        store_scalar_out(o_off, o_dt, q_base + tid, (l_all > 0.0) ? (o_all / l_all) : 0.0);
+        store_scalar_out(o_off, o_dt, q_base + tid, heme_isfinite(m_all) ? (o_all / l_all) : no_max);
     }
     barrier();
 }
@@ -1188,6 +1184,7 @@ void run_paged_attn(VkOpSpec sp) {
             for (uint c = 0u; c < 8u; ++c) acc[c] = 0.0;
             float m_w = -heme_inf();
             float l_w = 0.0;
+            bool has_key = false;
 
             for (uint t_base = start_tok; t_base < ctx_len; t_base += 8u) {
                 uint tok = t_base + ty;
@@ -1218,9 +1215,10 @@ void run_paged_attn(VkOpSpec sp) {
                 float score = row32_sum_f(dot, tx, ty);
 
                 if (valid_blk) {
-                    float m_new = max(m_w, score);
-                    float al = (m_w == -heme_inf() || m_new == -heme_inf()) ? 0.0 : exp(m_w - m_new);
-                    float pv = exp(score - m_new);
+                    has_key = true;
+                    float m_new = heme_max_nan(m_w, score);
+                    float al = (m_w == -heme_inf()) ? 0.0 : exp(m_w - m_new);
+                    float pv = (score == -heme_inf()) ? 0.0 : exp(score - m_new);
                     l_w = l_w * al + pv;
                     m_w = m_new;
                     for (uint c = 0u; c < d_iters; ++c) {
@@ -1233,6 +1231,7 @@ void run_paged_attn(VkOpSpec sp) {
             }
 
             if (tx == 0u) {
+                s_pool[288u + ty] = has_key ? 1.0 : 0.0;
                 s_pool[512u + ty] = m_w;
                 s_pool[520u + ty] = l_w;
             }
@@ -1241,7 +1240,9 @@ void run_paged_attn(VkOpSpec sp) {
                 if (d < Dh) s_pool[528u + ty * 256u + d] = acc[c];
             }
             barrier();
-            merge_and_store_attn_warps(tid, Dh, o_off, o_dt, q_base);
+            float keys = 0.0;
+            for (uint w = 0u; w < 8u; ++w) keys += s_pool[288u + w];
+            merge_and_store_attn_warps(tid, Dh, o_off, o_dt, q_base, (keys > 0.0) ? heme_nan() : 0.0);
         }
     }
 }
@@ -1299,6 +1300,7 @@ void run_flash_attn_varlen(VkOpSpec sp) {
                 for (uint c = 0u; c < 8u; ++c) acc[c] = 0.0;
                 float m_w = -heme_inf();
                 float l_w = 0.0;
+                bool has_nan = false;
 
                 for (uint k_base = 0u; k_base < Tk; k_base += 8u) {
                     uint kr = k_base + ty;
@@ -1320,9 +1322,12 @@ void run_flash_attn_varlen(VkOpSpec sp) {
                         }
                     }
                     float score = row32_sum_f(dot, tx, ty);
-                    if (allowed) {
-                        float m_new = max(m_w, score);
-                        float al = (m_w == -heme_inf() || m_new == -heme_inf()) ? 0.0 : exp(m_w - m_new);
+                    if (!allowed) score = -heme_inf();
+                    if (heme_isnan(score)) {
+                        has_nan = true;
+                    } else if (score != -heme_inf()) {
+                        float m_new = (score > m_w) ? score : m_w;
+                        float al = (m_w == -heme_inf()) ? 0.0 : exp(m_w - m_new);
                         float pv = exp(score - m_new);
                         l_w = l_w * al + pv;
                         m_w = m_new;
@@ -1334,7 +1339,9 @@ void run_flash_attn_varlen(VkOpSpec sp) {
                         for (uint c = 0u; c < d_iters; ++c) {
                             uint d = tx + c * 32u;
                             if (d < Dh) {
-                                acc[c] = fma(eff_p, load_scalar_b(b_off, kv_dt, v_elem + d), acc[c] * al);
+                                // a weight of 0 skips the value, even if that is NaN or infinite
+                                float v = (eff_p == 0.0) ? 0.0 : load_scalar_b(b_off, kv_dt, v_elem + d);
+                                acc[c] = fma(eff_p, v, acc[c] * al);
                             }
                         }
                     }
@@ -1342,14 +1349,14 @@ void run_flash_attn_varlen(VkOpSpec sp) {
 
                 if (tx == 0u) {
                     s_pool[512u + ty] = m_w;
-                    s_pool[520u + ty] = l_w;
+                    s_pool[520u + ty] = has_nan ? heme_nan() : l_w;
                 }
                 for (uint c = 0u; c < d_iters; ++c) {
                     uint d = tx + c * 32u;
                     if (d < Dh) s_pool[528u + ty * 256u + d] = acc[c];
                 }
                 barrier();
-                merge_and_store_attn_warps(tid, Dh, o_off, o_dt, q_base);
+                merge_and_store_attn_warps(tid, Dh, o_off, o_dt, q_base, 0.0);
             }
         }
     }

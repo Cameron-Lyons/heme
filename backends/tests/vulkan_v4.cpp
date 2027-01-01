@@ -1085,7 +1085,7 @@ void test_vulkan_v41_features(const HemeApi *vk, const HemeApi *ref) {
         }
     }
 
-    // 4. FlashAttention backward (`try_fuse_flash_attn_bwd` + `attention_bwd.comp`) parity vs reference!
+    // 4. Attention gradient parity vs reference!
     {
         constexpr uint64_t H = 2, T = 20, Dh = 32;
         std::vector<float> Q(H * T * Dh), K(H * T * Dh), V(H * T * Dh), dO(H * T * Dh), mask(T * T, 0.0f);
@@ -1318,6 +1318,6 @@ int main(int argc, char **argv) {
 
     close_lib(ref_lib);
     close_lib(vk_lib);
-    std::puts("Passed comprehensive Vulkan ABI v4.1 parity, GEMM, coopmat, FlashAttn bwd, fusion, replay, and collective tests.");
+    std::puts("Passed comprehensive Vulkan ABI v4.1 parity, GEMM, coopmat, attention gradient, fusion, replay, and collective tests.");
     return 0;
 }
