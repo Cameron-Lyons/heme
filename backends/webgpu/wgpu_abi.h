@@ -192,6 +192,7 @@ typedef struct WGPUDeviceDescriptor {
     WGPUQueueDescriptor defaultQueue;
     void *deviceLostCallback;
     void *deviceLostUserdata;
+    void *uncapturedErrorCallbackInfo[3];
 } WGPUDeviceDescriptor;
 
 typedef struct WGPUBufferDescriptor {
@@ -226,7 +227,7 @@ typedef struct WGPUBindGroupLayoutEntry {
     uint32_t binding;
     WGPUFlags visibility;
     WGPUBufferBindingLayout buffer;
-    uint8_t reserved_layouts[128];
+    uint8_t other_layouts[64]; // sampler, texture and storageTexture, unused
 } WGPUBindGroupLayoutEntry;
 
 typedef struct WGPUBindGroupLayoutDescriptor {

@@ -276,6 +276,8 @@ struct WgSharedDevice {
     WGPUBuffer dummy_buf = nullptr;
     WGPUBuffer spec_buf = nullptr;
     WGPUBuffer val_buf = nullptr;
+    WGPUBuffer alias_buf = nullptr; // the output of an op that also reads its output buffer
+    uint64_t alias_bytes = 0;
     uint64_t mem_bytes = 256ULL * 1024ULL * 1024ULL;
     std::string name = "WebGPU Adapter";
     std::mutex exec_mu;
@@ -306,7 +308,7 @@ struct WgSharedDevice {
         auto rel_b = [&](WGPUBuffer &b) {
             if (b) { wg.wgpuBufferDestroy(b); wg.wgpuBufferRelease(b); b = nullptr; }
         };
-        rel_b(val_buf); rel_b(spec_buf); rel_b(dummy_buf);
+        rel_b(alias_buf); rel_b(val_buf); rel_b(spec_buf); rel_b(dummy_buf);
         if (pl) wg.wgpuPipelineLayoutRelease(pl);
         if (bgl) wg.wgpuBindGroupLayoutRelease(bgl);
         if (shader) wg.wgpuShaderModuleRelease(shader);
@@ -647,10 +649,8 @@ struct WgDeviceRegistry {
         }
         if (found && entry.owns_buf && entry.buf) {
             auto &wg = WgpuApi::get();
-            if (wg.lib) {
-                wg.wgpuBufferDestroy(entry.buf);
-                wg.wgpuBufferRelease(entry.buf);
-            }
+            // Not destroyed: a DLPack import may hold another reference.
+            if (wg.lib) wg.wgpuBufferRelease(entry.buf);
         }
     }
 };
@@ -720,6 +720,28 @@ inline int dispatch_wg_op(WgSharedDevice &sd, const HemeSpec &s,
                           WGPUBuffer bo, uint64_t oo, size_t szo, uint32_t dto,
                           uint32_t math_mode, uint32_t aux = 0u) {
     auto &wg = WgpuApi::get();
+    // A dispatch may not read and write one buffer: write to another one and copy the result.
+    WGPUBuffer dst = nullptr;
+    const uint64_t dst_off = oo;
+    uint64_t dst_bytes = 0;
+    if (bo && (bo == ba || bo == bb || bo == bc)) {
+        if (!dtype_byte_size(dto, s.count, dst_bytes)) return HE_INVALID;
+        dst_bytes = (dst_bytes + 3ULL) & ~3ULL;
+        if (sd.alias_bytes < dst_bytes) { // the queue runs ops in order, so they can share it
+            WGPUBufferDescriptor bd{};
+            bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+            bd.size = dst_bytes;
+            WGPUBuffer grown = wg.wgpuDeviceCreateBuffer(sd.device, &bd);
+            if (!grown) return HE_ALLOC;
+            if (sd.alias_buf) wg.wgpuBufferRelease(sd.alias_buf);
+            sd.alias_buf = grown;
+            sd.alias_bytes = dst_bytes;
+        }
+        dst = bo;
+        bo = sd.alias_buf;
+        oo = 0;
+        szo = static_cast<size_t>(dst_bytes);
+    }
     WgOpSpec sp{};
     sp.op = static_cast<uint32_t>(s.op);
     sp.rank = static_cast<uint32_t>(s.rank);
@@ -804,6 +826,7 @@ inline int dispatch_wg_op(WgSharedDevice &sd, const HemeSpec &s,
     wg.wgpuComputePassEncoderDispatchWorkgroups(pass, std::max(gx, 1u), gy, gz);
     wg.wgpuComputePassEncoderEnd(pass);
     wg.wgpuComputePassEncoderRelease(pass);
+    if (dst) wg.wgpuCommandEncoderCopyBufferToBuffer(enc, bo, 0, dst, dst_off, dst_bytes);
     WGPUCommandBuffer cb = wg.wgpuCommandEncoderFinish(enc, nullptr);
     wg.wgpuQueueSubmit(sd.queue, 1, &cb);
     wg.wgpuCommandBufferRelease(cb);
@@ -1327,34 +1350,7 @@ struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps>
     static int exec_eager_op(int32_t dev_ord, const HemeSpec *spec,
                              void *const *in_bufs, size_t in_count,
                              void *out_buf, uint32_t math_mode) {
-        if (!spec || !out_buf) return HE_INVALID;
-        auto *oh = static_cast<WgBufHandle *>(out_buf);
-        if (!oh->storage || !oh->storage->dev) return HE_INVALID;
-        std::shared_ptr<WgSharedDevice> sd;
-        HE_TRY(WgDeviceRegistry::get().get_device(dev_ord, sd));
-        auto get_in = [&](size_t idx, WGPUBuffer &b, size_t &sz, uint32_t &dt) -> bool {
-            if (idx >= in_count || !in_bufs || !in_bufs[idx]) return false;
-            auto *ih = static_cast<WgBufHandle *>(in_bufs[idx]);
-            if (!ih->storage) return false;
-            b = ih->storage->buf;
-            sz = ih->storage->alloc_bytes;
-            dt = ih->storage->dtype;
-            return true;
-        };
-        WGPUBuffer ba = nullptr, bb = nullptr, bc = nullptr;
-        size_t sza = 0, szb = 0, szc = 0;
-        uint32_t dta = HE_DTYPE_F32, dtb = HE_DTYPE_F32, dtc = HE_DTYPE_F32;
-        if (has_a_operand(*spec) && !get_in(0, ba, sza, dta)) return HE_INVALID;
-        if (has_b_operand(*spec) && !get_in(1, bb, szb, dtb)) return HE_INVALID;
-        if (has_c_operand(*spec) && !get_in(2, bc, szc, dtc)) return HE_INVALID;
-        const uint32_t aux = (spec->op == HE_QMATMUL && spec->flags == HE_QUANT_W8A8 &&
-                              in_count > 2 && in_bufs && in_bufs[2] &&
-                              static_cast<WgBufHandle *>(in_bufs[2])->storage &&
-                              static_cast<WgBufHandle *>(in_bufs[2])->storage->count == 2) ? 1u : 0u;
-        std::lock_guard<std::mutex> lock(sd->exec_mu);
-        HE_TRY(dispatch_wg_op(*sd, *spec, ba, 0, sza, dta, bb, 0, szb, dtb, bc, 0, szc, dtc,
-                              oh->storage->buf, 0, oh->storage->alloc_bytes, oh->storage->dtype, math_mode, aux));
-        return sd->wait_queue_done();
+        return exec_eager_as_graph<WebGpuRuntime, WgBufHandle>(dev_ord, spec, in_bufs, in_count, out_buf, math_mode);
     }
 
     // --- ABI v4.1 Pinned Host Staging, DLPack kDLWebGPU, IPC Handles ---
@@ -1438,11 +1434,7 @@ struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps>
 
     static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
         auto *h = static_cast<WgBufHandle *>(buf);
-        if (!h || !h->storage || !len_inout) return HE_INVALID;
-        if (!handle_out || *len_inout < sizeof(WgIpcPayload)) {
-            *len_inout = sizeof(WgIpcPayload);
-            return handle_out ? HE_INVALID : HE_OK;
-        }
+        if (!h || !h->storage || *len_inout < HEME_IPC_HANDLE_SIZE) return HE_INVALID;
         uint64_t tok = 0;
         {
             auto &ir = WgIpcRegistry::get();
@@ -1461,8 +1453,9 @@ struct WebGpuRuntime : HostCommAdapter<HE_KIND_WEBGPU, WebGpuRuntime, WgCommOps>
         p.dev = h->storage->dev->ordinal;
         p.token = tok;
         p.bytes = h->storage->bytes;
+        std::memset(handle_out, 0, HEME_IPC_HANDLE_SIZE);
         std::memcpy(handle_out, &p, sizeof(p));
-        *len_inout = sizeof(p);
+        *len_inout = HEME_IPC_HANDLE_SIZE;
         return HE_OK;
     }
 

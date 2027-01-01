@@ -137,7 +137,7 @@ const QUANT_W8A8: u32       = 2u;
 const QUANT_Q4_0: u32       = 3u;
 const QUANT_Q8_0: u32       = 4u;
 
-const NF4_LUT = array<f32, 16>(
+var<private> NF4_LUT: array<f32, 16> = array<f32, 16>( // not const: Naga indexes only variables dynamically
     -1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453,
     -0.28444138169288635, -0.18477343022823334, -0.09105003625154495, 0.0,
     0.07958029955625534, 0.16093020141124725, 0.24611230194568634, 0.33791524171829224,
@@ -294,21 +294,36 @@ fn f64_bits_to_f32(bits: vec2<u32>) -> f32 {
     if (e == 0u) { return bitcast<f32>(s); }
     let e32 = i32(e) - 1023 + 127;
     if (e32 >= 255) { return bitcast<f32>(s | 0x7f800000u); }
-    if (e32 <= 0) { return bitcast<f32>(s); }
+    if (e32 <= 0) { // subnormal: fewer bits
+        let shift = u32(1 - e32);
+        if (shift > 24u) { return bitcast<f32>(s); }
+        let sig = 0x00800000u | (m_hi << 3u) | (bits.x >> 29u);
+        let m = sig >> shift;
+        let half_ulp = 1u << shift;
+        let lost = ((sig & (half_ulp - 1u)) << 1u) | select(0u, 1u, (bits.x & 0x1fffffffu) != 0u); // in half bits of sig
+        return bitcast<f32>((s | m) + select(0u, 1u, lost > half_ulp || (lost == half_ulp && (m & 1u) != 0u)));
+    }
     let m23 = (m_hi << 3u) | (bits.x >> 29u);
-    return bitcast<f32>(s | (u32(e32) << 23u) | (m23 & 0x007fffffu));
+    let rest = bits.x & 0x1fffffffu;
+    let up = rest > 0x10000000u || (rest == 0x10000000u && (m23 & 1u) != 0u); // to nearest, ties to even
+    return bitcast<f32>((s | (u32(e32) << 23u) | (m23 & 0x007fffffu)) + select(0u, 1u, up));
 }
 
 fn f32_to_f64_bits(x: f32) -> vec2<u32> {
     let b = bitcast<u32>(x);
     let s = b & 0x80000000u;
     let e = (b >> 23u) & 0xffu;
-    let m = b & 0x7fffffu;
+    var m = b & 0x7fffffu;
     if (e == 255u) {
         return vec2<u32>(0u, s | 0x7ff00000u | select(0u, 0x00080000u, m != 0u));
     }
-    if (e == 0u) { return vec2<u32>(0u, s); }
-    let e64 = e - 127u + 1023u;
+    var e64 = e + 896u;
+    if (e == 0u) { // subnormal
+        if (m == 0u) { return vec2<u32>(0u, s); }
+        let shift = countLeadingZeros(m) - 8u;
+        m = (m << shift) & 0x7fffffu;
+        e64 = 897u - shift;
+    }
     return vec2<u32>(m << 29u, s | (e64 << 20u) | (m >> 3u));
 }
 
@@ -345,6 +360,60 @@ fn i64_lt(a: vec2<u32>, b: vec2<u32>) -> bool {
     let sa = bitcast<i32>(a.y);
     let sb = bitcast<i32>(b.y);
     return (sa < sb) || (sa == sb && a.x < b.x);
+}
+
+fn u64_shr(a: vec2<u32>, s: u32) -> vec2<u32> {
+    if (s == 0u) { return a; }
+    if (s >= 32u) { return vec2<u32>(a.y >> (s - 32u), 0u); }
+    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+fn u64_shl(a: vec2<u32>, s: u32) -> vec2<u32> {
+    if (s == 0u) { return a; }
+    if (s >= 32u) { return vec2<u32>(0u, a.x << (s - 32u)); }
+    return vec2<u32>(a.x << s, (a.y << s) | (a.x >> (32u - s)));
+}
+
+fn u64_to_f32(v: vec2<u32>) -> f32 {
+    if (v.y == 0u) { return f32(v.x); }
+    // Keeps the top 32 bits, with the lowest one set if any bit below them is, so it rounds once.
+    let s = firstLeadingBit(v.y) + 1u;
+    let top = u64_shr(v, s).x | select(0u, 1u, (v.x << (32u - s)) != 0u);
+    return f32(top) * bitcast<f32>((127u + s) << 23u);
+}
+
+fn int64_to_f64_bits(x: vec2<u32>, is_unsigned: bool) -> vec2<u32> {
+    if (x.x == 0u && x.y == 0u) { return x; }
+    let sgn = select(x.y & 0x80000000u, 0u, is_unsigned);
+    let v = select(x, u64_sub(vec2<u32>(0u, 0u), x), sgn != 0u);
+    let msb = select(firstLeadingBit(v.x), 32u + firstLeadingBit(v.y), v.y != 0u);
+    var m: vec2<u32>;
+    if (msb <= 52u) {
+        m = u64_shl(v, 52u - msb);
+    } else {
+        let s = msb - 52u; // 1..11, so the lost bits are all in v.x
+        m = u64_shr(v, s);
+        let lost = v.x & ((1u << s) - 1u);
+        let half_ulp = 1u << (s - 1u);
+        if (lost > half_ulp || (lost == half_ulp && (m.x & 1u) != 0u)) { m = u64_add(m, vec2<u32>(1u, 0u)); }
+    }
+    // Adding the exponent lets a mantissa that rounded up to 2^53 carry into it.
+    return vec2<u32>(m.x, sgn | (m.y + ((msb + 1022u) << 20u)));
+}
+
+fn f64_bits_to_int64(bits: vec2<u32>, is_unsigned: bool) -> vec2<u32> {
+    let neg = (bits.y & 0x80000000u) != 0u;
+    var e = (bits.y >> 20u) & 0x7ffu;
+    var m = vec2<u32>(bits.x, (bits.y & 0x000fffffu) | 0x00100000u);
+    if (e < 1023u || (neg && is_unsigned)) { return vec2<u32>(0u, 0u); }
+    if (e == 0x7ffu && (m.x != 0u || m.y != 0x00100000u)) { return vec2<u32>(0u, 0u); }
+    e = e - 1023u;
+    if (e >= select(63u, 64u, is_unsigned)) {
+        if (is_unsigned) { return vec2<u32>(0xffffffffu, 0xffffffffu); }
+        return select(vec2<u32>(0xffffffffu, 0x7fffffffu), vec2<u32>(0u, 0x80000000u), neg);
+    }
+    if (e >= 52u) { m = u64_shl(m, e - 52u); } else { m = u64_shr(m, 52u - e); }
+    return select(m, u64_sub(vec2<u32>(0u, 0u), m), neg);
 }
 
 fn is_int_dt(dt: u32) -> bool {
@@ -396,13 +465,15 @@ fn load_f32_src(which: u32, base_byte: u32, dt: u32, idx: u32) -> f32 {
             let w = (base_byte >> 2u) + (idx << 1u);
             let lo = read_u32_src(which, w);
             let hi = read_u32_src(which, w + 1u);
-            return f32(bitcast<i32>(hi)) * 4294967296.0 + f32(lo);
+            let v = vec2<u32>(lo, hi);
+            if ((hi & 0x80000000u) != 0u) { return -u64_to_f32(u64_sub(vec2<u32>(0u, 0u), v)); }
+            return u64_to_f32(v);
         }
         case DT_U64: {
             let w = (base_byte >> 2u) + (idx << 1u);
             let lo = read_u32_src(which, w);
             let hi = read_u32_src(which, w + 1u);
-            return f32(hi) * 4294967296.0 + f32(lo);
+            return u64_to_f32(vec2<u32>(lo, hi));
         }
         case DT_F64: {
             let w = (base_byte >> 2u) + (idx << 1u);
@@ -436,7 +507,8 @@ fn load_i64_src(which: u32, base_byte: u32, dt: u32, idx: u32) -> vec2<u32> {
             let s = select(0u, 0xffffffffu, b >= 128u);
             return vec2<u32>(b | (s & 0xffffff00u), s);
         }
-        case DT_U8, DT_BOOL: { return vec2<u32>(read_byte_src(which, base_byte + idx), 0u); }
+        case DT_U8: { return vec2<u32>(read_byte_src(which, base_byte + idx), 0u); }
+        case DT_BOOL: { return vec2<u32>(select(0u, 1u, read_byte_src(which, base_byte + idx) != 0u), 0u); }
         default: {
             let iv = i32(load_f32_src(which, base_byte, dt, idx));
             return vec2<u32>(bitcast<u32>(iv), select(0u, 0xffffffffu, iv < 0));
@@ -529,14 +601,22 @@ fn store_f32_out(base_byte: u32, dt: u32, idx: u32, v: f32) {
         case DT_U32: { store_u32_out((base_byte >> 2u) + idx, select(0u, u32(v), v > 0.0)); }
         case DT_BOOL: {
             let bo = base_byte + idx;
-            store_subword_atomic(bo >> 2u, (bo & 3u) * 8u, 0xffu, select(0u, 1u, v != 0.0));
+            store_subword_atomic(bo >> 2u, (bo & 3u) * 8u, 0xffu, select(1u, 0u, v == 0.0));
         }
         case DT_I64: {
-            let iv = i32(v);
-            store_i64_out(base_byte, dt, idx, vec2<u32>(bitcast<u32>(iv), select(0u, 0xffffffffu, iv < 0)));
+            let hi = floor(abs(v) / 4294967296.0);
+            let mag = vec2<u32>(u32(abs(v) - hi * 4294967296.0), u32(hi));
+            let bits = select(mag, u64_sub(vec2<u32>(0u, 0u), mag), v < 0.0);
+            let w = (base_byte >> 2u) + (idx << 1u);
+            store_u32_out(w, bits.x);
+            store_u32_out(w + 1u, bits.y);
         }
         case DT_U64: {
-            store_i64_out(base_byte, dt, idx, vec2<u32>(select(0u, u32(v), v > 0.0), 0u));
+            let x = max(v, 0.0);
+            let hi = floor(x / 4294967296.0);
+            let w = (base_byte >> 2u) + (idx << 1u);
+            store_u32_out(w, u32(x - hi * 4294967296.0));
+            store_u32_out(w + 1u, u32(hi));
         }
         case DT_F64: {
             let bits = f32_to_f64_bits(v);
@@ -546,6 +626,48 @@ fn store_f32_out(base_byte: u32, dt: u32, idx: u32, v: f32) {
         }
         default: {}
     }
+}
+
+// The type an integer goes through when the operand that is not copied has it: DT_F32, DT_F64 or none.
+var<private> copy_via: u32 = DT_I64;
+
+fn set_copy_via(x: u32, y: u32) {
+    if (x == DT_F64 || y == DT_F64) { copy_via = DT_F64; }
+    else if (!is_int_dt(x) || !is_int_dt(y)) { copy_via = DT_F32; }
+}
+
+// Copies and converts exactly. Arithmetic on F64 has F32 precision: WGSL has no f64.
+fn copy_out(idx: u32, which: u32, base_byte: u32, dt: u32, src: u32) {
+    let to_int = is_int_dt(sp.out_dt);
+    if (is_int_dt(dt) && ((to_int && copy_via != DT_F32) || sp.out_dt == DT_F64)) {
+        var v = load_i64_src(which, base_byte, dt, src);
+        if (to_int && copy_via == DT_F64) {
+            v = f64_bits_to_int64(int64_to_f64_bits(v, is_unsigned_dt(dt)), sp.out_dt == DT_U64);
+        }
+        if (to_int) { store_i64_out(sp.out_off, sp.out_dt, idx, v); }
+        else { store_i64_out(sp.out_off, DT_I64, idx, int64_to_f64_bits(v, is_unsigned_dt(dt))); }
+    } else if (dt == DT_F64 && (to_int || sp.out_dt == DT_F64)) {
+        let bits = load_i64_src(which, base_byte, DT_I64, src);
+        if (sp.out_dt == DT_F64) { store_i64_out(sp.out_off, DT_I64, idx, bits); }
+        else if (sp.out_dt == DT_BOOL) { store_i64_out(sp.out_off, DT_BOOL, idx, vec2<u32>(bits.x, bits.y & 0x7fffffffu)); }
+        else { store_i64_out(sp.out_off, sp.out_dt, idx, f64_bits_to_int64(bits, sp.out_dt == DT_U64)); }
+    } else {
+        store_f32_out(sp.out_off, sp.out_dt, idx, load_f32_src(which, base_byte, dt, src));
+    }
+}
+
+var<private> sum_exact: bool = false;
+var<private> sum_i: vec2<u32> = vec2<u32>(0u, 0u);
+var<private> sum_f: f32 = 0.0;
+
+fn sum_add(which: u32, base_byte: u32, dt: u32, src: u32) {
+    if (sum_exact) { sum_i = u64_add(sum_i, load_i64_src(which, base_byte, dt, src)); }
+    else { sum_f = sum_f + load_f32_src(which, base_byte, dt, src); }
+}
+
+fn sum_store(idx: u32) {
+    if (sum_exact) { store_i64_out(sp.out_off, sp.out_dt, idx, sum_i); }
+    else { store_f32_out(sp.out_off, sp.out_dt, idx, sum_f); }
 }
 
 fn strided_2(idx: u32) -> vec2<u32> {
@@ -562,12 +684,6 @@ fn strided_2(idx: u32) -> vec2<u32> {
         ob = ob + c * sp_right(ud);
     }
     return vec2<u32>(oa, ob);
-}
-
-fn u64_shr(a: vec2<u32>, s: u32) -> vec2<u32> {
-    if (s == 0u) { return a; }
-    if (s >= 32u) { return vec2<u32>(a.y >> (s - 32u), 0u); }
-    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
 }
 
 fn u64_div(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
@@ -605,6 +721,23 @@ fn round_math(x: f32) -> f32 {
     if (sp.math_mode == 4u) { return f8_e4m3_to_f32(f32_to_f8_e4m3(x)); }
     if (sp.math_mode == 5u) { return f8_e5m2_to_f32(f32_to_f8_e5m2(x)); }
     return x;
+}
+
+// WGSL defines pow() only for positive finite numbers.
+fn pow_f32(x: f32, y: f32) -> f32 {
+    if (y == 0.0 || x == 1.0) { return 1.0; }
+    if (wg_isnan(x) || wg_isnan(y)) { return wg_nan(); }
+    let odd = y == floor(y) && abs(y) < 16777216.0 && (i32(y) & 1) != 0;
+    let neg = (bitcast<u32>(x) >> 31u) != 0u;
+    var mag: f32;
+    if (x == 0.0 || !wg_isfinite(x) || !wg_isfinite(y)) {
+        if (x == -1.0) { return 1.0; }
+        mag = select(0.0, wg_inf(), (abs(x) > 1.0) == (y > 0.0));
+    } else {
+        if (neg && y != floor(y)) { return wg_nan(); }
+        mag = pow(abs(x), y);
+    }
+    return select(mag, -mag, neg && odd);
 }
 
 @compute @workgroup_size(256)
@@ -647,25 +780,22 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
                 ic = ic + c * sp_left(ud + 8u);
             }
         }
-        let cond = load_f32_src(0u, sp.a_off, sp.a_dt, ia) != 0.0;
-        if (is_int_dt(sp.out_dt) && is_int_dt(sp.b_dt) && is_int_dt(sp.c_dt)) {
-            let vb = load_i64_src(1u, sp.b_off, sp.b_dt, ib);
-            let vc = load_i64_src(2u, sp.c_off, sp.c_dt, ic);
-            store_i64_out(sp.out_off, sp.out_dt, gid, select(vc, vb, cond));
-        } else {
-            let vb = load_f32_src(1u, sp.b_off, sp.b_dt, ib);
-            let vc = load_f32_src(2u, sp.c_off, sp.c_dt, ic);
-            store_f32_out(sp.out_off, sp.out_dt, gid, select(vc, vb, cond));
-        }
+        let cond = !(load_f32_src(0u, sp.a_off, sp.a_dt, ia) == 0.0); // `!=` can be false for NaN
+        set_copy_via(sp.b_dt, sp.c_dt);
+        if (cond) { copy_out(gid, 1u, sp.b_off, sp.b_dt, ib); }
+        else { copy_out(gid, 2u, sp.c_off, sp.c_dt, ic); }
         return;
     }
 
-    let is_un = (sp.op == OP_COPY) || (sp.op >= OP_NEG && sp.op <= OP_POSITIVE) || (sp.op >= OP_ABS && sp.op <= OP_GELU);
+    if (sp.op == OP_COPY) { copy_out(gid, 0u, sp.a_off, sp.a_dt, gid); return; }
+    let is_un = (sp.op >= OP_NEG && sp.op <= OP_POSITIVE) || (sp.op >= OP_ABS && sp.op <= OP_GELU);
     if (is_un) {
-        if (is_int_dt(sp.a_dt) && is_int_dt(sp.out_dt)) {
+        let to_int = sp.op == OP_NEG || sp.op == OP_SQUARE || sp.op == OP_RELU || sp.op == OP_POSITIVE || sp.op == OP_ABS ||
+                     sp.op == OP_SIGN || sp.op == OP_FLOOR || sp.op == OP_CEIL || sp.op == OP_ROUND;
+        if (to_int && is_int_dt(sp.a_dt) && is_int_dt(sp.out_dt)) {
             let x = load_i64_src(0u, sp.a_off, sp.a_dt, gid);
             var y = x;
-            let is_neg = !is_unsigned_dt(sp.a_dt) && ((x.y & 0x80000000u) != 0u);
+            let is_neg = !(is_unsigned_dt(sp.a_dt) && is_unsigned_dt(sp.out_dt)) && ((x.y & 0x80000000u) != 0u);
             let is_pos = !is_neg && ((x.x | x.y) != 0u);
             if (sp.op == OP_NEG) { y = u64_sub(vec2<u32>(0u, 0u), x); }
             else if (sp.op == OP_ABS) { y = select(x, u64_sub(vec2<u32>(0u, 0u), x), is_neg); }
@@ -683,7 +813,6 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let x = load_f32_src(0u, sp.a_off, sp.a_dt, gid);
         var y = x;
         switch (sp.op) {
-            case OP_COPY: { y = x; }
             case OP_NEG: { y = -x; }
             case OP_SQUARE: { y = x * x; }
             case OP_SQRT: { y = sqrt(x); }
@@ -692,17 +821,20 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
             case OP_TANH: { y = tanh(x); }
             case OP_SIGMOID: { y = 1.0 / (1.0 + exp(-x)); }
             case OP_SOFTPLUS: { y = select(log(1.0 + exp(x)), x, x > 20.0); }
-            case OP_RELU: { y = select(0.0, x, x > 0.0); }
+            case OP_RELU: { y = select(x, 0.0, x < 0.0); }
             case OP_POSITIVE: { y = select(0.0, 1.0, x > 0.0); }
             case OP_ABS: { y = abs(x); }
-            case OP_SIGN: { y = select(select(0.0, -1.0, x < 0.0), 1.0, x > 0.0); }
+            case OP_SIGN: { y = select(select(select(0.0, -1.0, x < 0.0), 1.0, x > 0.0), x, wg_isnan(x)); }
             case OP_SIN: { y = sin(x); }
             case OP_COS: { y = cos(x); }
             case OP_ERF: { y = erf_approx(x); }
             case OP_RSQRT: { y = inverseSqrt(x); }
             case OP_FLOOR: { y = floor(x); }
             case OP_CEIL: { y = ceil(x); }
-            case OP_ROUND: { y = round(x); }
+            case OP_ROUND: { // halves away from zero; WGSL round() goes to even
+                let t = trunc(x);
+                y = select(t, t + sign(x), abs(x - t) >= 0.5);
+            }
             case OP_SILU: { y = x / (1.0 + exp(-x)); }
             case OP_GELU: { y = 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865475)); }
             default: {}
@@ -712,10 +844,11 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
     }
 
     let ab = strided_2(gid);
-    if (is_int_dt(sp.a_dt) && is_int_dt(sp.b_dt) && is_int_dt(sp.out_dt)) {
+    let is_cmp = sp.op >= OP_EQ && sp.op <= OP_GE;
+    if (is_int_dt(sp.a_dt) && is_int_dt(sp.b_dt) && (is_cmp || is_int_dt(sp.out_dt))) {
         let a = load_i64_src(0u, sp.a_off, sp.a_dt, ab.x);
         let b = load_i64_src(1u, sp.b_off, sp.b_dt, ab.y);
-        let uns = is_unsigned_dt(sp.a_dt) && is_unsigned_dt(sp.b_dt);
+        let uns = is_unsigned_dt(sp.a_dt) && is_unsigned_dt(sp.b_dt) && (is_cmp || is_unsigned_dt(sp.out_dt));
         let lt = select(i64_lt(a, b), u64_lt(a, b), uns);
         let gt = select(i64_lt(b, a), u64_lt(b, a), uns);
         let eq = (a.x == b.x) && (a.y == b.y);
@@ -727,6 +860,17 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
             case OP_DIV: { y = select(i64_div(a, b), u64_div(a, b), uns); }
             case OP_MAX: { y = select(b, a, gt); }
             case OP_MIN: { y = select(b, a, lt); }
+            case OP_POW: {
+                var base = a;
+                var e = b;
+                if (uns || (b.y & 0x80000000u) == 0u) { y = vec2<u32>(1u, 0u); }
+                else { e = vec2<u32>(0u, 0u); }
+                while ((e.x | e.y) != 0u) {
+                    if ((e.x & 1u) != 0u) { y = u64_mul(y, base); }
+                    base = u64_mul(base, base);
+                    e = u64_shr(e, 1u);
+                }
+            }
             case OP_EQ: { y = vec2<u32>(select(0u, 1u, eq), 0u); }
             case OP_NE: { y = vec2<u32>(select(0u, 1u, !eq), 0u); }
             case OP_LT: { y = vec2<u32>(select(0u, 1u, lt), 0u); }
@@ -747,11 +891,11 @@ fn heme_elementwise(@builtin(global_invocation_id) gid3: vec3<u32>) {
         case OP_SUB: { y = a - b; }
         case OP_MUL: { y = a * b; }
         case OP_DIV: { y = a / b; }
-        case OP_POW: { y = pow(a, b); }
+        case OP_POW: { y = pow_f32(a, b); }
         case OP_MAX: { y = select(max(a, b), wg_nan(), wg_isnan(a) || wg_isnan(b)); }
         case OP_MIN: { y = select(min(a, b), wg_nan(), wg_isnan(a) || wg_isnan(b)); }
         case OP_EQ: { y = select(0.0, 1.0, a == b); }
-        case OP_NE: { y = select(0.0, 1.0, a != b); }
+        case OP_NE: { y = select(1.0, 0.0, a == b); } // `!=` can be false for NaN
         case OP_LT: { y = select(0.0, 1.0, a < b); }
         case OP_LE: { y = select(0.0, 1.0, a <= b); }
         case OP_GT: { y = select(0.0, 1.0, a > b); }
@@ -849,8 +993,9 @@ fn heme_reduce(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let ii = out_idx % inner;
     let base = outer * cols * inner + ii;
 
-    if (is_int_dt(sp.a_dt) && (is_int_dt(sp.out_dt) || sp.op == OP_ARGMAX || sp.op == OP_ARGMIN)) {
-        let uns = is_unsigned_dt(sp.a_dt);
+    let is_arg = sp.op == OP_ARGMAX || sp.op == OP_ARGMIN;
+    if (is_int_dt(sp.a_dt) && (is_int_dt(sp.out_dt) || is_arg)) {
+        let uns = is_unsigned_dt(sp.a_dt) && (is_arg || is_unsigned_dt(sp.out_dt));
         if (sp.op == OP_SUM || sp.op == OP_MEAN) {
             var acc = vec2<u32>(0u, 0u);
             for (var c = 0u; c < cols; c = c + 1u) {
@@ -880,7 +1025,7 @@ fn heme_reduce(@builtin(global_invocation_id) gid3: vec3<u32>) {
                                 select(i64_lt(best, v), u64_lt(best, v), uns), is_max);
             if (better) { best = v; best_i = c; }
         }
-        if (sp.op == OP_ARGMAX || sp.op == OP_ARGMIN) {
+        if (is_arg) {
             store_i64_out(sp.out_off, sp.out_dt, out_idx, vec2<u32>(best_i, 0u));
         } else {
             store_i64_out(sp.out_off, sp.out_dt, out_idx, best);
@@ -909,11 +1054,11 @@ fn heme_reduce(@builtin(global_invocation_id) gid3: vec3<u32>) {
     let is_max = (sp.op == OP_REDUCE_MAX) || (sp.op == OP_ARGMAX);
     for (var c = 1u; c < cols; c = c + 1u) {
         let v = load_f32_src(0u, sp.a_off, sp.a_dt, base + c * inner);
-        if (wg_isnan(v) && !wg_isnan(best)) { best = v; best_i = c; }
+        if (!is_arg && wg_isnan(v) && !wg_isnan(best)) { best = v; best_i = c; }
         else if (!wg_isnan(best) && ((is_max && v > best) || (!is_max && v < best))) { best = v; best_i = c; }
     }
-    if (sp.op == OP_ARGMAX || sp.op == OP_ARGMIN) {
-        store_f32_out(sp.out_off, sp.out_dt, out_idx, f32(best_i));
+    if (is_arg) {
+        store_i64_out(sp.out_off, sp.out_dt, out_idx, vec2<u32>(best_i, 0u));
     } else {
         store_f32_out(sp.out_off, sp.out_dt, out_idx, best);
     }
@@ -960,11 +1105,7 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
             rem = rem / dim;
             src = src + c * sp_left(ud);
         }
-        if (is_int_dt(sp.out_dt) && sp.a_dt == sp.out_dt) {
-            store_i64_out(sp.out_off, sp.out_dt, gid, load_i64_src(0u, sp.a_off, sp.a_dt, src));
-        } else {
-            store_f32_out(sp.out_off, sp.out_dt, gid, load_f32_src(0u, sp.a_off, sp.a_dt, src));
-        }
+        copy_out(gid, 0u, sp.a_off, sp.a_dt, src);
         return;
     }
     if (sp.op == OP_SLICE) {
@@ -974,7 +1115,7 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let rem = gid % (cols * inner);
         let c = rem / inner; let ii = rem % inner;
         let src = (outer * in_dim + start + c * step) * inner + ii;
-        store_f32_out(sp.out_off, sp.out_dt, gid, load_f32_src(0u, sp.a_off, sp.a_dt, src));
+        copy_out(gid, 0u, sp.a_off, sp.a_dt, src);
         return;
     }
     if (sp.op == OP_CONCAT) {
@@ -983,10 +1124,9 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let outer = gid / (tot * inner);
         let rem = gid % (tot * inner);
         let c = rem / inner; let ii = rem % inner;
-        var v = 0.0;
-        if (c < a_len) { v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * a_len + c) * inner + ii); }
-        else { v = load_f32_src(1u, sp.b_off, sp.b_dt, (outer * b_len + (c - a_len)) * inner + ii); }
-        store_f32_out(sp.out_off, sp.out_dt, gid, v);
+        set_copy_via(sp.a_dt, sp.b_dt);
+        if (c < a_len) { copy_out(gid, 0u, sp.a_off, sp.a_dt, (outer * a_len + c) * inner + ii); }
+        else { copy_out(gid, 1u, sp.b_off, sp.b_dt, (outer * b_len + (c - a_len)) * inner + ii); }
         return;
     }
     if (sp.op == OP_PAD) {
@@ -996,20 +1136,18 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let outer = gid / (out_cols * inner);
         let rem = gid % (out_cols * inner);
         let oc = rem / inner; let ii = rem % inner;
-        var v = 0.0;
-        if (oc >= before && oc < before + in_cols) {
-            let ic = oc - before;
-            v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
-        } else if (mode == 0u) {
-            v = bitcast<f32>(sp.flags_lo);
-        } else if (mode == 1u) {
-            let ic = select(2u * in_cols - 2u - (oc - before), before - oc, oc < before);
-            v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
-        } else {
-            let ic = select(in_cols - 1u, 0u, oc < before);
-            v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
+        var ic = oc - before;
+        if (oc < before || oc >= before + in_cols) {
+            if (mode == 0u) {
+                let fill = bitcast<f32>(sp.flags_lo);
+                let as_int = is_int_dt(sp.a_dt) && is_int_dt(sp.out_dt); // 0.5 is false
+                store_f32_out(sp.out_off, sp.out_dt, gid, select(fill, trunc(fill), as_int));
+                return;
+            }
+            if (mode == 1u) { ic = select(2u * in_cols - 2u - (oc - before), before - oc, oc < before); }
+            else { ic = select(in_cols - 1u, 0u, oc < before); }
         }
-        store_f32_out(sp.out_off, sp.out_dt, gid, v);
+        copy_out(gid, 0u, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
         return;
     }
     if (sp.op == OP_UNFOLD) {
@@ -1028,11 +1166,11 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let kx = remk / C; let ch = remk % C;
         let iy = i32(oy * sh + ky * dh) - i32(ph);
         let ix = i32(ox * sw + kx * dw) - i32(pw);
-        var v = 0.0;
         if (iy >= 0 && u32(iy) < H && ix >= 0 && u32(ix) < W) {
-            v = load_f32_src(0u, sp.a_off, sp.a_dt, (((b * H + u32(iy)) * W + u32(ix)) * C + ch));
+            copy_out(gid, 0u, sp.a_off, sp.a_dt, (((b * H + u32(iy)) * W + u32(ix)) * C + ch));
+        } else {
+            store_f32_out(sp.out_off, sp.out_dt, gid, 0.0);
         }
-        store_f32_out(sp.out_off, sp.out_dt, gid, v);
         return;
     }
     if (sp.op == OP_FOLD) {
@@ -1048,32 +1186,67 @@ fn heme_structural(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let ch = tmp % C; tmp = tmp / C;
         let ix = tmp % W; tmp = tmp / W;
         let iy = tmp % H; let b = tmp / H;
-        var acc = 0.0;
-        for (var ky = 0u; ky < kh; ky = ky + 1u) {
+        sum_exact = is_int_dt(sp.a_dt) && is_int_dt(sp.out_dt);
+        for (var ky = kh - 1u; ky < kh; ky = ky - 1u) { // the order of the other backends
             let ny = i32(iy) + i32(ph) - i32(ky * dh);
             if (ny < 0 || (u32(ny) % sh) != 0u) { continue; }
             let oy = u32(ny) / sh;
             if (oy >= oh) { continue; }
-            for (var kx = 0u; kx < kw; kx = kx + 1u) {
+            for (var kx = kw - 1u; kx < kw; kx = kx - 1u) {
                 let nx = i32(ix) + i32(pw) - i32(kx * dw);
                 if (nx < 0 || (u32(nx) % sw) != 0u) { continue; }
                 let ox = u32(nx) / sw;
                 if (ox >= ow) { continue; }
-                acc = acc + load_f32_src(0u, sp.a_off, sp.a_dt, ((b * oh + oy) * ow + ox) * K + (ky * kw + kx) * C + ch);
+                sum_add(0u, sp.a_off, sp.a_dt, ((b * oh + oy) * ow + ox) * K + (ky * kw + kx) * C + ch);
             }
         }
-        store_f32_out(sp.out_off, sp.out_dt, gid, acc);
+        sum_store(gid);
     }
 }
 
-fn wg_topk_better(va: f32, ia: u32, vb: f32, ib: u32, largest: bool) -> bool {
-    let a_nan = wg_isnan(va);
-    let b_nan = wg_isnan(vb);
-    if (a_nan && b_nan) { return ia < ib; }
-    if (a_nan) { return false; }
-    if (b_nan) { return true; }
-    if (va == vb) { return ia < ib; }
-    return select(va < vb, va > vb, largest);
+// An integer that orders values of any type exactly, best first. NaN is 0, the worst.
+fn topk_key(idx: u32, largest: bool) -> vec2<u32> {
+    var key: vec2<u32>;
+    if (is_int_dt(sp.a_dt)) {
+        key = load_i64_src(0u, sp.a_off, sp.a_dt, idx);
+        if (!is_unsigned_dt(sp.a_dt)) { key.y = key.y ^ 0x80000000u; }
+    } else {
+        let is_f64 = sp.a_dt == DT_F64;
+        if (is_f64) { key = load_i64_src(0u, sp.a_off, DT_I64, idx); }
+        else { key = vec2<u32>(0u, bitcast<u32>(load_f32_src(0u, sp.a_off, sp.a_dt, idx))); }
+        if (u64_lt(vec2<u32>(0u, select(0x7f800000u, 0x7ff00000u, is_f64)), vec2<u32>(key.x, key.y & 0x7fffffffu))) {
+            return vec2<u32>(0u, 0u);
+        }
+        if (key.x == 0u && key.y == 0x80000000u) { key.y = 0u; } // -0 equals 0
+        key = select(vec2<u32>(key.x, key.y | 0x80000000u), ~key, (key.y >> 31u) != 0u);
+    }
+    return select(~key, key, largest);
+}
+
+fn topk_better(ka: vec2<u32>, ia: u32, kb: vec2<u32>, ib: u32) -> bool {
+    return select(u64_lt(kb, ka), ia < ib, all(ka == kb));
+}
+
+// An index, or 2^64 - 1 if the operand is not a whole number.
+fn load_index(idx: u32) -> vec2<u32> {
+    if (is_int_dt(sp.b_dt)) { return load_i64_src(1u, sp.b_off, sp.b_dt, idx); }
+    var bits: vec2<u32>;
+    if (sp.b_dt == DT_F64) { bits = load_i64_src(1u, sp.b_off, DT_I64, idx); }
+    else { bits = f32_to_f64_bits(load_f32_src(1u, sp.b_off, sp.b_dt, idx)); }
+    if (bits.x == 0u && bits.y == 0x80000000u) { return vec2<u32>(0u, 0u); } // -0
+    let n = f64_bits_to_int64(bits, false);
+    return select(vec2<u32>(0xffffffffu, 0xffffffffu), n, all(int64_to_f64_bits(n, false) == bits));
+}
+
+// Whether that index is d. The add loops test every index for every output element.
+fn index_is(idx: u32, d: u32) -> bool {
+    if (is_int_dt(sp.b_dt)) { return all(load_i64_src(1u, sp.b_off, sp.b_dt, idx) == vec2<u32>(d, 0u)); }
+    if (sp.b_dt == DT_F64) {
+        let bits = load_i64_src(1u, sp.b_off, DT_I64, idx);
+        if (d == 0u) { return bits.x == 0u && (bits.y & 0x7fffffffu) == 0u; }
+        return all(bits == int64_to_f64_bits(vec2<u32>(d, 0u), true));
+    }
+    return load_f32_src(1u, sp.b_off, sp.b_dt, idx) == f32(d) && u32(f32(d)) == d;
 }
 
 @compute @workgroup_size(256)
@@ -1086,19 +1259,19 @@ fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
         let outer = gid / inner; let ii = gid % inner;
         let in_base = outer * cols * inner + ii;
         let out_base = outer * K * inner + ii;
-        var prev_val = 0.0;
+        var prev = vec2<u32>(0u, 0u);
         var prev_idx = 0u;
         var have_prev = false;
         for (var k = 0u; k < K; k = k + 1u) {
-            var best = 0.0;
+            var best = vec2<u32>(0u, 0u);
             var best_i = cols;
             for (var c = 0u; c < cols; c = c + 1u) {
-                let v = load_f32_src(0u, sp.a_off, sp.a_dt, in_base + c * inner);
-                if (have_prev && !wg_topk_better(prev_val, prev_idx, v, c, largest)) { continue; }
-                if (best_i == cols || wg_topk_better(v, c, best, best_i, largest)) { best = v; best_i = c; }
+                let v = topk_key(in_base + c * inner, largest);
+                if (have_prev && !topk_better(prev, prev_idx, v, c)) { continue; }
+                if (best_i == cols || topk_better(v, c, best, best_i)) { best = v; best_i = c; }
             }
-            prev_val = best; prev_idx = best_i; have_prev = true;
-            store_f32_out(sp.out_off, sp.out_dt, out_base + k * inner, f32(best_i));
+            prev = best; prev_idx = best_i; have_prev = true;
+            store_i64_out(sp.out_off, sp.out_dt, out_base + k * inner, vec2<u32>(best_i, 0u));
         }
         return;
     }
@@ -1106,51 +1279,51 @@ fn heme_indexing(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (sp.op == OP_GATHER_AXIS) {
         let inner = sp.inner; let in_dim = sp_left(0u); let out_dim = sp.cols;
         let outer = gid / (out_dim * inner); let ii = gid % inner;
-        let iv = load_i64_src(1u, sp.b_off, sp.b_dt, gid);
-        var v = 0.0;
+        let iv = load_index(gid);
         if (iv.y == 0u && iv.x < in_dim) {
-            v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * in_dim + iv.x) * inner + ii);
+            copy_out(gid, 0u, sp.a_off, sp.a_dt, (outer * in_dim + iv.x) * inner + ii);
+        } else {
+            store_f32_out(sp.out_off, sp.out_dt, gid, 0.0);
         }
-        store_f32_out(sp.out_off, sp.out_dt, gid, v);
         return;
     }
     if (sp.op == OP_INDEX_SELECT) {
         let inner = sp.inner; let in_dim = sp_left(0u); let idx_len = sp.cols;
         let outer = gid / (idx_len * inner); let rem = gid % (idx_len * inner);
         let c = rem / inner; let ii = rem % inner;
-        let iv = load_i64_src(1u, sp.b_off, sp.b_dt, c);
-        var v = 0.0;
+        let iv = load_index(c);
         if (iv.y == 0u && iv.x < in_dim) {
-            v = load_f32_src(0u, sp.a_off, sp.a_dt, (outer * in_dim + iv.x) * inner + ii);
+            copy_out(gid, 0u, sp.a_off, sp.a_dt, (outer * in_dim + iv.x) * inner + ii);
+        } else {
+            store_f32_out(sp.out_off, sp.out_dt, gid, 0.0);
         }
-        store_f32_out(sp.out_off, sp.out_dt, gid, v);
         return;
     }
     if (sp.op == OP_SCATTER_ADD) {
         let inner = sp.inner; let dst_dim = sp_left(0u); let src_dim = sp.cols;
         let outer = gid / (dst_dim * inner); let rem = gid % (dst_dim * inner);
         let d = rem / inner; let ii = rem % inner;
-        var acc = load_f32_src(0u, sp.a_off, sp.a_dt, gid);
+        sum_exact = is_int_dt(sp.a_dt) && is_int_dt(sp.c_dt) && is_int_dt(sp.out_dt);
+        sum_add(0u, sp.a_off, sp.a_dt, gid);
         for (var s = 0u; s < src_dim; s = s + 1u) {
             let sidx = (outer * src_dim + s) * inner + ii;
-            let tv = load_i64_src(1u, sp.b_off, sp.b_dt, sidx);
-            if (tv.y == 0u && tv.x == d) { acc = acc + load_f32_src(2u, sp.c_off, sp.c_dt, sidx); }
+            if (index_is(sidx, d)) { sum_add(2u, sp.c_off, sp.c_dt, sidx); }
         }
-        store_f32_out(sp.out_off, sp.out_dt, gid, acc);
+        sum_store(gid);
         return;
     }
     if (sp.op == OP_INDEX_ADD) {
         let inner = sp.inner; let dst_dim = sp_left(0u); let idx_len = sp.cols;
         let outer = gid / (dst_dim * inner); let rem = gid % (dst_dim * inner);
         let d = rem / inner; let ii = rem % inner;
-        var acc = load_f32_src(0u, sp.a_off, sp.a_dt, gid);
+        sum_exact = is_int_dt(sp.a_dt) && is_int_dt(sp.c_dt) && is_int_dt(sp.out_dt);
+        sum_add(0u, sp.a_off, sp.a_dt, gid);
         for (var s = 0u; s < idx_len; s = s + 1u) {
-            let tv = load_i64_src(1u, sp.b_off, sp.b_dt, s);
-            if (tv.y == 0u && tv.x == d) {
-                acc = acc + load_f32_src(2u, sp.c_off, sp.c_dt, (outer * idx_len + s) * inner + ii);
+            if (index_is(s, d)) {
+                sum_add(2u, sp.c_off, sp.c_dt, (outer * idx_len + s) * inner + ii);
             }
         }
-        store_f32_out(sp.out_off, sp.out_dt, gid, acc);
+        sum_store(gid);
     }
 }
 
@@ -1188,11 +1361,7 @@ fn heme_cast(@builtin(global_invocation_id) gid3: vec3<u32>) {
         store_f32_out(sp.out_off, sp.out_dt, gid, f32(qi) * sc);
         return;
     }
-    if (is_int_dt(sp.a_dt) && is_int_dt(sp.out_dt)) {
-        store_i64_out(sp.out_off, sp.out_dt, gid, load_i64_src(0u, sp.a_off, sp.a_dt, gid));
-        return;
-    }
-    store_f32_out(sp.out_off, sp.out_dt, gid, load_f32_src(0u, sp.a_off, sp.a_dt, gid));
+    copy_out(gid, 0u, sp.a_off, sp.a_dt, gid);
 }
 
 @compute @workgroup_size(256)
