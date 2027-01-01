@@ -1274,6 +1274,25 @@ void test_vulkan_v41_features(const HemeApi *vk, const HemeApi *ref) {
     test_trailing_abi_extensions(vk, kDLVulkan);
 }
 
+// F32 cannot hold every index above 2^24.
+void test_index_adds_above_2_24(const HemeApi *vk, const HemeApi *ref) {
+    constexpr uint64_t N = (1u << 24) + 8, K = 6;
+    const std::vector<float> a(N, 0.5f);
+    const int32_t at[K] = {N - 1, N - 2, N - 7, 3, N - 1, N};
+    const float add[K] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    DualCtx ctx(vk, ref, 4);
+    HemeSpec l{}; l.op = HE_LEAF; l.count = N;
+    ctx.append(l, a.data(), N);
+    l.count = K; l.dtype = HE_DTYPE_I32;
+    ctx.append_typed(l, at, sizeof(at));
+    l.dtype = HE_DTYPE_F32;
+    ctx.append(l, add, K);
+    HemeSpec s{}; s.op = HE_INDEX_ADD; s.b = 1; s.c = 2; s.rows = s.inner = 1; s.cols = K; s.count = s.left[0] = N;
+    ctx.append(s);
+    ctx.forward(4);
+    ctx.check_slot(3, N, 0.0f);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1289,6 +1308,7 @@ int main(int argc, char **argv) {
     test_fusions_elision_and_replay(vk, ref);
     test_more_fusions_optimizers_typed_train_and_profile(vk, ref);
     test_vulkan_v41_features(vk, ref);
+    test_index_adds_above_2_24(vk, ref);
     test_collectives_local_and_multirank(vk, true);
 
     close_lib(ref_lib);

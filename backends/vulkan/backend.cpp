@@ -3142,6 +3142,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         bool move_then_cast = false;
         uint32_t dt = HE_DTYPE_F32; // otherwise the type to convert to, F32 or F64
         bool stage_a = false;
+        bool raw_index = false;     // do not convert the index operand
         uint64_t scratch = 0;       // the most bytes it needs in one of f32_tmp[0..3]
     };
 
@@ -3202,16 +3203,17 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         // Without it, F64 values can still move.
         if (p.mode != ~0u && (supports_f64 || moves) && any_value([&](uint32_t dt) {
                 return dt == HE_DTYPE_F64 ||
-                       (supports_f64 && (fine_index || (is_add && !is_float_dtype(dt) && scalar_width(dt) >= 4u)));
+                       (supports_f64 && is_add && !is_float_dtype(dt) && scalar_width(dt) >= 4u);
             })) {
             p.dt = HE_DTYPE_F64;
         }
+        p.raw_index = fine_index && p.dt == HE_DTYPE_F32;
         p.stage_a = has_a && a_dt != p.dt && !(p.mode == 3u && a_dt == HE_DTYPE_F32); // f64_ops.comp reduces F32
         auto need = [&](bool staged, uint64_t count) {
             if (staged) p.scratch = std::max(p.scratch, count * scalar_width(p.dt));
         };
         need(p.stage_a, has_a ? slots[s.a].spec.count : 0u);
-        need(has_b && b_dt != p.dt, has_b ? slots[s.b].spec.count : 0u);
+        need(has_b && b_dt != p.dt && !p.raw_index, has_b ? slots[s.b].spec.count : 0u);
         need(has_c && c_dt != p.dt, has_c ? slots[s.c].spec.count : 0u);
         need(o_dt != p.dt, s.count);
         return p;
@@ -3449,7 +3451,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
             return encode_cast(rc, slots[slot].dtype, dt, slots[slot].spec.count, src, ref);
         };
         HE_TRY(stage(plan.stage_a, 0, a_slot, ra, ta));
-        HE_TRY(stage(has_b && b_dt != dt, 1, b_slot, rb, tb));
+        HE_TRY(stage(has_b && b_dt != dt && !plan.raw_index, 1, b_slot, rb, tb));
         HE_TRY(stage(has_c && c_dt != dt, 2, s.c, rcr, tc));
         if (o_dt != dt) tout = make_tmp_ref(3, s.count * scalar_width(dt));
         if (dt == HE_DTYPE_F64) {
@@ -3481,6 +3483,14 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
                 sp.op = static_cast<uint32_t>(s.op);
                 HE_TRY(record_std_dispatch(rc, pipe_f64_ops, ta, tb, tc, tout, sp, groups_1d(add_work), 1u, 1u, 0xeu, 0x8u));
             }
+        } else if (plan.raw_index) { // only adds get here, other index ops are exact
+            record_copy(rc, ta.buf, ta.total_byte_off, tout.buf, tout.total_byte_off, s.count * sizeof(float));
+            VkOpSpec sp{};
+            pack_spec(s, math_mode, dt, b_dt, dt, dt, ta.sub_off, tb.sub_off, tc.sub_off, tout.sub_off, sp);
+            sp.op = kOpExactInt;
+            sp.aux = 8u;
+            sp.flags = vk_u64(s.op);
+            HE_TRY(record_std_dispatch(rc, pipe_v4_ops, ta, tb, tc, tout, sp, groups_1d(add_work), 1u, 1u, 0xeu, 0x8u));
         } else {
             HE_TRY(encode_op_f32(rc, s, ta, tb, tc, tout));
         }
