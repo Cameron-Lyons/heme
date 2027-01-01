@@ -556,6 +556,34 @@ struct has_typed_objective<T, std::void_t<decltype(T::supports_typed_objective)>
 
 // The command order, transfer contract, validation, buffer pooling and atomic update
 // protocol are also exercised by the host-only conformance test in ../tests.
+// Runs one op on device buffers as a graph: a leaf per input buffer, then the op itself.
+// `Handle::storage` needs `dev`, `va`, `count`, `dtype` and `bytes`.
+template <class Runtime, class Handle>
+int exec_eager_as_graph(int32_t device, const HemeSpec *spec, void *const *in_bufs,
+                        size_t in_count, void *out_buf, uint32_t math_mode) {
+    if (in_count > 3) return HE_INVALID;
+    Runtime rt;
+    HE_TRY(rt.init(device));
+    rt.math_mode = math_mode;
+    Slot slots[4]{};
+    for (size_t k = 0; k <= in_count; ++k) {
+        auto *h = static_cast<Handle *>(k < in_count ? in_bufs[k] : out_buf);
+        if (!h || !h->storage || h->storage->dev != rt.dev) return HE_INVALID;
+        const auto &st = *h->storage;
+        HemeSpec leaf{};
+        leaf.op = HE_LEAF;
+        leaf.count = st.count;
+        leaf.dtype = st.dtype;
+        slots[k] = Slot{leaf, reinterpret_cast<float *>(st.va), st.dtype, st.bytes};
+    }
+    Slot &out = slots[in_count];
+    HemeSpec op = *spec;
+    op.dtype = out.dtype;
+    if (op.count != out.spec.count || !valid(op, slots, in_count, 0, true, out.dtype)) return HE_INVALID;
+    out.spec = op;
+    return rt.execute_forward(slots, in_count + 1, 0);
+}
+
 template <class Runtime>
 class Program {
     static constexpr size_t kStackWorld = 16;

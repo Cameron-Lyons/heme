@@ -30,6 +30,12 @@ HE_INLINE bool is_unary_op(uint64_t op) {
     return is_basic_unary_op(op) || is_ext_unary_op(op);
 }
 
+// Unary functions that map integers to integers. The others need floats, whatever the output type.
+HE_INLINE bool is_int_unary_op(uint64_t op) {
+    return op == HE_COPY || op == HE_GATHER || op == HE_NEG || op == HE_SQUARE || op == HE_RELU || op == HE_POSITIVE ||
+           op == HE_ABS || op == HE_SIGN || op == HE_FLOOR || op == HE_CEIL || op == HE_ROUND;
+}
+
 HE_INLINE bool is_basic_binary_op(uint64_t op) {
     return op >= HE_ADD && op <= HE_DIV;
 }
@@ -483,6 +489,8 @@ HE_INLINE void store_f64_as_scalar(void *buf, uint32_t dtype, uint64_t idx, doub
     case HE_DTYPE_U32: static_cast<uint32_t *>(buf)[idx] = static_cast<uint32_t>(v); break;
     case HE_DTYPE_I16: static_cast<int16_t *>(buf)[idx] = static_cast<int16_t>(v); break;
     case HE_DTYPE_U16: static_cast<uint16_t *>(buf)[idx] = static_cast<uint16_t>(v); break;
+    case HE_DTYPE_I8: static_cast<int8_t *>(buf)[idx] = static_cast<int8_t>(v); break;
+    case HE_DTYPE_U8: static_cast<uint8_t *>(buf)[idx] = static_cast<uint8_t>(v); break;
     case HE_DTYPE_BOOL: static_cast<uint8_t *>(buf)[idx] = (v != 0.0) ? 1u : 0u; break;
     default: store_f32_as_scalar(buf, dtype, idx, static_cast<float>(v)); break;
     }
@@ -722,8 +730,8 @@ HE_INLINE void window_params(const HemeSpec &s, uint64_t &stride_h, uint64_t &pa
 
 // NHWC input and [batch, rows, cols, kh, kw, channels] patches.
 // Each fold thread owns one pixel, so overlapping windows need no atomics.
-template <typename Idx>
-HE_INLINE float window_value_impl(const HemeSpec &s, Idx i, const float *src) {
+template <typename T, typename Idx, typename Src>
+HE_INLINE T window_value_impl(const HemeSpec &s, Idx i, const Src &src) {
     const Idx h = static_cast<Idx>(s.dims[1]);
     const Idx w = static_cast<Idx>(s.dims[2]);
     const Idx channels = static_cast<Idx>(s.dims[3]);
@@ -751,7 +759,7 @@ HE_INLINE float window_value_impl(const HemeSpec &s, Idx i, const float *src) {
     i /= w;
     const uint64_t y = static_cast<uint64_t>(i % h) + pad_h;
     const uint64_t batch = static_cast<uint64_t>(i / h);
-    float sum = 0;
+    T sum = 0;
     for (uint64_t dy = s.left[0]; dy-- > 0;) {
         const uint64_t dy_d = dy * dil_h;
         if (dy_d > y || (y - dy_d) % stride_h) continue;
@@ -769,13 +777,42 @@ HE_INLINE float window_value_impl(const HemeSpec &s, Idx i, const float *src) {
     return sum;
 }
 
-HE_INLINE float window_value(const HemeSpec &s, uint64_t i, const float *src) {
+// `src[k]` is element `k` of the input: a pointer, or a `ScalarSrc` below.
+template <typename T, typename Src>
+HE_INLINE T window_value_as(const HemeSpec &s, uint64_t i, const Src &src) {
     if (s.count <= UINT32_MAX && s.dims[1] <= UINT32_MAX && s.dims[2] <= UINT32_MAX &&
         s.dims[3] <= UINT32_MAX && s.left[0] <= UINT32_MAX && s.left[1] <= UINT32_MAX &&
         s.rows <= UINT32_MAX && s.cols <= UINT32_MAX) {
-        return window_value_impl<uint32_t>(s, static_cast<uint32_t>(i), src);
+        return window_value_impl<T, uint32_t>(s, static_cast<uint32_t>(i), src);
     }
-    return window_value_impl<uint64_t>(s, i, src);
+    return window_value_impl<T, uint64_t>(s, i, src);
+}
+
+HE_INLINE float window_value(const HemeSpec &s, uint64_t i, const float *src) {
+    return window_value_as<float>(s, i, src);
+}
+
+template <typename T>
+struct ScalarSrc {
+    const void *buf;
+    uint32_t dtype;
+    HE_INLINE T operator[](uint64_t k) const;
+};
+template <> HE_INLINE float ScalarSrc<float>::operator[](uint64_t k) const { return load_scalar_as_f32(buf, dtype, k); }
+template <> HE_INLINE double ScalarSrc<double>::operator[](uint64_t k) const { return load_scalar_as_f64(buf, dtype, k); }
+template <> HE_INLINE uint64_t ScalarSrc<uint64_t>::operator[](uint64_t k) const { return load_scalar_as_u64(buf, dtype, k); }
+
+// Element `i` of an unfold or fold on any scalar types. Exact for integers and F64.
+HE_INLINE void window_value_typed(const HemeSpec &s, uint64_t i, const void *src, uint32_t src_dt,
+                                  void *dst, uint32_t dst_dt) {
+    if (src_dt == HE_DTYPE_F64 || dst_dt == HE_DTYPE_F64) {
+        store_f64_as_scalar(dst, dst_dt, i, window_value_as<double>(s, i, ScalarSrc<double>{src, src_dt}));
+    } else if (is_float_dtype(src_dt) || is_float_dtype(dst_dt)) {
+        store_f32_as_scalar(dst, dst_dt, i, window_value_as<float>(s, i, ScalarSrc<float>{src, src_dt}));
+    } else {
+        const uint64_t sum = window_value_as<uint64_t>(s, i, ScalarSrc<uint64_t>{src, src_dt});
+        store_i64_as_scalar(dst, dst_dt, i, static_cast<int64_t>(sum));
+    }
 }
 
 // --- Scalar pointwise operations (basic subset kept lean for zero-spill fused kernels) ---

@@ -2146,11 +2146,9 @@ struct CpuRuntime : heme::HostCommAdapter<0x48454D4543505534ULL, CpuRuntime, hem
             return HE_OK;
         }
         if (s.op == HE_UNFOLD || s.op == HE_FOLD) {
-            std::vector<float> tmp_a(static_cast<size_t>(sa.spec.count));
-            for (uint64_t i = 0; i < sa.spec.count; ++i) tmp_a[static_cast<size_t>(i)] = heme::load_scalar_as_f32(sa.raw(), sa.dtype, i);
             CpuThreadPool::instance().parallel_for(s.count, 2048, [&](uint64_t i0, uint64_t i1) {
                 for (uint64_t i = i0; i < i1; ++i) {
-                    heme::store_f32_as_scalar(dst.raw(), dst.dtype, i, heme::window_value(s, i, tmp_a.data()));
+                    heme::window_value_typed(s, i, sa.raw(), sa.dtype, dst.raw(), dst.dtype);
                 }
             });
             return HE_OK;
