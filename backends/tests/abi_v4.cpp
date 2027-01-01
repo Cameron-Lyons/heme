@@ -769,6 +769,147 @@ void test_parallel_sessions(const HemeApi *api) {
     for (std::thread &t : threads) t.join();
 }
 
+// More elements than one WebGPU dispatch can cover.
+void test_large_op(const HemeApi *api) {
+    constexpr uint64_t N = (1 << 24) + 300;
+    std::vector<float> x(N), y(N);
+    for (uint64_t i = 0; i < N; ++i) x[i] = static_cast<float>(i % 251);
+    HemeSpec leaf{}; leaf.op = HE_LEAF; leaf.count = N;
+    HemeSpec neg{}; neg.op = HE_NEG; neg.count = N;
+    void *ctx = nullptr;
+    assert(api->open(0, 2, &ctx) == HE_OK);
+    assert(api->append(ctx, &leaf, x.data(), N) == HE_OK && api->append(ctx, &neg, nullptr, 0) == HE_OK);
+    assert(api->forward(ctx, 2) == HE_OK && api->read(ctx, 1, y.data(), N) == HE_OK);
+    for (uint64_t i = 0; i < N; ++i) assert(y[i] == -x[i]);
+    api->close(ctx);
+}
+
+// Backends run some groups of ops in one step. The results must be those of one op at a time.
+void test_fused_steps(const HemeApi *api) {
+    constexpr uint64_t N = 64;
+    std::vector<float> x(N), w(N);
+    uint64_t shift = 0;
+    HemeSpec leaf{}; leaf.op = HE_LEAF; leaf.count = N;
+    const auto op = [](uint64_t code, uint64_t a, uint64_t b) {
+        HemeSpec s{}; s.op = code; s.a = a; s.b = b; s.count = N; s.cols = 8; s.inner = 1;
+        return s;
+    };
+    const auto check = [&](const std::vector<HemeSpec> &ops) { // slots 0 and 1 are x and w
+        const uint64_t slots = ops.size() + 2;
+        ++shift; // new values each time: memory may still hold the previous ones
+        for (uint64_t i = 0; i < N; ++i) {
+            x[i] = static_cast<float>((i * 7 + shift) % N) / 16.0f - 2.0f;
+            w[i] = static_cast<float>((i * 5 + shift) % N) / 32.0f - 1.0f;
+        }
+        void *ctx = nullptr;
+        std::vector<void *> bufs(slots);
+        for (uint64_t i = 0; i < slots; ++i) {
+            assert(api->buf_alloc(0, i < 2 ? N : ops[i - 2].count, HE_DTYPE_F32, &bufs[i]) == HE_OK);
+        }
+        assert(api->buf_write(bufs[0], reinterpret_cast<const uint8_t *>(x.data()), N * sizeof(float)) == HE_OK);
+        assert(api->buf_write(bufs[1], reinterpret_cast<const uint8_t *>(w.data()), N * sizeof(float)) == HE_OK);
+        assert(api->open(0, slots, &ctx) == HE_OK);
+        assert(api->append(ctx, &leaf, x.data(), N) == HE_OK && api->append(ctx, &leaf, w.data(), N) == HE_OK);
+        for (uint64_t i = 2; i < slots; ++i) {
+            assert(api->append(ctx, &ops[i - 2], nullptr, 0) == HE_OK);
+            HemeSpec s = ops[i - 2];
+            void *const in[2] = {bufs[s.a], bufs[s.b]};
+            s.a = 0; s.b = 1;
+            assert(api->exec_eager_op(0, &s, in, 2, bufs[i], 0) == HE_OK);
+        }
+        assert(api->forward(ctx, slots) == HE_OK);
+        for (uint64_t i = slots; i-- > 2;) { // the last one first: a read may run a skipped op
+            std::vector<float> want(ops[i - 2].count), got(want.size());
+            assert(api->buf_read(bufs[i], reinterpret_cast<uint8_t *>(want.data()), want.size() * sizeof(float)) == HE_OK);
+            assert(api->read(ctx, i, got.data(), got.size()) == HE_OK);
+            for (uint64_t k = 0; k < want.size(); ++k) close(got[k], want[k]);
+        }
+        api->close(ctx);
+        for (void *b : bufs) api->buf_free(b);
+    };
+    for (const uint64_t f : {HE_RELU, HE_POSITIVE, HE_TANH, HE_SIGMOID, HE_SILU, HE_GELU, HE_EXP, HE_LOG_SOFTMAX}) {
+        for (const uint64_t g : {HE_MUL, HE_ADD, HE_SUB}) {
+            HemeSpec sum = op(HE_SUM, 3, 0), neg = op(HE_NEG, 4, 0);
+            sum.count = neg.count = N / 8;
+            check({op(f, 0, 0), op(g, 2, 2), sum, neg});                   // f(x) with itself
+            check({op(f, 0, 0), op(HE_POSITIVE, 1, 0), op(g, 2, 3)});      // another step may take the last two
+            check({op(f, 0, 0), op(HE_MUL, 2, 1), op(g, 3, 2)});           // f(x) * w, then f(x) again
+        }
+    }
+    HemeSpec t = op(HE_GATHER, 0, 0), m = op(HE_MATMUL, 2, 1);             // (f(x)^T w), then f(x) again
+    t.rank = 2; t.dims[0] = t.dims[1] = 8; t.left[0] = 1; t.left[1] = 8;
+    m.rows = m.inner = 8;
+    for (const uint64_t f : {HE_RELU, HE_TANH, HE_POSITIVE}) {
+        t.a = 2; m.a = 3;
+        check({op(f, 0, 0), t, op(HE_MUL, 2, 1), m});
+        check({op(HE_MUL, 0, 1), t, op(f, 2, 0), op(HE_MUL, 4, 1), m});
+    }
+    HemeSpec bias = op(HE_SUM, 1, 0), biased = op(HE_ADD, 3, 2);           // m = x w, then (m + bias) + m
+    bias.count = 8;
+    biased.rank = 2; biased.dims[0] = biased.dims[1] = 8;
+    biased.left[0] = 8; biased.left[1] = biased.right[1] = 1;
+    m.a = 0;
+    check({bias, m, biased, op(HE_ADD, 4, 3)});
+    t.a = 0; m.a = 3; biased.a = 4;                                        // the same with x^T w
+    check({bias, t, m, biased, op(HE_ADD, 5, 4)});
+    HemeSpec scale = op(HE_MEAN, 1, 0), scaled = op(HE_MUL, 0, 2);         // m = x * scale, then softmax(m + m)
+    scale.count = 1; scale.cols = N;
+    scaled.rank = 1; scaled.dims[0] = N; scaled.left[0] = 1;
+    check({scale, scaled, op(HE_ADD, 3, 3), op(HE_LOG_SOFTMAX, 4, 0), op(HE_EXP, 5, 0)});
+    HemeSpec mean = op(HE_MEAN, 3, 0), eps = op(HE_ADD, 4, 2), root = op(HE_RSQRT, 5, 0);
+    HemeSpec norm = op(HE_MUL, 0, 6), rescaled = op(HE_MUL, 7, 6);         // RMSNorm scaled by its own 1 / rms
+    mean.count = eps.count = root.count = 8;
+    eps.rank = 1; eps.dims[0] = 8; eps.left[0] = 1;
+    norm.rank = 2; norm.dims[0] = norm.dims[1] = 8;
+    norm.left[0] = 8; norm.left[1] = norm.right[0] = 1;
+    rescaled.rank = 2; rescaled.dims[0] = rescaled.dims[1] = 8;
+    rescaled.left[0] = 8; rescaled.left[1] = rescaled.right[1] = 1;
+    check({scale, op(HE_SQUARE, 0, 0), mean, eps, root, norm, rescaled});
+}
+
+// With the buffer pool on, a slot's memory is reused after its last reader, also if the backend moves that read.
+void test_pooled_late_reads(const HemeApi *api) {
+    constexpr uint64_t N = 32, NN = N * N;
+    std::vector<float> x(NN), got[2][3];
+    for (uint64_t i = 0; i < NN; ++i) x[i] = static_cast<float>(i * 7 % 13) / 8 - 0.5f;
+    const float scale = 0.125f;
+    std::vector<HemeSpec> specs(2);
+    specs[0].op = specs[1].op = HE_LEAF; specs[0].count = NN; specs[1].count = 1;
+    auto add = [&](uint64_t op, uint64_t a, uint64_t b = 0) -> uint64_t {
+        HemeSpec s{}; s.op = op; s.a = a; s.b = b; s.count = NN;
+        if (op == HE_GATHER) { s.rank = 2; s.dims[0] = s.dims[1] = s.left[1] = N; s.left[0] = 1; }
+        if (op == HE_MATMUL) s.rows = s.inner = s.cols = N;
+        if (op == HE_LOG_SOFTMAX) { s.cols = N; s.inner = 1; }
+        if (b == 1) { s.rank = 1; s.dims[0] = NN; s.left[0] = 1; }
+        specs.push_back(s);
+        return specs.size() - 1;
+    };
+    const uint64_t once = add(HE_GATHER, add(HE_NEG, 0)), other = add(HE_ABS, 0);
+    const uint64_t twice = add(HE_ADD, add(HE_GATHER, once), other);
+    const uint64_t left = add(HE_GATHER, add(HE_SQUARE, 0)), right = add(HE_TANH, 0);
+    const uint64_t product = add(HE_MATMUL, left, right);
+    const uint64_t v = add(HE_ABS, 0), kt = add(HE_GATHER, add(HE_NEG, 0)), q = add(HE_TANH, 0);
+    const uint64_t logits = add(HE_MUL, add(HE_MATMUL, q, kt), 1);
+    const uint64_t attention = add(HE_MATMUL, add(HE_EXP, add(HE_LOG_SOFTMAX, logits)), v);
+    for (const uint32_t pool : {0u, 1u}) {
+        const HemeSessionOptions opts{HE_MATH_PEDANTIC_F32, pool, HE_DTYPE_F32};
+        void *ctx = nullptr;
+        assert(api->open(0, specs.size(), &ctx) == HE_OK && api->set_options(ctx, &opts) == HE_OK);
+        assert(api->append(ctx, &specs[0], x.data(), NN) == HE_OK && api->append(ctx, &specs[1], &scale, 1) == HE_OK);
+        for (size_t i = 2; i < specs.size(); ++i) assert(api->append(ctx, &specs[i], nullptr, 0) == HE_OK);
+        assert(api->forward(ctx, specs.size()) == HE_OK);
+        std::vector<float> *out = got[pool];
+        for (const uint64_t slot : {twice, product, attention}) {
+            out->resize(NN);
+            assert(api->read(ctx, slot, out++->data(), NN) == HE_OK);
+        }
+        api->close(ctx);
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (uint64_t j = 0; j < NN; ++j) close(got[1][i][j], got[0][i][j], 1e-4f);
+    }
+}
+
 void test_exact_moves_casts_and_round(const HemeApi *api, bool exact_f64) {
     check_moves<int32_t>(api, HE_DTYPE_I32, 1 << 29, 1, true);
     check_moves<int64_t>(api, HE_DTYPE_I64, -(int64_t(1) << 61), 1, true);
@@ -1054,7 +1195,10 @@ int main(int argc, char **argv) {
     test_exact_moves_casts_and_round(api, exact_f64);
     test_qmatmul(api);
     test_conv3d_moe_paged_attn_custom(api);
+    test_large_op(api);
+    test_fused_steps(api);
     test_parallel_sessions(api);
+    test_pooled_late_reads(api);
     test_collectives_local_and_multirank(api, info.kind != HE_KIND_REFERENCE);
     test_dtype_validation_rejections(api);
     test_flash_attn_varlen(api);

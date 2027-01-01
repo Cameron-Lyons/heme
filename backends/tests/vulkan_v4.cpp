@@ -1280,7 +1280,8 @@ void test_index_adds_above_2_24(const HemeApi *vk, const HemeApi *ref) {
     const std::vector<float> a(N, 0.5f);
     const int32_t at[K] = {N - 1, N - 2, N - 7, 3, N - 1, N};
     const float add[K] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
-    DualCtx ctx(vk, ref, 4);
+    const float even[K] = {N - 2, N - 4, N - 8, 4, N - 2, N}; // an F32 index can be this large if it is even
+    DualCtx ctx(vk, ref, 6);
     HemeSpec l{}; l.op = HE_LEAF; l.count = N;
     ctx.append(l, a.data(), N);
     l.count = K; l.dtype = HE_DTYPE_I32;
@@ -1289,8 +1290,12 @@ void test_index_adds_above_2_24(const HemeApi *vk, const HemeApi *ref) {
     ctx.append(l, add, K);
     HemeSpec s{}; s.op = HE_INDEX_ADD; s.b = 1; s.c = 2; s.rows = s.inner = 1; s.cols = K; s.count = s.left[0] = N;
     ctx.append(s);
-    ctx.forward(4);
+    ctx.append(l, even, K);
+    s.b = 4; s.dtype = HE_DTYPE_BF16;
+    ctx.append(s);
+    ctx.forward(6);
     ctx.check_slot(3, N, 0.0f);
+    ctx.check_slot(5, N, 0.0f);
 }
 
 } // namespace
