@@ -295,8 +295,13 @@ inline float load_f32_dt(__global const uchar *base, ulong byte_off, uint dt, ul
             if (e == 0u) return as_float(s);
             int e32 = (int)e - 1023 + 127;
             if (e32 >= 255) return as_float(s | 0x7f800000u);
-            if (e32 <= 0) return as_float(s);
-            return as_float(s | ((uint)e32 << 23) | (uint)(m >> 29));
+            uint shift = e32 > 0 ? 29u : (uint)(30 - e32); // subnormal results keep fewer bits
+            if (shift > 53u) return as_float(s);
+            m |= 1UL << 52;
+            ulong lost = m & ((1UL << shift) - 1UL), half_ulp = 1UL << (shift - 1u);
+            uint f = (uint)(m >> shift);
+            if (lost > half_ulp || (lost == half_ulp && (f & 1u))) f += 1u;
+            return as_float(s | (((uint)(max(e32, 1) - 1) << 23) + f)); // the leading bit of f adds one to the exponent
         }
 #endif
         default: return 0.0f;
@@ -326,11 +331,17 @@ inline void store_f32_dt(__global uchar *base, ulong byte_off, uint dt, ulong id
         case DT_F64: {
             uint b = as_uint(v);
             ulong s = ((ulong)(b & 0x80000000u)) << 32;
-            uint e = (b >> 23) & 0xffu;
+            uint e = (b >> 23) & 0xffu, e64 = e + 896u;
             uint m = b & 0x7fffffu;
+            if (e == 0u && m) { // subnormal
+                uint shift = clz(m) - 8u;
+                m = (m << shift) & 0x7fffffu;
+                e64 = 897u - shift;
+                e = 1u;
+            }
             if (e == 255u) ((__global ulong *)p)[idx] = s | 0x7ff0000000000000UL | (m ? 0x0008000000000000UL : 0UL);
             else if (e == 0u) ((__global ulong *)p)[idx] = s;
-            else ((__global ulong *)p)[idx] = s | (((ulong)(e - 127u + 1023u)) << 52) | (((ulong)m) << 29);
+            else ((__global ulong *)p)[idx] = s | (((ulong)e64) << 52) | (((ulong)m) << 29);
             break;
         }
 #endif
@@ -382,6 +393,137 @@ inline void store_i64_dt(__global uchar *base, ulong byte_off, uint dt, ulong id
     }
 }
 
+inline int is_unsigned_dt(uint dt) {
+    return dt == DT_U8 || dt == DT_U16 || dt == DT_U32 || dt == DT_U64 || dt == DT_BOOL;
+}
+
+inline int is_int_dt(uint dt) {
+    return is_unsigned_dt(dt) || dt == DT_I8 || dt == DT_I16 || dt == DT_I32 || dt == DT_I64;
+}
+
+#if HEME_CL_HAS_FP64
+inline double load_f64_dt(__global const uchar *base, ulong byte_off, uint dt, ulong idx) {
+    if (dt == DT_F64) return ((__global const double *)(base + byte_off))[idx];
+    if (dt == DT_U64) return (double)load_u64_dt(base, byte_off, dt, idx);
+    if (is_int_dt(dt)) return (double)load_i64_dt(base, byte_off, dt, idx);
+    return (double)load_f32_dt(base, byte_off, dt, idx);
+}
+
+inline void store_f64_dt(__global uchar *base, ulong byte_off, uint dt, ulong idx, double v) {
+    if (dt == DT_F64) ((__global double *)(base + byte_off))[idx] = v;
+    else if (dt == DT_I32) store_i64_dt(base, byte_off, dt, idx, (long)convert_int_sat(v));
+    else if (dt == DT_U32) store_i64_dt(base, byte_off, dt, idx, (long)convert_uint_sat(v));
+    else if (dt == DT_I64) store_i64_dt(base, byte_off, dt, idx, convert_long_sat(v));
+    else if (dt == DT_U64) store_i64_dt(base, byte_off, dt, idx, (long)convert_ulong_sat(v));
+    else if (dt == DT_BOOL) store_i64_dt(base, byte_off, dt, idx, v != 0.0);
+    else if (is_int_dt(dt)) store_i64_dt(base, byte_off, dt, idx, (long)convert_int_sat(v));
+    else store_f32_dt(base, byte_off, dt, idx, (float)v);
+}
+#endif
+
+// How values are converted or summed: as integers, in F64 when it is involved, otherwise in F32.
+#define VIA_F32 0
+#define VIA_INT 1
+#define VIA_F64 2
+
+inline uint via_dt(uint x, uint y, uint z) {
+    if (is_int_dt(x) && is_int_dt(y) && is_int_dt(z)) return VIA_INT;
+    return x == DT_F64 || y == DT_F64 || z == DT_F64 ? VIA_F64 : VIA_F32; // without fp64, mostly as VIA_F32
+}
+
+// Unary functions that map integers to integers.
+inline int is_int_unary(uint op) {
+    return op == OP_NEG || op == OP_SQUARE || op == OP_RELU || op == OP_POSITIVE || op == OP_ABS || op == OP_SIGN ||
+           op == OP_FLOOR || op == OP_CEIL || op == OP_ROUND;
+}
+
+inline ulong int_to_f64_bits(ulong v, int is_unsigned) {
+    if (v == 0UL) return 0UL;
+    ulong sign = is_unsigned ? 0UL : v & (1UL << 63);
+    if (sign) v = -v;
+    uint msb = 63u - (uint)clz(v);
+    ulong m = v;
+    if (msb <= 52u) m <<= 52u - msb;
+    else {
+        uint n = msb - 52u;
+        ulong lost = v & ((1UL << n) - 1UL), half_ulp = 1UL << (n - 1u);
+        m >>= n;
+        if (lost > half_ulp || (lost == half_ulp && (m & 1UL))) m += 1UL;
+    }
+    return sign | (m + ((ulong)(msb + 1022u) << 52));
+}
+
+// Rounds toward zero. Out of range gives the closest value, NaN gives 0.
+inline long f64_bits_to_int(ulong bits, int is_unsigned) {
+    int neg = (bits >> 63) != 0UL;
+    uint e = (uint)(bits >> 52) & 0x7ffu;
+    ulong m = bits & 0xfffffffffffffUL;
+    if (e < 1023u || (neg && is_unsigned) || (e == 0x7ffu && m)) return 0L;
+    e -= 1023u;
+    if (e >= (is_unsigned ? 64u : 63u)) return is_unsigned ? -1L : neg ? LONG_MIN : LONG_MAX;
+    m |= 1UL << 52;
+    m = e >= 52u ? m << (e - 52u) : m >> (52u - e);
+    return neg ? -(long)m : (long)m;
+}
+
+// Copies one element, converting through `via`.
+inline void copy_via_dt(__global uchar *out, ulong out_off, uint out_dt, ulong to,
+                        __global const uchar *in, ulong in_off, uint in_dt, ulong from, uint via) {
+    if (in_dt == out_dt && in_dt == DT_F64) { in_dt = out_dt = DT_I64; via = VIA_INT; } // the same bits
+#if !HEME_CL_HAS_FP64
+    if (in_dt == DT_F64 && is_int_dt(out_dt)) {
+        ulong bits = load_u64_dt(in, in_off, DT_U64, from);
+        store_i64_dt(out, out_off, out_dt, to, out_dt == DT_BOOL ? (long)((bits << 1) != 0UL)
+                                                                 : f64_bits_to_int(bits, out_dt == DT_U64));
+        return;
+    }
+    if (out_dt == DT_F64 && is_int_dt(in_dt)) {
+        store_i64_dt(out, out_off, DT_I64, to,
+                     (long)int_to_f64_bits(load_u64_dt(in, in_off, in_dt, from), is_unsigned_dt(in_dt)));
+        return;
+    }
+    if (via == VIA_F64 && is_int_dt(in_dt) && is_int_dt(out_dt)) {
+        ulong bits = int_to_f64_bits(load_u64_dt(in, in_off, in_dt, from), is_unsigned_dt(in_dt));
+        store_i64_dt(out, out_off, out_dt, to, f64_bits_to_int(bits, out_dt == DT_U64));
+        return;
+    }
+#endif
+    if (via == VIA_INT) store_i64_dt(out, out_off, out_dt, to, load_i64_dt(in, in_off, in_dt, from));
+#if HEME_CL_HAS_FP64
+    else if (via == VIA_F64) store_f64_dt(out, out_off, out_dt, to, load_f64_dt(in, in_off, in_dt, from));
+#endif
+    else store_f32_dt(out, out_off, out_dt, to, load_f32_dt(in, in_off, in_dt, from));
+}
+
+inline void copy_dt(__global uchar *out, ulong out_off, uint out_dt, ulong to,
+                    __global const uchar *in, ulong in_off, uint in_dt, ulong from) {
+    copy_via_dt(out, out_off, out_dt, to, in, in_off, in_dt, from, via_dt(in_dt, out_dt, out_dt));
+}
+
+typedef struct {
+    long i;
+    float f;
+#if HEME_CL_HAS_FP64
+    double d;
+#endif
+} ClSum;
+
+inline void sum_add(ClSum *acc, uint via, __global const uchar *in, ulong off, uint dt, ulong idx) {
+    if (via == VIA_INT) acc->i += load_i64_dt(in, off, dt, idx);
+#if HEME_CL_HAS_FP64
+    else if (via == VIA_F64) acc->d += load_f64_dt(in, off, dt, idx);
+#endif
+    else acc->f += load_f32_dt(in, off, dt, idx);
+}
+
+inline void sum_store(const ClSum *acc, uint via, __global uchar *out, ulong off, uint dt, ulong idx) {
+    if (via == VIA_INT) store_i64_dt(out, off, dt, idx, acc->i);
+#if HEME_CL_HAS_FP64
+    else if (via == VIA_F64) store_f64_dt(out, off, dt, idx, acc->d);
+#endif
+    else store_f32_dt(out, off, dt, idx, acc->f);
+}
+
 inline void strided_2(ClOpSpec sp, ulong idx, ulong *oa, ulong *ob) {
     if (sp.rank == 0u) { *oa = idx; *ob = idx; return; }
     ulong rem = idx;
@@ -412,7 +554,7 @@ inline float apply_unary_f32(uint op, float x) {
         case OP_EXP: return exp(x);
         case OP_LOG: return log(x);
         case OP_SQRT: return sqrt(x);
-        case OP_RELU: return x > 0.0f ? x : 0.0f;
+        case OP_RELU: return x < 0.0f ? 0.0f : x;
         case OP_POSITIVE: return x > 0.0f ? 1.0f : 0.0f;
         case OP_TANH: return tanh(x);
         case OP_SIGMOID: return 1.0f / (1.0f + exp(-x));
@@ -425,7 +567,7 @@ inline float apply_unary_f32(uint op, float x) {
         case OP_SIGN: return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : (isnan(x) ? x : 0.0f));
         case OP_FLOOR: return floor(x);
         case OP_CEIL: return ceil(x);
-        case OP_ROUND: return rint(x);
+        case OP_ROUND: return round(x);
         case OP_GELU: return 0.5f * x * (1.0f + erf(x * 0.70710678118654752440f));
         case OP_SILU: return x / (1.0f + exp(-x));
         case OP_SOFTPLUS: return (x > 20.0f) ? x : log1p(exp(x));
@@ -450,15 +592,6 @@ inline float apply_binary_f32(uint op, float a, float b) {
         case OP_GE: return (a >= b) ? 1.0f : 0.0f;
         default: return 0.0f;
     }
-}
-
-inline int is_int_dt(uint dt) {
-    return dt == DT_I8 || dt == DT_U8 || dt == DT_I16 || dt == DT_U16 ||
-           dt == DT_I32 || dt == DT_U32 || dt == DT_I64 || dt == DT_U64 || dt == DT_BOOL;
-}
-
-inline int is_unsigned_dt(uint dt) {
-    return dt == DT_U8 || dt == DT_U16 || dt == DT_U32 || dt == DT_U64 || dt == DT_BOOL;
 }
 
 __kernel void heme_elementwise(
@@ -501,41 +634,34 @@ __kernel void heme_elementwise(
                 ic += c * sp.left[d + 8];
             }
         }
-        int cond = (load_f32_dt(buf_a, sp.a_off, sp.a_dt, ia) != 0.0f);
-#if HEME_CL_HAS_FP64
-        if (sp.out_dt == DT_F64 && sp.b_dt == DT_F64 && sp.c_dt == DT_F64) {
-            double vb = ((__global const double *)(buf_b + sp.b_off))[ib];
-            double vc = ((__global const double *)(buf_c + sp.c_off))[ic];
-            ((__global double *)(buf_out + sp.out_off))[gid] = cond ? vb : vc;
-            return;
-        }
-#endif
-        if (is_int_dt(sp.out_dt) && is_int_dt(sp.b_dt) && is_int_dt(sp.c_dt)) {
-            long vb = load_i64_dt(buf_b, sp.b_off, sp.b_dt, ib);
-            long vc = load_i64_dt(buf_c, sp.c_off, sp.c_dt, ic);
-            store_i64_dt(buf_out, sp.out_off, sp.out_dt, gid, cond ? vb : vc);
-            return;
-        }
-        float vb = load_f32_dt(buf_b, sp.b_off, sp.b_dt, ib);
-        float vc = load_f32_dt(buf_c, sp.c_off, sp.c_dt, ic);
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, cond ? vb : vc);
+        int cond;
+        if (is_int_dt(sp.a_dt)) cond = load_u64_dt(buf_a, sp.a_off, sp.a_dt, ia) != 0UL;
+        else if (sp.a_dt == DT_F64) cond = (load_u64_dt(buf_a, sp.a_off, DT_U64, ia) << 1) != 0UL;
+        else cond = load_f32_dt(buf_a, sp.a_off, sp.a_dt, ia) != 0.0f;
+        uint via = via_dt(sp.out_dt, sp.b_dt, sp.c_dt);
+        if (cond) copy_via_dt(buf_out, sp.out_off, sp.out_dt, gid, buf_b, sp.b_off, sp.b_dt, ib, via);
+        else copy_via_dt(buf_out, sp.out_off, sp.out_dt, gid, buf_c, sp.c_off, sp.c_dt, ic, via);
         return;
     }
 
-    int is_un = (sp.op == OP_COPY || (sp.op >= OP_NEG && sp.op <= OP_POSITIVE) ||
-                 (sp.op >= OP_ABS && sp.op <= OP_GELU));
+    if (sp.op == OP_COPY) {
+        copy_dt(buf_out, sp.out_off, sp.out_dt, gid, buf_a, sp.a_off, sp.a_dt, gid);
+        return;
+    }
+    int is_un = (sp.op >= OP_NEG && sp.op <= OP_POSITIVE) || (sp.op >= OP_ABS && sp.op <= OP_GELU);
     if (is_un) {
+        uint via = via_dt(sp.a_dt, sp.out_dt, sp.out_dt);
+        int as_int = via == VIA_INT && is_int_unary(sp.op);
 #if HEME_CL_HAS_FP64
-        if (sp.a_dt == DT_F64 && sp.out_dt == DT_F64) {
-            double x = ((__global const double *)(buf_a + sp.a_off))[gid];
+        if (via != VIA_F32 && !as_int) {
+            double x = load_f64_dt(buf_a, sp.a_off, sp.a_dt, gid);
             double y = x;
             switch (sp.op) {
-                case OP_COPY: y = x; break;
                 case OP_NEG: y = -x; break;
                 case OP_EXP: y = exp(x); break;
                 case OP_LOG: y = log(x); break;
                 case OP_SQRT: y = sqrt(x); break;
-                case OP_RELU: y = x > 0.0 ? x : 0.0; break;
+                case OP_RELU: y = x < 0.0 ? 0.0 : x; break;
                 case OP_POSITIVE: y = x > 0.0 ? 1.0 : 0.0; break;
                 case OP_TANH: y = tanh(x); break;
                 case OP_SIGMOID: y = 1.0 / (1.0 + exp(-x)); break;
@@ -548,18 +674,18 @@ __kernel void heme_elementwise(
                 case OP_SIGN: y = (x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : (isnan(x) ? x : 0.0)); break;
                 case OP_FLOOR: y = floor(x); break;
                 case OP_CEIL: y = ceil(x); break;
-                case OP_ROUND: y = rint(x); break;
+                case OP_ROUND: y = round(x); break;
                 case OP_GELU: y = 0.5 * x * (1.0 + erf(x * 0.70710678118654752440)); break;
                 case OP_SILU: y = x / (1.0 + exp(-x)); break;
                 case OP_SOFTPLUS: y = (x > 40.0) ? x : log1p(exp(x)); break;
                 default: break;
             }
-            ((__global double *)(buf_out + sp.out_off))[gid] = y;
+            store_f64_dt(buf_out, sp.out_off, sp.out_dt, gid, y);
             return;
         }
 #endif
-        if (is_int_dt(sp.a_dt) && is_int_dt(sp.out_dt)) {
-            if (is_unsigned_dt(sp.a_dt)) {
+        if (as_int) {
+            if (is_unsigned_dt(sp.a_dt) && is_unsigned_dt(sp.out_dt)) {
                 ulong x = load_u64_dt(buf_a, sp.a_off, sp.a_dt, gid);
                 ulong y = x;
                 if (sp.op == OP_NEG) y = (ulong)(-(long)x);
@@ -580,18 +706,19 @@ __kernel void heme_elementwise(
             return;
         }
         float x = load_f32_dt(buf_a, sp.a_off, sp.a_dt, gid);
-        float y = (sp.op == OP_COPY) ? x : apply_unary_f32(sp.op, x);
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, y);
+        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, apply_unary_f32(sp.op, x));
         return;
     }
 
     // Binary ops
     ulong ia = 0UL, ib = 0UL;
     strided_2(sp, gid, &ia, &ib);
+    int is_cmp = sp.op >= OP_EQ && sp.op <= OP_GE;
+    uint via = via_dt(sp.a_dt, sp.b_dt, is_cmp ? sp.b_dt : sp.out_dt);
 #if HEME_CL_HAS_FP64
-    if (sp.a_dt == DT_F64 && sp.b_dt == DT_F64 && (sp.out_dt == DT_F64 || sp.out_dt == DT_BOOL)) {
-        double a = ((__global const double *)(buf_a + sp.a_off))[ia];
-        double b = ((__global const double *)(buf_b + sp.b_off))[ib];
+    if (via == VIA_F64) {
+        double a = load_f64_dt(buf_a, sp.a_off, sp.a_dt, ia);
+        double b = load_f64_dt(buf_b, sp.b_off, sp.b_dt, ib);
         double y = 0.0;
         switch (sp.op) {
             case OP_ADD: y = a + b; break;
@@ -609,13 +736,12 @@ __kernel void heme_elementwise(
             case OP_GE: y = (a >= b) ? 1.0 : 0.0; break;
             default: break;
         }
-        if (sp.out_dt == DT_BOOL) (buf_out + sp.out_off)[gid] = (y != 0.0) ? (uchar)1 : (uchar)0;
-        else ((__global double *)(buf_out + sp.out_off))[gid] = y;
+        store_f64_dt(buf_out, sp.out_off, sp.out_dt, gid, y);
         return;
     }
 #endif
-    if (is_int_dt(sp.a_dt) && is_int_dt(sp.b_dt) && is_int_dt(sp.out_dt)) {
-        if (is_unsigned_dt(sp.a_dt) && is_unsigned_dt(sp.b_dt)) {
+    if (via == VIA_INT) {
+        if (is_unsigned_dt(sp.a_dt) && is_unsigned_dt(sp.b_dt) && (is_cmp || is_unsigned_dt(sp.out_dt))) {
             ulong a = load_u64_dt(buf_a, sp.a_off, sp.a_dt, ia);
             ulong b = load_u64_dt(buf_b, sp.b_off, sp.b_dt, ib);
             ulong y = 0UL;
@@ -626,6 +752,7 @@ __kernel void heme_elementwise(
                 case OP_DIV: y = (b == 0UL) ? 0UL : (a / b); break;
                 case OP_MAX: y = (a > b) ? a : b; break;
                 case OP_MIN: y = (a < b) ? a : b; break;
+                case OP_POW: y = 1UL; for (ulong e = b; e; e >>= 1, a *= a) if (e & 1UL) y *= a; break;
                 case OP_EQ: y = (a == b) ? 1UL : 0UL; break;
                 case OP_NE: y = (a != b) ? 1UL : 0UL; break;
                 case OP_LT: y = (a < b) ? 1UL : 0UL; break;
@@ -646,6 +773,7 @@ __kernel void heme_elementwise(
                 case OP_DIV: y = (b == 0L) ? 0L : (a / b); break;
                 case OP_MAX: y = (a > b) ? a : b; break;
                 case OP_MIN: y = (a < b) ? a : b; break;
+                case OP_POW: y = b >= 0L; for (long e = b; e > 0L; e >>= 1, a *= a) if (e & 1L) y *= a; break;
                 case OP_EQ: y = (a == b) ? 1L : 0L; break;
                 case OP_NE: y = (a != b) ? 1L : 0L; break;
                 case OP_LT: y = (a < b) ? 1L : 0L; break;
@@ -688,13 +816,16 @@ __kernel void heme_gemm(
     uint lx = get_local_id(0);
 
 #if HEME_CL_HAS_FP64
-    if (sp.out_dt == DT_F64 && sp.a_dt == DT_F64 && sp.b_dt == DT_F64) {
+    if (sp.out_dt == DT_F64 || sp.a_dt == DT_F64 || sp.b_dt == DT_F64) {
         if (row < M && col < N) {
-            __global const double *A = (__global const double *)(buf_a + sp.a_off) + a_base;
-            __global const double *B = (__global const double *)(buf_b + sp.b_off) + b_base;
             double acc = 0.0;
-            for (ulong k = 0UL; k < K; ++k) acc = fma(A[row * K + k], B[k * N + col], acc);
-            ((__global double *)(buf_out + sp.out_off))[o_base + row * N + col] = acc;
+            for (ulong k = 0UL; k < K; ++k) {
+                acc = fma(load_f64_dt(buf_a, sp.a_off, sp.a_dt, a_base + row * K + k),
+                          load_f64_dt(buf_b, sp.b_off, sp.b_dt, b_base + k * N + col), acc);
+            }
+            ulong out = o_base + row * N + col;
+            if (sp.out_dt == DT_F64) ((__global double *)(buf_out + sp.out_off))[out] = acc;
+            else store_f32_dt(buf_out, sp.out_off, sp.out_dt, out, (float)acc);
         }
         return;
     }
@@ -751,37 +882,37 @@ __kernel void heme_reduce(
     ulong outer = out_idx / inner;
     ulong in_i = out_idx % inner;
     ulong base = outer * cols * inner + in_i;
+    int is_arg = sp.op == OP_ARGMAX || sp.op == OP_ARGMIN;
 
 #if HEME_CL_HAS_FP64
-    if (sp.a_dt == DT_F64 && (sp.out_dt == DT_F64 || sp.op == OP_ARGMAX || sp.op == OP_ARGMIN)) {
-        __global const double *A = (__global const double *)(buf_a + sp.a_off);
+    if (via_dt(sp.a_dt, is_arg ? sp.a_dt : sp.out_dt, sp.a_dt) == VIA_F64) {
         if (sp.op == OP_SUM || sp.op == OP_MEAN) {
             double s = 0.0;
-            for (ulong c = 0UL; c < cols; ++c) s += A[base + c * inner];
-            ((__global double *)(buf_out + sp.out_off))[out_idx] = (sp.op == OP_MEAN) ? (s / (double)cols) : s;
+            for (ulong c = 0UL; c < cols; ++c) s += load_f64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
+            store_f64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, (sp.op == OP_MEAN) ? (s / (double)cols) : s);
             return;
         }
         if (sp.op == OP_REDUCE_PROD) {
             double p = 1.0;
-            for (ulong c = 0UL; c < cols; ++c) p *= A[base + c * inner];
-            ((__global double *)(buf_out + sp.out_off))[out_idx] = p;
+            for (ulong c = 0UL; c < cols; ++c) p *= load_f64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
+            store_f64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, p);
             return;
         }
-        double best = A[base];
+        double best = load_f64_dt(buf_a, sp.a_off, sp.a_dt, base);
         ulong best_i = 0UL;
         int is_max = (sp.op == OP_REDUCE_MAX || sp.op == OP_ARGMAX);
         for (ulong c = 1UL; c < cols; ++c) {
-            double v = A[base + c * inner];
-            if (isnan(v) && !isnan(best)) { best = v; best_i = c; }
+            double v = load_f64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
+            if (!is_arg && isnan(v) && !isnan(best)) { best = v; best_i = c; }
             else if (!isnan(best) && ((is_max && v > best) || (!is_max && v < best))) { best = v; best_i = c; }
         }
-        if (sp.op == OP_ARGMAX || sp.op == OP_ARGMIN) store_i64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, (long)best_i);
-        else ((__global double *)(buf_out + sp.out_off))[out_idx] = best;
+        if (is_arg) store_i64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, (long)best_i);
+        else store_f64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, best);
         return;
     }
 #endif
-    if (is_int_dt(sp.a_dt) && (is_int_dt(sp.out_dt) || sp.op == OP_ARGMAX || sp.op == OP_ARGMIN)) {
-        if (is_unsigned_dt(sp.a_dt)) {
+    if (is_int_dt(sp.a_dt) && (is_int_dt(sp.out_dt) || is_arg)) {
+        if (is_unsigned_dt(sp.a_dt) && (is_arg || is_unsigned_dt(sp.out_dt))) {
             if (sp.op == OP_SUM || sp.op == OP_MEAN) {
                 ulong s = 0UL;
                 for (ulong c = 0UL; c < cols; ++c) s += load_u64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
@@ -802,7 +933,7 @@ __kernel void heme_reduce(
                 ulong v = load_u64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
                 if ((is_max && v > best) || (!is_max && v < best)) { best = v; best_i = c; }
             }
-            store_i64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, (long)((sp.op == OP_ARGMAX || sp.op == OP_ARGMIN) ? best_i : best));
+            store_i64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, (long)(is_arg ? best_i : best));
             return;
         } else {
             if (sp.op == OP_SUM || sp.op == OP_MEAN) {
@@ -825,7 +956,7 @@ __kernel void heme_reduce(
                 long v = load_i64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
                 if ((is_max && v > best) || (!is_max && v < best)) { best = v; best_i = c; }
             }
-            store_i64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, (sp.op == OP_ARGMAX || sp.op == OP_ARGMIN) ? (long)best_i : best);
+            store_i64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, is_arg ? (long)best_i : best);
             return;
         }
     }
@@ -847,11 +978,11 @@ __kernel void heme_reduce(
     int is_max = (sp.op == OP_REDUCE_MAX || sp.op == OP_ARGMAX);
     for (ulong c = 1UL; c < cols; ++c) {
         float v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
-        if (isnan(v) && !isnan(best)) { best = v; best_i = c; }
+        if (!is_arg && isnan(v) && !isnan(best)) { best = v; best_i = c; }
         else if (!isnan(best) && ((is_max && v > best) || (!is_max && v < best))) { best = v; best_i = c; }
     }
-    if (sp.op == OP_ARGMAX || sp.op == OP_ARGMIN) {
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, out_idx, (float)best_i);
+    if (is_arg) {
+        store_i64_dt(buf_out, sp.out_off, sp.out_dt, out_idx, (long)best_i);
     } else {
         store_f32_dt(buf_out, sp.out_off, sp.out_dt, out_idx, best);
     }
@@ -869,6 +1000,19 @@ __kernel void heme_log_softmax(
     ulong in_i = row_id % inner;
     ulong base = outer * cols * inner + in_i;
 
+#if HEME_CL_HAS_FP64
+    if (sp.a_dt == DT_F64 || sp.out_dt == DT_F64) {
+        double top = -INFINITY, sum = 0.0;
+        for (ulong c = 0UL; c < cols; ++c) top = fmax(top, load_f64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner));
+        for (ulong c = 0UL; c < cols; ++c) sum += exp(load_f64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner) - top);
+        double shift = top + log(sum);
+        for (ulong c = 0UL; c < cols; ++c) {
+            double v = load_f64_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
+            store_f64_dt(buf_out, sp.out_off, sp.out_dt, base + c * inner, v - shift);
+        }
+        return;
+    }
+#endif
     float mx = -INFINITY;
     for (ulong c = 0UL; c < cols; ++c) {
         float v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, base + c * inner);
@@ -902,11 +1046,7 @@ __kernel void heme_structural(
             rem /= dim;
             src += c * sp.left[d];
         }
-        if (is_int_dt(sp.out_dt) && sp.a_dt == sp.out_dt) {
-            store_i64_dt(buf_out, sp.out_off, sp.out_dt, gid, load_i64_dt(buf_a, sp.a_off, sp.a_dt, src));
-        } else {
-            store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, load_f32_dt(buf_a, sp.a_off, sp.a_dt, src));
-        }
+        copy_dt(buf_out, sp.out_off, sp.out_dt, gid, buf_a, sp.a_off, sp.a_dt, src);
         return;
     }
     if (sp.op == OP_SLICE) {
@@ -916,7 +1056,7 @@ __kernel void heme_structural(
         ulong rem = gid % (cols * inner);
         ulong c = rem / inner, ii = rem % inner;
         ulong src = (outer * in_dim + start + c * step) * inner + ii;
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, load_f32_dt(buf_a, sp.a_off, sp.a_dt, src));
+        copy_dt(buf_out, sp.out_off, sp.out_dt, gid, buf_a, sp.a_off, sp.a_dt, src);
         return;
     }
     if (sp.op == OP_CONCAT) {
@@ -925,10 +1065,14 @@ __kernel void heme_structural(
         ulong outer = gid / (tot * inner);
         ulong rem = gid % (tot * inner);
         ulong c = rem / inner, ii = rem % inner;
-        float v = (c < a_len)
-            ? load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * a_len + c) * inner + ii)
-            : load_f32_dt(buf_b, sp.b_off, sp.b_dt, (outer * b_len + (c - a_len)) * inner + ii);
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, v);
+        uint via = via_dt(sp.out_dt, sp.a_dt, sp.b_dt);
+        if (c < a_len) {
+            copy_via_dt(buf_out, sp.out_off, sp.out_dt, gid,
+                    buf_a, sp.a_off, sp.a_dt, (outer * a_len + c) * inner + ii, via);
+        } else {
+            copy_via_dt(buf_out, sp.out_off, sp.out_dt, gid,
+                    buf_b, sp.b_off, sp.b_dt, (outer * b_len + (c - a_len)) * inner + ii, via);
+        }
         return;
     }
     if (sp.op == OP_PAD) {
@@ -938,20 +1082,19 @@ __kernel void heme_structural(
         ulong outer = gid / (out_cols * inner);
         ulong rem = gid % (out_cols * inner);
         ulong oc = rem / inner, ii = rem % inner;
-        float v = 0.0f;
-        if (oc >= before && oc < before + in_cols) {
-            ulong ic = oc - before;
-            v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
-        } else if (mode == 0UL) {
-            v = as_float((uint)(sp.flags & 0xffffffffUL));
-        } else if (mode == 1UL) {
-            ulong ic = (oc < before) ? (before - oc) : (2UL * in_cols - 2UL - (oc - before));
-            v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
-        } else {
-            ulong ic = (oc < before) ? 0UL : (in_cols - 1UL);
-            v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
+        ulong ic = oc - before;
+        if (oc < before || oc >= before + in_cols) {
+            if (mode == 0UL) {
+                float fill = as_float((uint)(sp.flags & 0xffffffffUL));
+                if (is_int_dt(sp.a_dt) && is_int_dt(sp.out_dt)) fill = trunc(fill); // 0.5 is false
+                store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, fill);
+                return;
+            }
+            if (mode == 1UL) ic = (oc < before) ? (before - oc) : (2UL * in_cols - 2UL - (oc - before));
+            else ic = (oc < before) ? 0UL : (in_cols - 1UL);
         }
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, v);
+        copy_dt(buf_out, sp.out_off, sp.out_dt, gid,
+                buf_a, sp.a_off, sp.a_dt, (outer * in_cols + ic) * inner + ii);
         return;
     }
     if (sp.op == OP_UNFOLD) {
@@ -971,11 +1114,12 @@ __kernel void heme_structural(
         ulong kx = remk / C, ch = remk % C;
         long iy = (long)(oy * sh + ky * dh) - (long)ph;
         long ix = (long)(ox * sw + kx * dw) - (long)pw;
-        float v = 0.0f;
         if (iy >= 0L && iy < (long)H && ix >= 0L && ix < (long)W) {
-            v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, (((b * H + (ulong)iy) * W + (ulong)ix) * C + ch));
+            copy_dt(buf_out, sp.out_off, sp.out_dt, gid,
+                    buf_a, sp.a_off, sp.a_dt, ((b * H + (ulong)iy) * W + (ulong)ix) * C + ch);
+        } else {
+            store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, 0.0f);
         }
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, v);
         return;
     }
     if (sp.op == OP_FOLD) {
@@ -992,34 +1136,77 @@ __kernel void heme_structural(
         ulong ch = tmp % C; tmp /= C;
         ulong ix = tmp % W; tmp /= W;
         ulong iy = tmp % H; ulong b = tmp / H;
-        float acc = 0.0f;
-        for (ulong ky = 0UL; ky < kh; ++ky) {
+        uint via = via_dt(sp.a_dt, sp.out_dt, sp.out_dt);
+        ClSum acc = {0};
+        for (ulong ky = kh; ky-- > 0UL;) { // the order of the other backends
             long num_y = (long)iy + (long)ph - (long)(ky * dh);
             if (num_y < 0L || (ulong)num_y % sh != 0UL) continue;
             ulong oy = (ulong)num_y / sh;
             if (oy >= oh) continue;
-            for (ulong kx = 0UL; kx < kw; ++kx) {
+            for (ulong kx = kw; kx-- > 0UL;) {
                 long num_x = (long)ix + (long)pw - (long)(kx * dw);
                 if (num_x < 0L || (ulong)num_x % sw != 0UL) continue;
                 ulong ox = (ulong)num_x / sw;
                 if (ox >= ow) continue;
                 ulong m = (b * oh + oy) * ow + ox;
                 ulong k = (ky * kw + kx) * C + ch;
-                acc += load_f32_dt(buf_a, sp.a_off, sp.a_dt, m * K + k);
+                sum_add(&acc, via, buf_a, sp.a_off, sp.a_dt, m * K + k);
             }
         }
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, acc);
+        sum_store(&acc, via, buf_out, sp.out_off, sp.out_dt, gid);
     }
 }
 
-inline int cl_topk_better(float va, ulong ia, float vb, ulong ib, int largest) {
-    int a_nan = isnan(va);
-    int b_nan = isnan(vb);
-    if (a_nan && b_nan) return ia < ib;
-    if (a_nan) return 0;
-    if (b_nan) return 1;
-    if (va == vb) return ia < ib;
-    return largest ? (va > vb) : (va < vb);
+// An integer that orders values of any type exactly, best first. NaN is 0, the worst.
+inline ulong topk_key(__global const uchar *in, ulong off, uint dt, ulong idx, int largest) {
+    ulong key;
+    if (is_int_dt(dt)) {
+        key = load_u64_dt(in, off, dt, idx) ^ (is_unsigned_dt(dt) ? 0UL : 1UL << 63);
+    } else {
+        int is_f64 = (dt == DT_F64);
+        ulong bits = is_f64 ? load_u64_dt(in, off, DT_U64, idx)
+                            : (ulong)as_uint(load_f32_dt(in, off, dt, idx)) << 32;
+        if ((bits & ~(1UL << 63)) > (is_f64 ? 0x7ff0000000000000UL : 0x7f80000000000000UL)) return 0UL;
+        if (bits == 1UL << 63) bits = 0UL; // -0 equals 0
+        key = (bits >> 63) ? ~bits : (bits | 1UL << 63);
+    }
+    return largest ? key : ~key;
+}
+
+inline int topk_better(ulong ka, ulong ia, ulong kb, ulong ib) {
+    return ka != kb ? ka > kb : ia < ib;
+}
+
+// The reference sums integers mixed with floats in F64.
+inline uint index_add_via(uint a, uint c, uint out) {
+    uint via = via_dt(a, c, out);
+#if HEME_CL_HAS_FP64
+    if (via == VIA_F32 && (is_int_dt(a) || is_int_dt(c) || is_int_dt(out))) via = VIA_F64;
+#endif
+    return via;
+}
+
+// An index, or -1 if the operand is not a whole number.
+inline long load_index(__global const uchar *in, ulong off, uint dt, ulong i) {
+    if (is_int_dt(dt)) return load_i64_dt(in, off, dt, i);
+    if (dt == DT_F64) {
+        ulong bits = load_u64_dt(in, off, DT_U64, i);
+        long n = f64_bits_to_int(bits, 0);
+        return int_to_f64_bits((ulong)n, 0) == bits || bits == 1UL << 63 ? n : -1L; // or -0
+    }
+    float v = load_f32_dt(in, off, dt, i);
+    return v >= 0.0f && v < 0x1p53f && v == floor(v) ? (long)v : -1L;
+}
+
+// Whether that index is d. The add loops test every index for every output element.
+inline int index_is(__global const uchar *in, ulong off, uint dt, ulong i, ulong d) {
+    if (is_int_dt(dt)) return load_i64_dt(in, off, dt, i) == (long)d;
+    if (dt == DT_F64) {
+        ulong bits = load_u64_dt(in, off, DT_U64, i);
+        return d == 0UL ? (bits << 1) == 0UL : bits == int_to_f64_bits(d, 1);
+    }
+    float f = (float)d;
+    return load_f32_dt(in, off, dt, i) == f && (ulong)f == d;
 }
 
 __kernel void heme_indexing(
@@ -1037,24 +1224,24 @@ __kernel void heme_indexing(
         ulong outer = gid / inner, ii = gid % inner;
         ulong in_base = outer * cols * inner + ii;
         ulong out_base = outer * K * inner + ii;
-        float prev_val = 0.0f;
+        ulong prev = 0UL;
         ulong prev_idx = 0UL;
         int have_prev = 0;
         for (ulong k = 0UL; k < K; ++k) {
-            float best = 0.0f;
+            ulong best = 0UL;
             ulong best_i = cols;
             for (ulong c = 0UL; c < cols; ++c) {
-                float v = load_f32_dt(buf_a, sp.a_off, sp.a_dt, in_base + c * inner);
-                if (have_prev && !cl_topk_better(prev_val, prev_idx, v, c, largest)) continue;
-                if (best_i == cols || cl_topk_better(v, c, best, best_i, largest)) {
+                ulong v = topk_key(buf_a, sp.a_off, sp.a_dt, in_base + c * inner, largest);
+                if (have_prev && !topk_better(prev, prev_idx, v, c)) continue;
+                if (best_i == cols || topk_better(v, c, best, best_i)) {
                     best = v;
                     best_i = c;
                 }
             }
-            prev_val = best;
+            prev = best;
             prev_idx = best_i;
             have_prev = 1;
-            store_f32_dt(buf_out, sp.out_off, sp.out_dt, out_base + k * inner, (float)best_i);
+            store_i64_dt(buf_out, sp.out_off, sp.out_dt, out_base + k * inner, (long)best_i);
         }
         return;
     }
@@ -1064,11 +1251,13 @@ __kernel void heme_indexing(
         ulong outer = gid / (out_dim * inner);
         ulong rem = gid % (out_dim * inner);
         ulong ii = rem % inner;
-        long idx_v = load_i64_dt(buf_b, sp.b_off, sp.b_dt, gid);
-        float v = (idx_v >= 0L && (ulong)idx_v < in_dim)
-            ? load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * in_dim + (ulong)idx_v) * inner + ii)
-            : 0.0f;
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, v);
+        long idx_v = load_index(buf_b, sp.b_off, sp.b_dt, gid);
+        if (idx_v >= 0L && (ulong)idx_v < in_dim) {
+            copy_dt(buf_out, sp.out_off, sp.out_dt, gid,
+                    buf_a, sp.a_off, sp.a_dt, (outer * in_dim + (ulong)idx_v) * inner + ii);
+        } else {
+            store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, 0.0f);
+        }
         return;
     }
     if (sp.op == OP_INDEX_SELECT) {
@@ -1076,11 +1265,13 @@ __kernel void heme_indexing(
         ulong outer = gid / (idx_len * inner);
         ulong rem = gid % (idx_len * inner);
         ulong c = rem / inner, ii = rem % inner;
-        long idx_v = load_i64_dt(buf_b, sp.b_off, sp.b_dt, c);
-        float v = (idx_v >= 0L && (ulong)idx_v < in_dim)
-            ? load_f32_dt(buf_a, sp.a_off, sp.a_dt, (outer * in_dim + (ulong)idx_v) * inner + ii)
-            : 0.0f;
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, v);
+        long idx_v = load_index(buf_b, sp.b_off, sp.b_dt, c);
+        if (idx_v >= 0L && (ulong)idx_v < in_dim) {
+            copy_dt(buf_out, sp.out_off, sp.out_dt, gid,
+                    buf_a, sp.a_off, sp.a_dt, (outer * in_dim + (ulong)idx_v) * inner + ii);
+        } else {
+            store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, 0.0f);
+        }
         return;
     }
     if (sp.op == OP_SCATTER_ADD) {
@@ -1089,13 +1280,14 @@ __kernel void heme_indexing(
         ulong outer = gid / (dst_dim * inner);
         ulong rem = gid % (dst_dim * inner);
         ulong d = rem / inner, ii = rem % inner;
-        float acc = load_f32_dt(buf_a, sp.a_off, sp.a_dt, gid);
+        uint via = index_add_via(sp.a_dt, sp.c_dt, sp.out_dt);
+        ClSum acc = {0};
+        sum_add(&acc, via, buf_a, sp.a_off, sp.a_dt, gid);
         for (ulong s = 0UL; s < src_dim; ++s) {
             ulong sidx = (outer * src_dim + s) * inner + ii;
-            long target = load_i64_dt(buf_b, sp.b_off, sp.b_dt, sidx);
-            if (target == (long)d) acc += load_f32_dt(buf_c, sp.c_off, sp.c_dt, sidx);
+            if (index_is(buf_b, sp.b_off, sp.b_dt, sidx, d)) sum_add(&acc, via, buf_c, sp.c_off, sp.c_dt, sidx);
         }
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, acc);
+        sum_store(&acc, via, buf_out, sp.out_off, sp.out_dt, gid);
         return;
     }
     if (sp.op == OP_INDEX_ADD) {
@@ -1103,14 +1295,15 @@ __kernel void heme_indexing(
         ulong outer = gid / (dst_dim * inner);
         ulong rem = gid % (dst_dim * inner);
         ulong d = rem / inner, ii = rem % inner;
-        float acc = load_f32_dt(buf_a, sp.a_off, sp.a_dt, gid);
+        uint via = index_add_via(sp.a_dt, sp.c_dt, sp.out_dt);
+        ClSum acc = {0};
+        sum_add(&acc, via, buf_a, sp.a_off, sp.a_dt, gid);
         for (ulong s = 0UL; s < idx_len; ++s) {
-            long target = load_i64_dt(buf_b, sp.b_off, sp.b_dt, s);
-            if (target == (long)d) {
-                acc += load_f32_dt(buf_c, sp.c_off, sp.c_dt, (outer * idx_len + s) * inner + ii);
+            if (index_is(buf_b, sp.b_off, sp.b_dt, s, d)) {
+                sum_add(&acc, via, buf_c, sp.c_off, sp.c_dt, (outer * idx_len + s) * inner + ii);
             }
         }
-        store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, acc);
+        sum_store(&acc, via, buf_out, sp.out_off, sp.out_dt, gid);
     }
 }
 
@@ -1156,15 +1349,7 @@ __kernel void heme_cast(
         store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, (float)q * sc);
         return;
     }
-    if (is_int_dt(sp.a_dt) && is_int_dt(sp.out_dt)) {
-        if (is_unsigned_dt(sp.a_dt)) {
-            store_i64_dt(buf_out, sp.out_off, sp.out_dt, gid, (long)load_u64_dt(buf_a, sp.a_off, sp.a_dt, gid));
-        } else {
-            store_i64_dt(buf_out, sp.out_off, sp.out_dt, gid, load_i64_dt(buf_a, sp.a_off, sp.a_dt, gid));
-        }
-        return;
-    }
-    store_f32_dt(buf_out, sp.out_off, sp.out_dt, gid, load_f32_dt(buf_a, sp.a_off, sp.a_dt, gid));
+    copy_dt(buf_out, sp.out_off, sp.out_dt, gid, buf_a, sp.a_off, sp.a_dt, gid);
 }
 
 __kernel void heme_qmatmul(

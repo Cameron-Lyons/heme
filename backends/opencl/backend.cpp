@@ -1339,33 +1339,7 @@ struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps>
     static int exec_eager_op(int32_t dev_ord, const HemeSpec *spec,
                              void *const *in_bufs, size_t in_count,
                              void *out_buf, uint32_t math_mode) {
-        if (!spec || !out_buf) return HE_INVALID;
-        auto *oh = static_cast<ClBufHandle *>(out_buf);
-        if (!oh->storage || !oh->storage->dev) return HE_INVALID;
-        std::shared_ptr<ClSharedDevice> sd;
-        HE_TRY(ClDeviceRegistry::get().get_device(dev_ord, sd));
-        auto get_in = [&](size_t idx, cl_mem &m, uint32_t &dt) -> bool {
-            if (idx >= in_count || !in_bufs || !in_bufs[idx]) return false;
-            auto *ih = static_cast<ClBufHandle *>(in_bufs[idx]);
-            if (!ih->storage) return false;
-            m = ih->storage->mem;
-            dt = ih->storage->dtype;
-            return true;
-        };
-        cl_mem ma = nullptr, mb = nullptr, mc = nullptr;
-        uint32_t dta = HE_DTYPE_F32, dtb = HE_DTYPE_F32, dtc = HE_DTYPE_F32;
-        if (has_a_operand(*spec) && !get_in(0, ma, dta)) return HE_INVALID;
-        if (has_b_operand(*spec) && !get_in(1, mb, dtb)) return HE_INVALID;
-        if (has_c_operand(*spec) && !get_in(2, mc, dtc)) return HE_INVALID;
-
-        const uint32_t aux = (spec->op == HE_QMATMUL && spec->flags == HE_QUANT_W8A8 &&
-                              in_count > 2 && in_bufs && in_bufs[2] &&
-                              static_cast<ClBufHandle *>(in_bufs[2])->storage &&
-                              static_cast<ClBufHandle *>(in_bufs[2])->storage->count == 2) ? 1u : 0u;
-        std::lock_guard<std::mutex> lock(sd->exec_mu);
-        HE_TRY(enqueue_cl_op(*sd, sd->queue, *spec, ma, 0, dta, mb, 0, dtb, mc, 0, dtc,
-                             oh->storage->mem, 0, oh->storage->dtype, math_mode, nullptr, aux));
-        return ClApi::get().clFinish(sd->queue) == CL_SUCCESS ? HE_OK : HE_DEVICE;
+        return exec_eager_as_graph<OpenCLRuntime, ClBufHandle>(dev_ord, spec, in_bufs, in_count, out_buf, math_mode);
     }
 
     // --- ABI v4.1 Pinned Host Alloc, DLPack kDLOpenCL, IPC Handles ---
@@ -1433,11 +1407,7 @@ struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps>
 
     static int ipc_export_handle(void *buf, uint8_t *handle_out, size_t *len_inout) {
         auto *h = static_cast<ClBufHandle *>(buf);
-        if (!h || !h->storage || !len_inout) return HE_INVALID;
-        if (!handle_out || *len_inout < sizeof(ClIpcPayload)) {
-            *len_inout = sizeof(ClIpcPayload);
-            return handle_out ? HE_INVALID : HE_OK;
-        }
+        if (!h || !h->storage || *len_inout < HEME_IPC_HANDLE_SIZE) return HE_INVALID;
         uint64_t tok = 0;
         {
             auto &ir = ClIpcRegistry::get();
@@ -1456,8 +1426,9 @@ struct OpenCLRuntime : HostCommAdapter<HE_KIND_OPENCL, OpenCLRuntime, ClCommOps>
         p.dev = h->storage->dev->ordinal;
         p.token = tok;
         p.bytes = h->storage->bytes;
+        std::memset(handle_out, 0, HEME_IPC_HANDLE_SIZE);
         std::memcpy(handle_out, &p, sizeof(p));
-        *len_inout = sizeof(p);
+        *len_inout = HEME_IPC_HANDLE_SIZE;
         return HE_OK;
     }
 
