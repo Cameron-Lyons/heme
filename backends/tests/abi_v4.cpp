@@ -618,13 +618,13 @@ void test_exact_f64_and_integer_dtypes(const HemeApi *api, uint32_t kind) {
                 }
             }
         }
-        auto transpose = [](uint64_t src, uint64_t rows, uint64_t cols) {
+        auto transpose = [&](uint64_t src, uint64_t rows, uint64_t cols) {
             HemeSpec s{}; s.op = HE_GATHER; s.a = src; s.count = B * rows * cols; s.rank = 3;
             s.dims[0] = B; s.dims[1] = rows; s.dims[2] = cols;
             s.left[0] = rows * cols; s.left[1] = 1; s.left[2] = rows; s.dtype = HE_DTYPE_F64;
             return s;
         };
-        auto matmul = [](uint64_t a, uint64_t b) {
+        auto matmul = [&](uint64_t a, uint64_t b) {
             HemeSpec s{}; s.op = HE_MATMUL; s.a = a; s.b = b; s.rows = M; s.cols = N; s.inner = K;
             s.count = B * M * N; s.rank = 1; s.dims[0] = B; s.left[0] = s.right[0] = 1;
             s.dtype = HE_DTYPE_F64;
