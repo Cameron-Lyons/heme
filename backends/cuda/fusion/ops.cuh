@@ -25,7 +25,7 @@ inline bool try_fuse_glu(ScheduleState &st, uint64_t &i) {
         bool matched_add = false;
         if (st.eff_a[n1] == i) { cand_res = st.eff_b[n1]; matched_add = true; }
         else if (st.eff_b[n1] == i) { cand_res = st.eff_a[n1]; matched_add = true; }
-        if (matched_add && !st.elide_transpose[cand_res] && st.slots[cand_res].dtype == dt) {
+        if (matched_add && cand_res != i && !st.elide_transpose[cand_res] && st.slots[cand_res].dtype == dt) {
             has_res = true;
             res_slot = cand_res;
             end_slot = n1;
@@ -158,8 +158,8 @@ inline bool try_fuse_relu_bwd(ScheduleState &st, uint64_t &i) {
     const auto &s1 = st.slots[n1].spec;
     if (!is_flat_op(s1, HE_MUL, s0.count)) return false;
     uint64_t dy_slot = 0;
-    if (st.eff_a[n1] == i) dy_slot = st.eff_b[n1];
-    else if (st.eff_b[n1] == i) dy_slot = st.eff_a[n1];
+    if (st.eff_a[n1] == i && st.eff_b[n1] != i) dy_slot = st.eff_b[n1];
+    else if (st.eff_b[n1] == i && st.eff_a[n1] != i) dy_slot = st.eff_a[n1];
     else return false;
 
     const uint64_t act_slot = st.eff_a[i];
@@ -426,7 +426,7 @@ inline bool try_fuse_flat_pair(ScheduleState &st, uint64_t &i) {
         b_slot = st.eff_b[i];
         c_slot = st.eff_b[n1];
     }
-    if (mode == 255) return false;
+    if (mode == 255 || b_slot == i || c_slot == i) return false;
     if (st.slots[a_slot].dtype != HE_DTYPE_F32 || st.slots[b_slot].dtype != HE_DTYPE_F32 ||
         (mode >= 3 && st.slots[c_slot].dtype != HE_DTYPE_F32) ||
         st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n1].dtype != HE_DTYPE_F32) {

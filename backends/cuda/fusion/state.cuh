@@ -671,7 +671,8 @@ struct ScheduleState {
     uint64_t next_op(uint64_t pos) const {
         while (pos < count && (slots[pos].spec.op == HE_LEAF || elide_transpose[pos] || elide_op[pos]))
             ++pos;
-        return pos;
+        // A matched GLU product reads an elided activation, so no other fused step may include it.
+        return pos < count && glu_match_idx[pos] >= 0 ? count : pos;
     }
 
     bool dead_after(uint64_t slot_id, uint64_t end_slot) const {

@@ -584,8 +584,8 @@ inline bool try_fuse_cross_entropy_rows(ScheduleState &st, uint64_t &i) {
     const auto &s2 = st.slots[n2].spec;
     if (!is_flat_op(s1, HE_MUL, s0.count) || st.slots[n1].dtype != HE_DTYPE_F32) return false;
     uint64_t tgt_slot = 0;
-    if (st.eff_a[n1] == i) tgt_slot = st.eff_b[n1];
-    else if (st.eff_b[n1] == i) tgt_slot = st.eff_a[n1];
+    if (st.eff_a[n1] == i && st.eff_b[n1] != i) tgt_slot = st.eff_b[n1];
+    else if (st.eff_b[n1] == i && st.eff_a[n1] != i) tgt_slot = st.eff_a[n1];
     else return false;
     const uint64_t x_slot = st.eff_a[i];
     if (st.slots[x_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32) return false;

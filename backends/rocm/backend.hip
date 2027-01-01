@@ -8602,8 +8602,8 @@ inline bool try_fuse_cross_entropy_rows(RocmScheduleState &st, uint64_t &i) {
     const uint64_t rows = s0.count / s0.cols;
     if (!is_flat_op(s1, HE_MUL, s0.count)) return false;
     uint64_t tgt_slot = 0;
-    if (st.eff_a[n1] == i) tgt_slot = st.eff_b[n1];
-    else if (st.eff_b[n1] == i) tgt_slot = st.eff_a[n1];
+    if (st.eff_a[n1] == i && st.eff_b[n1] != i) tgt_slot = st.eff_b[n1];
+    else if (st.eff_b[n1] == i && st.eff_a[n1] != i) tgt_slot = st.eff_a[n1];
     else return false;
     if (s2.op != HE_SUM || st.eff_a[n2] != n1 || s2.cols != s0.cols || s2.inner != 1 || s2.count != rows) return false;
     if (!is_flat_op(s3, HE_NEG, rows) || st.eff_a[n3] != n2) return false;

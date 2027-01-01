@@ -300,9 +300,16 @@ struct VkScheduleState {
         return a_lo < b_lo + b_sz && b_lo < a_lo + a_sz;
     }
 
-    bool pool_fusion_safe(const std::vector<uint64_t> &reads,
+    // A fused step at slot `at` may not write over its own inputs. It also may not read a slot (through
+    // an elided transpose) whose memory the pool gave to another slot after its last user in the graph.
+    bool pool_fusion_safe(uint64_t at, const std::vector<uint64_t> &reads,
                           const std::vector<uint64_t> &writes) const {
         if (!pool_active) return true;
+        for (uint64_t r : reads) {
+            for (uint64_t w = last_user[r] + 1; w < at; ++w) {
+                if (slots[w].spec.op != HE_LEAF && !elided_slots[w] && slot_ranges_overlap(slots[w], slots[r])) return false;
+            }
+        }
         for (size_t wi = 0; wi < writes.size(); ++wi) {
             const uint64_t w = writes[wi];
             if (w >= count) continue;
@@ -497,7 +504,8 @@ struct VkScheduleState {
                     if (dt_ok && dead_after(i, end_slot) && dead_after(n_sc, end_slot) &&
                         (!has_mask || dead_after(masked_slot, end_slot)) &&
                         dead_after(ls_slot, end_slot) && dead_after(exp_slot, end_slot) &&
-                        pool_fusion_safe(reads, {out_slot})) {
+                        pool_fusion_safe(i, reads, {out_slot})) {
+                        for (uint64_t r : reads) last_user[r] = std::max(last_user[r], i);
                         VkFlashAttnMatch fm{};
                         fm.end_slot = end_slot;
                         fm.q_in = q_in; fm.k_in = k_in; fm.v_in = v_in;
@@ -530,7 +538,8 @@ struct VkScheduleState {
                     }
                 }
 
-                // Joint FlashAttention forward + backward matcher (training & autograd backward).
+                // Joint FlashAttention forward + backward matcher (training & autograd backward). It keeps
+                // data in elided slots between the two passes, which the pool gives to other slots.
                 const uint32_t bwd_dt = slots[q_slot].dtype;
                 const bool bwd_dt_ok =
                     (bwd_dt == HE_DTYPE_F32 || bwd_dt == HE_DTYPE_F16 || bwd_dt == HE_DTYPE_BF16) &&
@@ -540,7 +549,7 @@ struct VkScheduleState {
                     slots[i].byte_size >= batches * Tq * sizeof(float) &&
                     (!has_mask || slots[mask_slot].dtype == HE_DTYPE_F32 ||
                      slots[mask_slot].dtype == HE_DTYPE_F16 || slots[mask_slot].dtype == HE_DTYPE_BF16);
-                if (!matched_fwd_only && bwd_dt_ok &&
+                if (!matched_fwd_only && bwd_dt_ok && !pool_active &&
                     dead_after(i, exp_slot) && dead_after(n_sc, exp_slot) &&
                     (!has_mask || dead_after(masked_slot, exp_slot)) &&
                     dead_after(ls_slot, exp_slot) && can_elide(exp_slot)) {
@@ -651,13 +660,7 @@ struct VkScheduleState {
                             !dead_after(b[3], b[9]) || !dead_after(b[4], b[9]) ||
                             !dead_after(b[5], b[9]) || !dead_after(b[6], b[9]) ||
                             !dead_after(b[8], b[9])) continue;
-
-                        std::vector<uint64_t> fwd_r = {q_slot, k_slot, v_slot, scale_slot};
-                        if (has_mask) fwd_r.push_back(mask_slot);
-                        std::vector<uint64_t> bwd_r = {q_slot, k_slot, v_slot, hd_slot, do_slot, scale_slot, ls_slot};
-                        if (has_mask) bwd_r.push_back(mask_slot);
-                        if (!pool_fusion_safe(fwd_r, {hd_slot, ls_slot}) ||
-                            !pool_fusion_safe(bwd_r, {b[7], b[9], b[1], i})) continue;
+                        for (uint64_t r : {q_slot, k_slot, v_slot}) last_user[r] = std::max(last_user[r], b[0]);
 
                         VkFlashAttnMatch fm{};
                         fm.end_slot = hd_slot;
@@ -738,6 +741,8 @@ struct VkScheduleState {
                     if (slots[t_slot].dtype != slots[src].dtype || !gemm_dt_ok(slots[src].dtype)) {
                         return;
                     }
+                    if (!pool_fusion_safe(m, {src}, {m})) return;
+                    last_user[src] = std::max(last_user[src], m);
                     elide_op[t_slot] = 1;
                     elided_slots[t_slot] = 1;
                     eff_out = src;
@@ -3724,7 +3729,8 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
             bias_slot = st.slots[n2].spec.b;
             end_slot = n2;
         }
-        if (!st.dead_after(i, end_slot)) return false;
+        if (!st.dead_after(i, end_slot) ||
+            !st.pool_fusion_safe(i, {x_slot, w_slot, has_bias ? bias_slot : x_slot}, {end_slot})) return false;
 
         VkBufRef refs[13]{};
         if (!resolve_slot(st.slots[x_slot], refs[0]) ||
@@ -3834,7 +3840,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         }
         rcr = ra;
         if (has_bias && !resolve_slot(st.slots[bias_slot], rcr)) return false;
-        if (!st.pool_fusion_safe({a_slot, b_slot, has_bias ? bias_slot : a_slot}, {cur_out})) return false;
+        if (!st.pool_fusion_safe(i, {a_slot, b_slot, has_bias ? bias_slot : a_slot}, {cur_out})) return false;
 
         st.elided_slots[i] = 1;
         if (has_bias && bias_op != cur_out) st.elided_slots[bias_op] = 1;
@@ -5459,8 +5465,8 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         const auto &s2 = st.slots[n2].spec;
         if (!vk_is_flat(s1, HE_MUL, s0.count) || st.slots[n1].dtype != HE_DTYPE_F32) return false;
         uint64_t tgt_slot = 0;
-        if (s1.a == i) tgt_slot = s1.b;
-        else if (s1.b == i) tgt_slot = s1.a;
+        if (s1.a == i && s1.b != i) tgt_slot = s1.b;
+        else if (s1.b == i && s1.a != i) tgt_slot = s1.a;
         else return false;
         const uint64_t x_slot = s0.a;
         const uint64_t rows = s0.count / s0.cols;
@@ -5472,7 +5478,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         const bool keep_lp = !st.dead_after(i, n2);
         std::vector<uint64_t> writes = {n2};
         if (keep_lp) writes.push_back(i);
-        if (!st.pool_fusion_safe({x_slot, tgt_slot}, writes)) return false;
+        if (!st.pool_fusion_safe(i, {x_slot, tgt_slot}, writes)) return false;
 
         VkBufRef refs[13]{};
         if (!resolve_slot(st.slots[x_slot], refs[0]) ||
@@ -5515,7 +5521,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         const bool keep_mid = !st.dead_after(i, n1);
         std::vector<uint64_t> writes = {n1};
         if (keep_mid) writes.push_back(i);
-        if (!st.pool_fusion_safe({x_slot, b_slot}, writes)) return false;
+        if (!st.pool_fusion_safe(i, {x_slot, b_slot}, writes)) return false;
 
         VkBufRef refs[13]{};
         if (!resolve_slot(st.slots[x_slot], refs[0]) ||
@@ -5572,7 +5578,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         if (st.slots[y_slot].dtype != HE_DTYPE_F32 || st.slots[tgt_slot].dtype != HE_DTYPE_F32 ||
             st.slots[seed_slot].dtype != HE_DTYPE_F32 || st.slots[inv_slot].dtype != HE_DTYPE_F32 ||
             st.slots[idx[2]].dtype != HE_DTYPE_F32 || st.slots[idx[6]].dtype != HE_DTYPE_F32) return false;
-        if (!st.pool_fusion_safe({y_slot, tgt_slot, seed_slot, inv_slot}, {idx[2], idx[6]})) return false;
+        if (!st.pool_fusion_safe(i, {y_slot, tgt_slot, seed_slot, inv_slot}, {idx[2], idx[6]})) return false;
 
         VkBufRef refs[13]{};
         if (!resolve_slot(st.slots[y_slot], refs[0]) ||
@@ -5603,8 +5609,8 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         const auto &s1 = st.slots[n1].spec;
         if (!vk_is_flat(s1, HE_MUL, s0.count)) return false;
         uint64_t dy_slot = 0;
-        if (s1.a == i) dy_slot = s1.b;
-        else if (s1.b == i) dy_slot = s1.a;
+        if (s1.a == i && s1.b != i) dy_slot = s1.b;
+        else if (s1.b == i && s1.a != i) dy_slot = s1.a;
         else return false;
         const uint64_t act_slot = s0.a;
         if (st.slots[act_slot].dtype != HE_DTYPE_F32 || st.slots[dy_slot].dtype != HE_DTYPE_F32 ||
@@ -5613,7 +5619,7 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         const bool keep_mask = !st.dead_after(i, n1);
         std::vector<uint64_t> writes = {n1};
         if (keep_mask) writes.push_back(i);
-        if (!st.pool_fusion_safe({dy_slot, act_slot}, writes)) return false;
+        if (!st.pool_fusion_safe(i, {dy_slot, act_slot}, writes)) return false;
 
         VkBufRef refs[13]{};
         if (!resolve_slot(st.slots[dy_slot], refs[0]) ||
@@ -5664,13 +5670,13 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         } else if (s0_bin && vk_is_right_scalar(s1, s1.op, n) && s1.op >= HE_ADD && s1.op <= HE_DIV && s1.a == i) {
             mode = 5u; b_slot = s0.b; c_slot = s1.b;
         }
-        if (mode == 255u) return false;
+        if (mode == 255u || b_slot == i || c_slot == i) return false;
         if (st.slots[a_slot].dtype != HE_DTYPE_F32 || st.slots[b_slot].dtype != HE_DTYPE_F32 ||
             (mode >= 3u && st.slots[c_slot].dtype != HE_DTYPE_F32) ||
             st.slots[i].dtype != HE_DTYPE_F32 || st.slots[n1].dtype != HE_DTYPE_F32) return false;
         std::vector<uint64_t> reads = {a_slot, b_slot};
         if (mode >= 3u) reads.push_back(c_slot);
-        if (!st.pool_fusion_safe(reads, {n1})) return false;
+        if (!st.pool_fusion_safe(i, reads, {n1})) return false;
 
         VkBufRef refs[13]{};
         if (!resolve_slot(st.slots[a_slot], refs[0]) ||
