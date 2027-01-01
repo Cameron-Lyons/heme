@@ -335,4 +335,25 @@ __device__ HEME_FORCEINLINE T combine_block(T value, T *scratch) {
                             [](T a, T b) { return combine_pair<T, maximum>(a, b); });
 }
 
+// The bits of an integer output of type `dst_dt`. A float of 2^63 or more fits only in U64.
+__device__ HEME_FORCEINLINE int64_t load_as_int(const void *src, uint32_t src_dt, uint32_t dst_dt, uint64_t i) {
+    if (dst_dt == HE_DTYPE_U64 && is_float_dtype(src_dt)) {
+        const float v = load_scalar_as_f32(src, src_dt, i);
+        if (v >= 0x1p63f) return static_cast<int64_t>(static_cast<uint64_t>(v));
+    }
+    return load_scalar_as_i64(src, src_dt, i);
+}
+
+// The F64 kernels read and write `double`, or any types if `Typed`.
+template <bool Typed>
+__device__ HEME_FORCEINLINE double load_f64(const void *p, uint32_t dt, uint64_t i) {
+    return Typed ? load_scalar_as_f64(p, dt, i) : static_cast<const double *>(p)[i];
+}
+
+template <bool Typed>
+__device__ HEME_FORCEINLINE void store_f64(void *p, uint32_t dt, uint64_t i, double v) {
+    if (Typed) store_f64_as_scalar(p, dt, i, v);
+    else static_cast<double *>(p)[i] = v;
+}
+
 } // namespace heme

@@ -1001,6 +1001,15 @@ struct Cuda {
 
         // Native typed structural / indexing / scatter / gather / TopK kernels
         // (zero float32 truncation on I64/I32 indices or F64/I64/I32/F16/BF16/FP8 values!).
+        if (s.op == HE_UNFOLD || s.op == HE_FOLD) {
+            const uint32_t a_dt = slots[a_slot].dtype;
+            if (a_dt == HE_DTYPE_F64 || dst.dtype == HE_DTYPE_F64 || !is_float_dtype(a_dt) || !is_float_dtype(dst.dtype)) {
+                const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+                window_typed_kernel<<<blocks, block_size, 0, st>>>(
+                    s, a_dt, dst.dtype, slots[a_slot].raw(), dst.raw());
+                return status(cudaGetLastError());
+            }
+        }
         if (s.op == HE_SELECT) {
             const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
             select_typed_kernel<<<blocks, block_size, 0, st>>>(
@@ -1090,37 +1099,48 @@ struct Cuda {
             return status(cudaGetLastError());
         }
 
-        // Native IEEE-754 F64 compute path (zero f32 truncation).
-        if (has_a && slots[a_slot].dtype == HE_DTYPE_F64 &&
-            (!has_b || slots[b_slot].dtype == HE_DTYPE_F64) &&
-            (dst.dtype == HE_DTYPE_F64 || is_reduce_op(s.op))) {
+        // F64 compute path: any value is F64, or integers are reduced to a float type.
+        const uint32_t a_dt = has_a ? slots[a_slot].dtype : dst.dtype;
+        const uint32_t b_dt = has_b ? slots[b_slot].dtype : a_dt;
+        const bool is_cmp = s.op >= HE_EQ && s.op <= HE_GE;
+        const bool dst_is_value = !is_cmp && s.op != HE_ARGMAX && s.op != HE_ARGMIN;
+        const bool ints_to_float = is_reduce_op(s.op) && dst_is_value && is_float_dtype(dst.dtype) &&
+                                   !is_float_dtype(a_dt);
+        if (has_a && (a_dt == HE_DTYPE_F64 || b_dt == HE_DTYPE_F64 || ints_to_float ||
+                      (dst_is_value && dst.dtype == HE_DTYPE_F64))) {
+            const void *pa = slots[a_slot].raw(), *pb = has_b ? slots[b_slot].raw() : nullptr;
+            const bool all_f64 = a_dt == HE_DTYPE_F64 && b_dt == HE_DTYPE_F64 && dst.dtype == HE_DTYPE_F64;
             if (is_reduce_op(s.op)) {
-                reduce_f64_kernel<<<grid_size(s.count), row_threads(s.count, s.cols), 0, st>>>(
-                    s, dst.dtype, static_cast<const double *>(slots[a_slot].raw()), dst.raw());
-                return status(cudaGetLastError());
-            }
-            if (dst.dtype == HE_DTYPE_F64 &&
-                (is_unary_op(s.op) || is_binary_op(s.op) || s.op == HE_GATHER)) {
-                const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
-                if (is_ext_unary_op(s.op) || s.op == HE_POW) {
-                    map_f64_ext_kernel<<<blocks, block_size, 0, st>>>(
-                        s, static_cast<const double *>(slots[a_slot].raw()),
-                        has_b ? static_cast<const double *>(slots[b_slot].raw()) : nullptr,
-                        static_cast<double *>(dst.raw()));
+                const unsigned threads = row_threads(s.count, s.cols);
+                if (a_dt == HE_DTYPE_F64) {
+                    reduce_f64_kernel<false><<<grid_size(s.count), threads, 0, st>>>(s, a_dt, dst.dtype, pa, dst.raw());
                 } else {
-                    map_f64_basic_kernel<<<blocks, block_size, 0, st>>>(
-                        s, static_cast<const double *>(slots[a_slot].raw()),
-                        has_b ? static_cast<const double *>(slots[b_slot].raw()) : nullptr,
-                        static_cast<double *>(dst.raw()));
+                    reduce_f64_kernel<true><<<grid_size(s.count), threads, 0, st>>>(s, a_dt, dst.dtype, pa, dst.raw());
                 }
                 return status(cudaGetLastError());
+            }
+            if (s.op == HE_LOG_SOFTMAX) {
+                const uint64_t rows = s.count / s.cols;
+                log_softmax_f64_kernel<<<grid_size(rows), row_threads(rows, s.cols), 0, st>>>(
+                    s, a_dt, dst.dtype, pa, dst.raw());
+                return status(cudaGetLastError());
+            }
+            if (is_unary_op(s.op) || is_binary_op(s.op) || s.op == HE_GATHER) {
+                const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
+                const auto launch = [&](auto *kernel) {
+                    kernel<<<blocks, block_size, 0, st>>>(s, a_dt, b_dt, dst.dtype, pa, pb, dst.raw());
+                    return status(cudaGetLastError());
+                };
+                if (is_ext_unary_op(s.op) || s.op == HE_POW) {
+                    return launch(all_f64 ? map_f64_ext_kernel<false> : map_f64_ext_kernel<true>);
+                }
+                return launch(all_f64 ? map_f64_basic_kernel<false> : map_f64_basic_kernel<true>);
             }
         }
 
         // Native exact integer compute path for I64/I32/I16/I8/U64/U32/U16/U8/BOOL (zero f32 truncation!).
         const bool int_inputs =
-            has_a && (is_int_dtype(slots[a_slot].dtype) || slots[a_slot].dtype == HE_DTYPE_BOOL) &&
-            (!has_b || is_int_dtype(slots[b_slot].dtype) || slots[b_slot].dtype == HE_DTYPE_BOOL);
+            has_a && !is_float_dtype(a_dt) && !is_float_dtype(b_dt);
         if (int_inputs) {
             if (is_reduce_op(s.op)) {
                 const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
@@ -1128,18 +1148,13 @@ struct Cuda {
                     s, slots[a_slot].dtype, dst.dtype, slots[a_slot].raw(), dst.raw());
                 return status(cudaGetLastError());
             }
-            const bool exact_int_op =
-                s.op == HE_GATHER || s.op == HE_COPY || s.op == HE_NEG || s.op == HE_SQUARE ||
-                s.op == HE_RELU || s.op == HE_POSITIVE || s.op == HE_ABS || s.op == HE_SIGN ||
-                s.op == HE_FLOOR || s.op == HE_CEIL || s.op == HE_ROUND || is_binary_op(s.op);
-            if (exact_int_op && (is_int_dtype(dst.dtype) || dst.dtype == HE_DTYPE_BOOL)) {
-                const bool use_u =
-                    is_unsigned_int_dtype(slots[a_slot].dtype) &&
-                    (!has_b || is_unsigned_int_dtype(slots[b_slot].dtype) || slots[b_slot].dtype == HE_DTYPE_BOOL);
+            const bool exact_int_op = is_int_unary_op(s.op) || is_binary_op(s.op);
+            if (exact_int_op && (is_cmp || is_int_dtype(dst.dtype) || dst.dtype == HE_DTYPE_BOOL)) {
+                const bool use_u = !is_signed_int_dtype(a_dt) && !is_signed_int_dtype(b_dt) &&
+                                   (is_cmp || !is_signed_int_dtype(dst.dtype));
                 const unsigned blocks = grid_size((s.count + block_size - 1) / block_size);
                 map_int_kernel<<<blocks, block_size, 0, st>>>(
-                    s, slots[a_slot].dtype, has_b ? slots[b_slot].dtype : static_cast<uint32_t>(HE_DTYPE_I64),
-                    dst.dtype, use_u, slots[a_slot].raw(), has_b ? slots[b_slot].raw() : nullptr, dst.raw());
+                    s, a_dt, b_dt, dst.dtype, use_u, slots[a_slot].raw(), has_b ? slots[b_slot].raw() : nullptr, dst.raw());
                 return status(cudaGetLastError());
             }
         }

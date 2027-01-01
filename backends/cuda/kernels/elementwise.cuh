@@ -803,10 +803,11 @@ __device__ HEME_FORCEINLINE double apply_f64_basic_binary(uint64_t op, double x,
     }
 }
 
-__global__ void map_f64_basic_kernel(HemeSpec spec,
-                                     const double * __restrict__ a,
-                                     const double * __restrict__ b,
-                                     double * __restrict__ out) {
+template <bool Typed>
+__global__ void map_f64_basic_kernel(HemeSpec spec, uint32_t a_dt, uint32_t b_dt, uint32_t dst_dt,
+                                     const void * __restrict__ a,
+                                     const void * __restrict__ b,
+                                     void * __restrict__ out) {
     const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     const bool bin = is_binary_op(spec.op);
@@ -814,10 +815,11 @@ __global__ void map_f64_basic_kernel(HemeSpec spec,
         if (bin) {
             uint64_t la = 0, lb = 0;
             offsets(spec, i, la, lb);
-            out[i] = apply_f64_basic_binary(spec.op, a[la], b[lb]);
+            store_f64<Typed>(out, dst_dt, i, apply_f64_basic_binary(
+                spec.op, load_f64<Typed>(a, a_dt, la), load_f64<Typed>(b, b_dt, lb)));
         } else {
             const uint64_t la = spec.rank == 0 ? i : offset(spec, i, spec.left);
-            out[i] = apply_f64_basic_unary(spec.op, a[la]);
+            store_f64<Typed>(out, dst_dt, i, apply_f64_basic_unary(spec.op, load_f64<Typed>(a, a_dt, la)));
         }
     }
 }
@@ -860,29 +862,32 @@ __device__ HEME_FORCEINLINE double pow_f64_inline(double x, double y) {
     if (x != x || y != y) return static_cast<double>(NAN);
     if (y == 1.0) return x;
     if (y == 2.0) return x * x;
-    if (y == 0.5 && x >= 0.0) return sqrt(x);
+    if (y == 0.5 && x > 0.0) return sqrt(x);
     if (x > 0.0) return exp(y * log(x));
-    if (x == 0.0) return y > 0.0 ? 0.0 : static_cast<double>(INFINITY);
-    const double iy = trunc(y);
-    if (iy != y) return static_cast<double>(NAN);
-    const double mag = exp(y * log(-x));
-    const int64_t k = static_cast<int64_t>(iy);
-    return (k & 1LL) ? -mag : mag;
+    const bool whole = trunc(y) == y;
+    if (!whole && x != 0.0 && isfinite(x)) return static_cast<double>(NAN);
+    // Every double from 2^53 up is even, and would not fit in an int64_t.
+    const bool odd = whole && fabs(y) < 9007199254740992.0 && (static_cast<int64_t>(y) & 1LL);
+    double mag = 1.0;
+    if (x == 0.0) mag = y > 0.0 ? 0.0 : static_cast<double>(INFINITY);
+    else if (x != -1.0) mag = exp(y * log(-x));
+    return odd ? copysign(mag, x) : mag;
 }
 
-__global__ void map_f64_ext_kernel(HemeSpec spec,
-                                   const double * __restrict__ a,
-                                   const double * __restrict__ b,
-                                   double * __restrict__ out) {
+template <bool Typed>
+__global__ void map_f64_ext_kernel(HemeSpec spec, uint32_t a_dt, uint32_t b_dt, uint32_t dst_dt,
+                                   const void * __restrict__ a,
+                                   const void * __restrict__ b,
+                                   void * __restrict__ out) {
     const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     for (uint64_t i = tid; i < spec.count; i += stride) {
         if (spec.op == HE_POW) {
             uint64_t la = 0, lb = 0;
             offsets(spec, i, la, lb);
-            out[i] = pow_f64_inline(a[la], b[lb]);
+            store_f64<Typed>(out, dst_dt, i, pow_f64_inline(load_f64<Typed>(a, a_dt, la), load_f64<Typed>(b, b_dt, lb)));
         } else {
-            const double x = a[spec.rank == 0 ? i : offset(spec, i, spec.left)];
+            const double x = load_f64<Typed>(a, a_dt, spec.rank == 0 ? i : offset(spec, i, spec.left));
             double r = static_cast<double>(NAN);
             switch (spec.op) {
             case HE_ABS: r = fabs(x); break;
@@ -907,7 +912,7 @@ __global__ void map_f64_ext_kernel(HemeSpec spec,
             }
             default: break;
             }
-            out[i] = r;
+            store_f64<Typed>(out, dst_dt, i, r);
         }
     }
 }
@@ -998,6 +1003,15 @@ __device__ HEME_FORCEINLINE uint64_t apply_u64_exact_binary(uint64_t op, uint64_
         return acc;
     }
     default: return 0ULL;
+    }
+}
+
+// Unfold and fold on F64 and integers.
+__global__ void window_typed_kernel(HemeSpec spec, uint32_t a_dt, uint32_t dst_dt,
+                                    const void * __restrict__ a, void * __restrict__ out) {
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < spec.count; i += stride) {
+        window_value_typed(spec, i, a, a_dt, out, dst_dt);
     }
 }
 

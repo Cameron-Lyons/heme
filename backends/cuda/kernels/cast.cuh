@@ -200,14 +200,14 @@ __global__ void cast_exact_64_kernel(uint32_t src_dtype, uint32_t dst_dtype, uin
         }
         return;
     }
-    if (is_unsigned_int_dtype(src_dtype) && (is_unsigned_int_dtype(dst_dtype) || dst_dtype == HE_DTYPE_BOOL)) {
+    if (is_unsigned_int_dtype(src_dtype)) {
         for (uint64_t i = tid; i < count; i += stride) {
             store_u64_as_scalar(dst, dst_dtype, i, load_scalar_as_u64(src, src_dtype, i));
         }
         return;
     }
     for (uint64_t i = tid; i < count; i += stride) {
-        store_i64_as_scalar(dst, dst_dtype, i, load_scalar_as_i64(src, src_dtype, i));
+        store_i64_as_scalar(dst, dst_dtype, i, load_as_int(src, src_dtype, dst_dtype, i));
     }
 }
 

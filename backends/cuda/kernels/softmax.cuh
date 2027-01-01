@@ -61,6 +61,27 @@ __global__ void log_softmax_reg_kernel(HemeSpec spec, const float * __restrict__
     }
 }
 
+// Log-softmax with an F64 input or output.
+__global__ void log_softmax_f64_kernel(HemeSpec spec, uint32_t src_dt, uint32_t dst_dt,
+                                       const void * __restrict__ x, void * __restrict__ out) {
+    __shared__ double scratch[scratch_size];
+    const uint64_t cols = spec.cols, inner = spec.inner, rows = spec.count / cols;
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const uint64_t start = row_start(spec, row);
+        double peak = -static_cast<double>(CUDART_INF_F), sum = 0.0;
+        for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+            peak = fmax(peak, load_scalar_as_f64(x, src_dt, start + j * inner));
+        peak = combine_block<double, true>(peak, scratch);
+        for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x)
+            sum += exp(load_scalar_as_f64(x, src_dt, start + j * inner) - peak);
+        const double shift = peak + log(combine_block<double, false>(sum, scratch));
+        for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
+            const uint64_t k = start + j * inner;
+            store_f64_as_scalar(out, dst_dt, k, load_scalar_as_f64(x, src_dt, k) - shift);
+        }
+    }
+}
+
 // Vectorized float4 log-softmax / softmax / scale+mask+softmax shared by warp and block kernels.
 // HasScaleMask=false compiles out scale/mask branches for lean register usage on plain softmax.
 template <unsigned Quads, bool IsWarp, unsigned Width, bool HasScaleMask>
@@ -216,6 +237,33 @@ __global__ void softmax_vec4_block_kernel(uint64_t rows, uint64_t quads,
         scaled_out, masked_out, log_out, exp_out, scratch);
 }
 
+// One step of an online softmax: `sum` is the sum of exp(v - peak) over the values so far, and
+// `peak` is their maximum. A NaN makes `sum` NaN, also when it comes first.
+__device__ HEME_FORCEINLINE void online_add(float v, float &peak, float &sum) {
+    if (v > peak) {
+        if (peak != -CUDART_INF_F) sum *= fast_expf(peak - v);
+        peak = v;
+    }
+    if (peak != -CUDART_INF_F || isnan(v)) sum += fast_expf(v - peak);
+}
+
+__device__ HEME_FORCEINLINE void online_add(const float4 &v, float &peak, float &sum) {
+    const float vm = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+    if (vm > peak) {
+        if (peak != -CUDART_INF_F) sum *= fast_expf(peak - vm);
+        peak = vm;
+    }
+    if (peak != -CUDART_INF_F || isnan(v.x + v.y + v.z + v.w)) {
+        sum += (fast_expf(v.x - peak) + fast_expf(v.y - peak)) +
+               (fast_expf(v.z - peak) + fast_expf(v.w - peak));
+    }
+}
+
+// A thread's `sum`, relative to the peak of the whole row.
+__device__ HEME_FORCEINLINE float online_rescale(float sum, float peak, float row_peak) {
+    return peak == -CUDART_INF_F ? sum : sum * fast_expf(peak - row_peak);
+}
+
 // Wide-row (cols > 2048, e.g. LLM vocab 32K..128K) float4 online 2-pass softmax / log-softmax.
 __global__ void softmax_wide_vec4_kernel(uint64_t rows, uint64_t quads,
                                          const float * __restrict__ x,
@@ -233,21 +281,10 @@ __global__ void softmax_wide_vec4_kernel(uint64_t rows, uint64_t quads,
         float l_loc = 0.0f;
         for (uint64_t q = threadIdx.x; q < quads; q += blockDim.x) {
             const float4 v = ldg4(&px[rbase + q]);
-            const float vm = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-            if (vm > m_loc) {
-                if (m_loc != -CUDART_INF_F) l_loc *= fast_expf(m_loc - vm);
-                m_loc = vm;
-            }
-            if (m_loc != -CUDART_INF_F) {
-                l_loc += (fast_expf(v.x - m_loc) + fast_expf(v.y - m_loc)) +
-                         (fast_expf(v.z - m_loc) + fast_expf(v.w - m_loc));
-            }
+            online_add(v, m_loc, l_loc);
         }
         const float peak = combine_block<float, true>(m_loc, max_scratch);
-        const float l_adj = (m_loc == -CUDART_INF_F || peak == -CUDART_INF_F)
-                                ? 0.0f
-                                : (l_loc * fast_expf(m_loc - peak));
-        const float total = combine_block<float, false>(l_adj, sum_scratch);
+        const float total = combine_block<float, false>(online_rescale(l_loc, m_loc, peak), sum_scratch);
         const float shift = logf(total);
         const float inv_total = 1.0f / total;
         // Pass 2: write log_out and/or exp_out in one HBM read!
@@ -286,32 +323,16 @@ __global__ void softmax_half_kernel(uint64_t rows, uint64_t cols,
             const uint64_t *px = reinterpret_cast<const uint64_t *>(x) + row * quads;
             for (uint64_t q = threadIdx.x; q < quads; q += blockDim.x) {
                 const float4 v = unpack4_f16_bf16<IsBf16>(ldg_u64(&px[q]));
-                const float vm = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-                if (vm > m_loc) {
-                    if (m_loc != -CUDART_INF_F) l_loc *= fast_expf(m_loc - vm);
-                    m_loc = vm;
-                }
-                if (m_loc != -CUDART_INF_F) {
-                    l_loc += (fast_expf(v.x - m_loc) + fast_expf(v.y - m_loc)) +
-                             (fast_expf(v.z - m_loc) + fast_expf(v.w - m_loc));
-                }
+                online_add(v, m_loc, l_loc);
             }
         } else {
             const uint16_t *src = x + row * cols;
             for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
-                const float v = dec1(src[j]);
-                if (v > m_loc) {
-                    if (m_loc != -CUDART_INF_F) l_loc *= fast_expf(m_loc - v);
-                    m_loc = v;
-                }
-                if (m_loc != -CUDART_INF_F) l_loc += fast_expf(v - m_loc);
+                online_add(dec1(src[j]), m_loc, l_loc);
             }
         }
         const float peak = combine_block<float, true>(m_loc, max_scratch);
-        const float l_adj = (m_loc == -CUDART_INF_F || peak == -CUDART_INF_F)
-                                ? 0.0f
-                                : (l_loc * fast_expf(m_loc - peak));
-        const float total = combine_block<float, false>(l_adj, sum_scratch);
+        const float total = combine_block<float, false>(online_rescale(l_loc, m_loc, peak), sum_scratch);
         const float shift = logf(total);
         const float inv_total = 1.0f / total;
         if (vec4) {
@@ -365,32 +386,16 @@ __global__ void cross_entropy_rows_kernel(uint64_t rows, uint64_t cols,
             const float4 *px = reinterpret_cast<const float4 *>(logits) + row * quads;
             for (uint64_t q = threadIdx.x; q < quads; q += blockDim.x) {
                 const float4 v = ldg4(&px[q]);
-                const float vm = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-                if (vm > m_loc) {
-                    if (m_loc != -CUDART_INF_F) l_loc *= fast_expf(m_loc - vm);
-                    m_loc = vm;
-                }
-                if (m_loc != -CUDART_INF_F) {
-                    l_loc += (fast_expf(v.x - m_loc) + fast_expf(v.y - m_loc)) +
-                             (fast_expf(v.z - m_loc) + fast_expf(v.w - m_loc));
-                }
+                online_add(v, m_loc, l_loc);
             }
         } else {
             const float *px = logits + row * cols;
             for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
-                const float v = px[j];
-                if (v > m_loc) {
-                    if (m_loc != -CUDART_INF_F) l_loc *= fast_expf(m_loc - v);
-                    m_loc = v;
-                }
-                if (m_loc != -CUDART_INF_F) l_loc += fast_expf(v - m_loc);
+                online_add(px[j], m_loc, l_loc);
             }
         }
         const float peak = combine_block<float, true>(m_loc, max_scratch);
-        const float l_adj = (m_loc == -CUDART_INF_F || peak == -CUDART_INF_F)
-                                ? 0.0f
-                                : (l_loc * fast_expf(m_loc - peak));
-        const float total = combine_block<float, false>(l_adj, sum_scratch);
+        const float total = combine_block<float, false>(online_rescale(l_loc, m_loc, peak), sum_scratch);
         const float shift = logf(total);
 
         double acc = 0.0;

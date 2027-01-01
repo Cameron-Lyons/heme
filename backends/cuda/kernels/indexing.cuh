@@ -567,10 +567,10 @@ __device__ HEME_FORCEINLINE void copy_typed_elem(void *dst, uint64_t dst_idx, ui
     }
     if (src_dt == HE_DTYPE_F64 || dst_dt == HE_DTYPE_F64) {
         store_f64_as_scalar(dst, dst_dt, dst_idx, load_scalar_as_f64(src, src_dt, src_idx));
-    } else if (is_unsigned_int_dtype(src_dt) && is_unsigned_int_dtype(dst_dt)) {
+    } else if (is_unsigned_int_dtype(src_dt)) {
         store_u64_as_scalar(dst, dst_dt, dst_idx, load_scalar_as_u64(src, src_dt, src_idx));
     } else if (is_int_dtype(src_dt) || is_int_dtype(dst_dt)) {
-        store_i64_as_scalar(dst, dst_dt, dst_idx, load_scalar_as_i64(src, src_dt, src_idx));
+        store_i64_as_scalar(dst, dst_dt, dst_idx, load_as_int(src, src_dt, dst_dt, src_idx));
     } else {
         store_f32_as_scalar(dst, dst_dt, dst_idx, load_scalar_as_f32(src, src_dt, src_idx));
     }
@@ -732,7 +732,8 @@ __global__ void pad_typed_kernel(uint64_t outer, uint64_t src_axis, uint64_t bef
     const uint64_t out_axis = src_axis + before + after;
     const uint64_t count = outer * out_axis * inner;
     const bool small32 = count <= UINT32_MAX;
-    const float fill = bits_to_float(fill_bits);
+    float fill = bits_to_float(fill_bits);
+    if (!is_float_dtype(src_dt) && !is_float_dtype(out_dt)) fill = truncf(fill); // 0.5 is false
     const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t gstride = uint64_t(gridDim.x) * blockDim.x;
     for (uint64_t i = tid; i < count; i += gstride) {

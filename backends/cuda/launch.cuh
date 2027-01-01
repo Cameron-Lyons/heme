@@ -994,7 +994,8 @@ inline int launch_cast(
                src_dtype == HE_DTYPE_I32 || dst_dtype == HE_DTYPE_I32 ||
                src_dtype == HE_DTYPE_U32 || dst_dtype == HE_DTYPE_U32 ||
                src_dtype == HE_DTYPE_I16 || dst_dtype == HE_DTYPE_I16 ||
-               src_dtype == HE_DTYPE_U16 || dst_dtype == HE_DTYPE_U16) {
+               src_dtype == HE_DTYPE_U16 || dst_dtype == HE_DTYPE_U16 ||
+               (is_int_dtype(src_dtype) && is_int_dtype(dst_dtype))) {
         cast_exact_64_kernel<<<blocks, block_size, 0, stream>>>(src_dtype, dst_dtype, count, src, dst);
     } else {
         cast_scalar_kernel<<<blocks, block_size, 0, stream>>>(src_dtype, dst_dtype, count, src, dst);

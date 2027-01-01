@@ -622,8 +622,9 @@ __device__ inline ArgPairF64 combine_arg_f64(ArgPairF64 a, ArgPairF64 b, bool is
 }
 
 // Native F64 reduction supporting SUM, MEAN, PROD, MAX, MIN, ARGMAX, ARGMIN.
-__global__ void reduce_f64_kernel(HemeSpec spec, uint32_t dst_dt,
-                                  const double * __restrict__ x, void * __restrict__ out) {
+template <bool Typed>
+__global__ void reduce_f64_kernel(HemeSpec spec, uint32_t src_dt, uint32_t dst_dt,
+                                  const void * __restrict__ x, void * __restrict__ out) {
     __shared__ double dscratch[scratch_size];
     __shared__ OptDouble mscratch[scratch_size];
     __shared__ ArgPairF64 ascratch[scratch_size];
@@ -632,14 +633,14 @@ __global__ void reduce_f64_kernel(HemeSpec spec, uint32_t dst_dt,
         const uint64_t start = inner == 1 ? (row * cols) : row_start(spec, row);
         if (spec.op == HE_SUM || spec.op == HE_MEAN) {
             double local = 0.0;
-            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) local += x[start + j * inner];
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) local += load_f64<Typed>(x, src_dt, start + j * inner);
             const double sum = combine_block<double, false>(local, dscratch);
             if (!threadIdx.x) {
                 store_f64_as_scalar(out, dst_dt, row, spec.op == HE_SUM ? sum : sum / double(cols));
             }
         } else if (spec.op == HE_REDUCE_PROD) {
             double local = 1.0;
-            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) local *= x[start + j * inner];
+            for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) local *= load_f64<Typed>(x, src_dt, start + j * inner);
             const double prod = combine_block_op(
                 local, 1.0, dscratch, [](double a, double b) { return a * b; });
             if (!threadIdx.x) store_f64_as_scalar(out, dst_dt, row, prod);
@@ -647,7 +648,7 @@ __global__ void reduce_f64_kernel(HemeSpec spec, uint32_t dst_dt,
             const bool is_max = (spec.op == HE_REDUCE_MAX);
             OptDouble local{0.0, 0};
             for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
-                local = combine_minmax_f64(local, OptDouble{x[start + j * inner], 1}, is_max);
+                local = combine_minmax_f64(local, OptDouble{load_f64<Typed>(x, src_dt, start + j * inner), 1}, is_max);
             }
             const OptDouble res = combine_block_op(
                 local, OptDouble{0.0, 0}, mscratch,
@@ -657,7 +658,7 @@ __global__ void reduce_f64_kernel(HemeSpec spec, uint32_t dst_dt,
             const bool is_max = (spec.op == HE_ARGMAX);
             ArgPairF64 local{0.0, 0, 0};
             for (uint64_t j = threadIdx.x; j < cols; j += blockDim.x) {
-                local = combine_arg_f64(local, ArgPairF64{x[start + j * inner], j, 1}, is_max);
+                local = combine_arg_f64(local, ArgPairF64{load_f64<Typed>(x, src_dt, start + j * inner), j, 1}, is_max);
             }
             const ArgPairF64 res = combine_block_op(
                 local, ArgPairF64{0.0, 0, 0}, ascratch,
@@ -724,7 +725,8 @@ __global__ void reduce_half_kernel(HemeSpec spec, uint32_t dst_dt,
 __global__ void reduce_int_kernel(HemeSpec spec, uint32_t src_dt, uint32_t dst_dt,
                                   const void * __restrict__ x, void * __restrict__ out) {
     const uint64_t cols = spec.cols, inner = spec.inner;
-    const bool use_unsigned = is_unsigned_int_dtype(src_dt);
+    const bool use_unsigned = is_unsigned_int_dtype(src_dt) &&
+                              (spec.op == HE_ARGMAX || spec.op == HE_ARGMIN || !is_signed_int_dtype(dst_dt));
     const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
     for (uint64_t row = tid; row < spec.count; row += stride) {

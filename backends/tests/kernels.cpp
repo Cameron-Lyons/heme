@@ -2118,13 +2118,14 @@ void exercise_pillar4_cuda_upgrades() {
 
     // 2. Native F64 & exact I64/U64 arithmetic, reductions, casts, and typed indexing (ZERO f32 truncation!).
     {
+        constexpr uint32_t f64 = HE_DTYPE_F64;
         const double d_a[4] = {1.0e12, 2.0e12, -1.0e12, 0.125};
         const double d_b[4] = {1.0, 2.0, 3.0, 0.25};
         double d_out[4]{};
         HemeSpec sp{};
         sp.op = HE_ADD; sp.count = 4; sp.dtype = HE_DTYPE_F64;
         launch({1, 1, 1}, {8, 1, 1}, [&] {
-            heme::map_f64_basic_kernel(sp, d_a, d_b, d_out);
+            heme::map_f64_basic_kernel<false>(sp, f64, f64, f64, d_a, d_b, d_out);
         });
         assert(d_out[0] == 1000000000001.0 && d_out[3] == 0.375);
 
@@ -2135,9 +2136,9 @@ void exercise_pillar4_cuda_upgrades() {
         tsp.count = 4; tsp.dtype = HE_DTYPE_F64;
         launch({1, 1, 1}, {8, 1, 1}, [&] {
             HemeSpec ls = tsp; // per-lane copy: every lane rewrites op
-            ls.op = HE_SIN; heme::map_f64_ext_kernel(ls, trig_x, nullptr, sin_o);
-            ls.op = HE_COS; heme::map_f64_ext_kernel(ls, trig_x, nullptr, cos_o);
-            ls.op = HE_POW; heme::map_f64_ext_kernel(ls, trig_x, pow_e, pow_o);
+            ls.op = HE_SIN; heme::map_f64_ext_kernel<false>(ls, f64, f64, f64, trig_x, nullptr, sin_o);
+            ls.op = HE_COS; heme::map_f64_ext_kernel<false>(ls, f64, f64, f64, trig_x, nullptr, cos_o);
+            ls.op = HE_POW; heme::map_f64_ext_kernel<false>(ls, f64, f64, f64, trig_x, pow_e, pow_o);
         });
         for (int k = 0; k < 4; ++k) {
             assert(std::fabs(sin_o[k] - std::sin(trig_x[k])) < 1e-13);
@@ -2149,9 +2150,64 @@ void exercise_pillar4_cuda_upgrades() {
         HemeSpec rsp{};
         rsp.op = HE_SUM; rsp.count = 1; rsp.cols = 4; rsp.inner = 1; rsp.dtype = HE_DTYPE_F64;
         launch({1, 1, 1}, {32, 1, 1}, [&] {
-            heme::reduce_f64_kernel(rsp, HE_DTYPE_F64, d_out, &d_sum);
+            heme::reduce_f64_kernel<false>(rsp, f64, f64, d_out, &d_sum);
         });
         assert(std::fabs(d_sum - 2000000000006.375) < 1e-6);
+
+        // Integer operands keep their low bits in F64, and the mean of integers keeps its fraction.
+        const int32_t big[4] = {16777217, -16777219, 3, 4};
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::map_f64_basic_kernel<true>(sp, HE_DTYPE_I32, f64, f64, big, d_b, d_out);
+        });
+        assert(d_out[0] == 16777218.0 && d_out[1] == -16777217.0 && d_out[3] == 4.25);
+        float f_mean = 0.0f;
+        rsp.op = HE_MEAN;
+        launch({1, 1, 1}, {32, 1, 1}, [&] {
+            heme::reduce_f64_kernel<true>(rsp, HE_DTYPE_I32, HE_DTYPE_F32, big, &f_mean);
+        });
+        assert(f_mean == 1.25f);
+        rsp.op = HE_SUM;
+        const double logits[6] = {1.0, 5.0, -2.0, 700.0, 0.5, 900.0}; // two columns of three
+        double ls_out[6]{};
+        HemeSpec lsp{};
+        lsp.op = HE_LOG_SOFTMAX; lsp.count = 6; lsp.cols = 3; lsp.inner = 2;
+        launch({2, 1, 1}, {32, 1, 1}, [&] {
+            heme::log_softmax_f64_kernel(lsp, f64, f64, logits, ls_out);
+        });
+        for (int c = 0; c < 2; ++c) {
+            double sum = 0.0;
+            for (int r = 0; r < 3; ++r) sum += std::exp(ls_out[r * 2 + c]);
+            assert(std::fabs(sum - 1.0) < 1e-14);
+        }
+        assert(std::fabs(ls_out[0] - ls_out[2] - 3.0) < 1e-14);
+
+        // A NaN spoils its whole row, also when it is the first value that a thread reads.
+        for (const unsigned cols : {7u, 8u}) {
+            std::vector<uint16_t> half(2 * cols), half_out(2 * cols);
+            std::vector<float> wide(2 * cols), wide_out(2 * cols), target(2 * cols, 1.0f);
+            float scores[2]{};
+            for (unsigned i = 0; i < 2 * cols; ++i) {
+                wide[i] = i == 1 ? NAN : 0.5f * static_cast<float>(i % 3);
+                half[i] = heme::f32_to_f16_rne(wide[i]);
+            }
+            const auto check = [&](auto value) {
+                for (unsigned i = 0; i < 2 * cols; ++i) assert(std::isnan(value(i)) == (i < cols));
+            };
+            launch({2, 1, 1}, {8, 1, 1}, [&] {
+                heme::softmax_half_kernel<false>(2, cols, half.data(), half_out.data(), nullptr);
+            });
+            check([&](unsigned i) { return heme::f16_to_f32(half_out[i]); });
+            launch({2, 1, 1}, {8, 1, 1}, [&] {
+                heme::cross_entropy_rows_kernel(2, cols, wide.data(), target.data(), wide_out.data(), scores);
+            });
+            check([&](unsigned i) { return wide_out[i]; });
+            assert(std::isnan(scores[0]) && !std::isnan(scores[1]));
+            if (cols % 4 != 0) continue;
+            launch({2, 1, 1}, {8, 1, 1}, [&] {
+                heme::softmax_wide_vec4_kernel(2, cols / 4, wide.data(), wide_out.data(), nullptr);
+            });
+            check([&](unsigned i) { return wide_out[i]; });
+        }
 
         // Exact I64 arithmetic beyond 24-bit f32 mantissa!
         const int64_t ia[4] = {1000000000000LL, -999999999LL, 123456789012LL, 7LL};
@@ -2207,6 +2263,21 @@ void exercise_pillar4_cuda_upgrades() {
             heme::cast_exact_64_kernel(HE_DTYPE_F64, HE_DTYPE_I64, 4, d_from_i64, i64_rt);
         });
         for (int k = 0; k < 4; ++k) assert(i64_rt[k] == ia[k]);
+
+        // U64 values of 2^63 and above are not negative in a float, and survive the way back.
+        const uint64_t huge[4] = {1ULL << 63, 3ULL << 62, ~0ULL << 40, 5ULL};
+        const uint8_t pick[4] = {1, 1, 1, 1};
+        float f_huge[4]{}, f_moved[4]{};
+        uint64_t u_huge[4]{};
+        launch({1, 1, 1}, {8, 1, 1}, [&] {
+            heme::cast_exact_64_kernel(HE_DTYPE_U64, HE_DTYPE_F32, 4, huge, f_huge);
+            heme::cast_exact_64_kernel(HE_DTYPE_F32, HE_DTYPE_U64, 4, f_huge, u_huge);
+            heme::select_typed_kernel(4, HE_DTYPE_BOOL, HE_DTYPE_U64, HE_DTYPE_F32, HE_DTYPE_F32,
+                                      pick, huge, f_huge, f_moved);
+        });
+        for (int k = 0; k < 4; ++k) {
+            assert(f_huge[k] == static_cast<float>(huge[k]) && f_moved[k] == f_huge[k] && u_huge[k] == huge[k]);
+        }
 
         double f64_loss = 2.75;
         int f64_bad = 0;

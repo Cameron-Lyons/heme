@@ -812,6 +812,7 @@ public:
         if (!handle) return false;
         const uint32_t eff_mode = resolve_mode();
         const uint32_t eff_bdt = epi_uses_bias_ptr(epi) ? bias_dtype : static_cast<uint32_t>(HE_DTYPE_F32);
+        if (eff_bdt != HE_DTYPE_F32 && cuda_dtype_for(eff_bdt) == CUDA_R_32F) return false; // no cuBLASLt type
         uint32_t in_a = a_dtype, in_b = b_dtype;
         if (a_dtype == HE_DTYPE_F32 && b_dtype == HE_DTYPE_F32) {
             if (eff_mode == HE_MATH_FP16) { in_a = in_b = HE_DTYPE_F16; }
