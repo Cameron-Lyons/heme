@@ -23,7 +23,8 @@ inventory and prerequisites.
   docs links; and ensures every GitHub Action is pinned to a full 40-character SHA.
 - **`make check-lint`** (`scripts/check_lint.py`): runs `blood lint --json` with
   `"lexicon": true` (`blood-lint.json`) and requires **zero** errors, warnings, and
-  advice findings.
+  advice findings, apart from the exceptions listed in
+  [`check_lint.py`](../reference/scripts.md#check-lint).
 
 ### 2. Pure-Blood unit tests & randomized property tests
 

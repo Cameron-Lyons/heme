@@ -35,7 +35,7 @@ published API reference.
 
 ## Local development
 
-Install Blood `0.0.28` and Node.js 20+, then run from the repository root:
+Install Blood `0.0.30` and Node.js 20+, then run from the repository root:
 
 ```sh
 cd docs

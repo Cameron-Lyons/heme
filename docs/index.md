@@ -45,11 +45,11 @@ features:
 ---
 
 > [!WARNING]
-> Heme is pre-1.0 (`v0.2.0`) and pinned to **Blood 0.0.28**. APIs may change before `1.0.0`, and hardware verification varies across backends. Read [Limits](project/limits.md) and the [Roadmap](project/roadmap.md) before depending on it in production.
+> Heme is pre-1.0 (`v0.2.0`) and pinned to **Blood 0.0.30**. APIs may change before `1.0.0`, and hardware verification varies across backends. Read [Limits](project/limits.md) and the [Roadmap](project/roadmap.md) before depending on it in production.
 
 ## Try it in 5 minutes
 
-Install **Blood 0.0.28** and Clang 16 or later. The CPU package needs no Python, GPU, or external BLAS library.
+Install **Blood 0.0.30** and Clang 16 or later. On ARM64 Linux and macOS, use Clang 18 or Apple Clang 17 or later. The CPU package needs no Python, GPU, or external BLAS library.
 
 ```sh
 git clone https://github.com/Cameron-Lyons/heme.git

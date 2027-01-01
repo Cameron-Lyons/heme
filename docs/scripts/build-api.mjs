@@ -97,7 +97,7 @@ function runBloodMap(files) {
     })
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      console.error('Error: `blood` compiler not found on PATH. Install Blood 0.0.28 before building API docs.')
+      console.error('Error: `blood` compiler not found on PATH. Install Blood 0.0.30 before building API docs.')
       process.exit(1)
     }
     console.error('Error: `blood map --docs` failed:', err?.stderr || err?.message || err)

@@ -13,7 +13,7 @@ Link your pull request to the issue it resolves (`Closes #<number>`).
 ## Local setup
 
 You need the Blood toolchain version pinned in `workspace.blood` (currently
-**0.0.28**), a C11/C++20 compiler (`clang`/`gcc` and `clang++`/`g++`), and
+**0.0.30**), a C11/C++20 compiler (`clang`/`gcc` and `clang++`/`g++`), and
 Python 3 (stdlib only). Optional GPU backends require CUDA 13 (`nvcc`),
 Apple Xcode (Metal), ROCm (`hipcc`), or Vulkan + `glslc`.
 

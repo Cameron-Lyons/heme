@@ -134,7 +134,7 @@ export default withMermaid(defineConfig({
       text: 'Edit this page on GitHub',
     },
     footer: {
-      message: 'Released under the MIT License. Built for Blood 0.0.28.',
+      message: 'Released under the MIT License. Built for Blood 0.0.30.',
       copyright: 'Heme — pure-Blood tensor & neural network library.',
     },
   },

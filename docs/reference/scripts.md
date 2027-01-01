@@ -100,7 +100,10 @@ make check-lint BLOOD_FLAGS=--frozen
 
 Reads `blood lint --json` on standard input together with the linter's exit
 status and enforces zero errors, zero warnings, and zero advice findings under
-`blood-lint.json` (`"lexicon": true`).
+`blood-lint.json` (`"lexicon": true`). That file turns off six API-style rules
+added in Blood 0.0.29. The script also accepts private functions with several
+`bool` parameters and public names ending in `_opt`, which older releases did not
+report.
 
 ## `check_oracle.py` {#check-oracle}
 
