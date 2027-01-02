@@ -10,7 +10,8 @@
 // - Only 8 register accumulators/thread -> avoids SIMD16 spilling on Intel/AMD GPUs!
 // - Odd shared-memory row strides (65/129/257) -> ZERO shared-memory bank conflicts!
 // - Batched R-row subgroup-size-agnostic online softmax (0 barriers at SIMD>=32, 2 total at SIMD16!)
-// - Causal, sliding-window, and arbitrary -inf mask tile skipping
+// - Causal, sliding-window, and arbitrary -inf mask tile skipping. A first dispatch checks Q, K and V, because a hidden
+//   tile adds 0 only if its scores and values are finite: 0 * NaN and inf - inf are NaN.
 // - Fits <= 27.4 KB shared memory (portable across every Vulkan 1.1+ GPU).
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
@@ -20,7 +21,7 @@ layout(std430, set = 0, binding = 2) readonly buffer BufV { uint buf_v[]; };
 layout(std430, set = 0, binding = 3) readonly buffer BufMask { uint buf_mask[]; };
 layout(std430, set = 0, binding = 4) readonly buffer BufScale { float buf_scale[]; };
 layout(std430, set = 0, binding = 5) buffer BufO { uint buf_o[]; };
-layout(std430, set = 0, binding = 6) readonly buffer BufPad6 { uint buf_pad6[]; };
+layout(std430, set = 0, binding = 6) buffer BufCheck { uint buf_check[]; };
 layout(std430, set = 0, binding = 7) readonly buffer BufPad7 { uint buf_pad7[]; };
 layout(std430, set = 0, binding = 8) readonly buffer BufPad8 { uint buf_pad8[]; };
 layout(std430, set = 0, binding = 9) readonly buffer BufPad9 { uint buf_pad9[]; };
@@ -181,8 +182,57 @@ void row32_sum_batch(uint R, float v0, float v1, float v2, float v3,
     barrier();
 }
 
+// True if pred holds for any invocation of the workgroup. Also a barrier.
+bool group_any(bool pred, uint tx, uint ty) {
+    if (HEME_SG_SIZE >= 32u) {
+        bool sg_any = subgroupAny(pred);
+        if (tx == 0u) sTileActive[ty] = sg_any ? 1u : 0u;
+    } else {
+        float rs0, rs1, rs2, rs3;
+        row32_sum_batch(1u, pred ? 1.0 : 0.0, 0.0, 0.0, 0.0, tx, ty, rs0, rs1, rs2, rs3);
+        if (tx == 0u) sTileActive[ty] = (rs0 > 0.0) ? 1u : 0u;
+    }
+    barrier();
+    uint any_row = sTileActive[0] | sTileActive[1] | sTileActive[2] | sTileActive[3] |
+                   sTileActive[4] | sTileActive[5] | sTileActive[6] | sTileActive[7];
+    barrier();
+    return any_row != 0u;
+}
+
+// Whether the bits of |v| are above those of `limit`, as those of inf and NaN are.
+bool too_large(float v, uint limit) { return (floatBitsToUint(v) & 0x7fffffffu) > limit; }
+
+// Each of 64 workgroups sets its word to 1 if its share of Q, K and V holds a number that is not finite, or so large
+// that a score could overflow.
+void check_operands(VkOpSpec sp, uint tid) {
+    uint limit = floatBitsToUint(1e18 / max(1.0, abs(buf_scale[sp.dims[4].x >> 2u])));
+    uint q_count = sp.left[0].x * sp.left[1].x * sp.left[3].x * sp.left[5].x;
+    uint kv_count = sp.left[0].x * sp.left[2].x * sp.left[4].x * sp.left[5].x;
+    uint first = gl_WorkGroupID.x * 256u + tid, step = gl_NumWorkGroups.x * 256u;
+    bool bad = false;
+    if (sp.a_dtype == DTYPE_F32) {
+        uint oq = sp.dims[0].x >> 2u, ok = sp.dims[1].x >> 2u, ov = sp.dims[2].x >> 2u;
+        for (uint i = first; i < q_count; i += step) bad = bad || too_large(uintBitsToFloat(buf_q[oq + i]), limit);
+        for (uint i = first; i < kv_count; i += step) {
+            bad = bad || too_large(uintBitsToFloat(buf_k[ok + i]), limit) || too_large(uintBitsToFloat(buf_v[ov + i]), limit);
+        }
+    } else {
+        for (uint i = first; i < q_count; i += step) bad = bad || too_large(load_q_val(sp.dims[0].x, sp.a_dtype, i), limit);
+        for (uint i = first; i < kv_count; i += step) {
+            bad = bad || too_large(load_k_val(sp.dims[1].x, sp.a_dtype, i), limit) ||
+                  too_large(load_v_val(sp.dims[2].x, sp.a_dtype, i), limit);
+        }
+    }
+    bad = group_any(bad, tid & 31u, tid >> 5u);
+    if (tid == 0u) buf_check[gl_WorkGroupID.x] = bad ? 1u : 0u;
+}
+
 void main() {
     VkOpSpec sp = specs[pc.spec_idx];
+    if ((sp.aux & 4u) != 0u) {
+        check_operands(sp, HEME_SG_TID);
+        return;
+    }
     uint B = sp.left[0].x;
     uint Hq = sp.left[1].x;
     uint Hkv = sp.left[2].x;
@@ -234,6 +284,9 @@ void main() {
     uint p_base_sm = kv_base_sm + 32u * kv_stride;
     uint d_chunks = (mode == 2u) ? 2u : 1u;
     uint d_iters = (Dh + 31u) >> 5u; // <=2 (mode 0), <=4 (mode 1), <=8 (mode 2)
+
+    bool may_skip = (sp.aux & 16u) != 0u;
+    if (may_skip) may_skip = !group_any(tid < 64u && buf_check[tid & 63u] != 0u, tx, ty);
 
     for (uint b = gl_WorkGroupID.z; b < B; b += gl_NumWorkGroups.z) {
         for (uint h = gl_WorkGroupID.y; h < Hq; h += gl_NumWorkGroups.y) {
@@ -290,7 +343,7 @@ void main() {
 
                     uint k_col = k0 + tx;
 
-                    // Pre-load mask values & skip completely -inf masked K tiles!
+                    // Pre-load mask values & skip completely -inf masked K tiles.
                     float mv_reg[4];
                     if (has_mask) {
                         bool any_w = false;
@@ -305,21 +358,7 @@ void main() {
                             }
                             mv_reg[r] = mv;
                         }
-                        bool sg_any = subgroupAny(any_w);
-                        if (HEME_SG_SIZE >= 32u) {
-                            if (tx == 0u) sTileActive[ty] = sg_any ? 1u : 0u;
-                            barrier();
-                        } else {
-                            float rs0, rs1, rs2, rs3;
-                            row32_sum_batch(1u, any_w ? 1.0 : 0.0, 0.0, 0.0, 0.0, tx, ty,
-                                            rs0, rs1, rs2, rs3);
-                            if (tx == 0u) sTileActive[ty] = (rs0 > 0.0) ? 1u : 0u;
-                            barrier();
-                        }
-                        uint tot_act = sTileActive[0] | sTileActive[1] | sTileActive[2] | sTileActive[3] |
-                                       sTileActive[4] | sTileActive[5] | sTileActive[6] | sTileActive[7];
-                        barrier();
-                        if (tot_act == 0u) continue;
+                        if (may_skip && !group_any(any_w, tx, ty)) continue;
                     }
 
                     // 2) Compute Q @ K^T scores s_reg[0..R-1].

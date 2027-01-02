@@ -4,6 +4,7 @@
 // HE_CUSTOM + register_custom_op, and both local and multi-threaded multi-rank collectives.
 #include "test_v4_helpers.hpp"
 #include "../common/dlpack.h"
+#include "../common/math.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1032,7 +1033,7 @@ void test_fused_norms_and_attention(const HemeApi *api) {
         return put(s);
     };
     // Runs the graph and, one by one, its ops. `sources` replace leaves of their size in a training step.
-    const auto check = [&](uint64_t loss, const std::vector<uint64_t> &sources, int steps = 1) {
+    const auto check = [&](uint64_t loss, const std::vector<uint64_t> &sources, int steps = 1, float tol = 1e-4f) {
         const uint64_t n = ops.size();
         std::vector<void *> bufs(n);
         void *ctx = nullptr;
@@ -1066,24 +1067,31 @@ void test_fused_norms_and_attention(const HemeApi *api) {
             assert(api->forward(ctx, n) == HE_OK && api->read(ctx, n - 1, got.data(), got.size()) == HE_OK);
             for (uint64_t k = 0; k < w.size(); ++k) {
                 if (std::isnan(w[k])) assert(std::isnan(got[k]));
-                else close(got[k], w[k]);
+                else close(got[k], w[k], tol);
             }
         } else {
             for (uint64_t u = 0; u < sources.size(); ++u) { // the targets are new leaves
-                HemeSpec s{}; s.op = HE_LEAF; s.count = ops[sources[u]].count;
-                got.assign(s.count, 0.0f);
-                assert(api->append(ctx, &s, got.data(), s.count) == HE_OK);
+                HemeSpec s{}; s.op = HE_LEAF; s.count = ops[sources[u]].count; s.dtype = ops[sources[u]].dtype;
+                const std::vector<uint8_t> zeros(s.count * sizeof(float));
+                uint64_t bytes = 0;
+                assert(heme::dtype_byte_size(static_cast<uint32_t>(s.dtype), s.count, bytes));
+                assert(api->append_typed(ctx, &s, zeros.data(), bytes) == HE_OK);
                 assert(api->update(ctx, n + u, sources[u]) == HE_OK);
             }
             std::vector<std::vector<float>> wants;
-            for (const uint64_t source : sources) wants.push_back(want(source));
+            bool finite = true;
+            for (const uint64_t source : sources) {
+                wants.push_back(want(source));
+                for (const float w : wants.back()) finite = finite && std::isfinite(w);
+            }
             for (int step = 0; step < steps; ++step) { // all steps are the same
                 float out = 0.0f;
-                assert(api->train(ctx, loss, &out) == HE_OK);
+                assert(api->train(ctx, loss, &out) == (finite ? HE_OK : HE_NONFINITE));
+                if (!finite) break;
                 for (uint64_t u = 0; u < sources.size(); ++u) {
                     got.resize(wants[u].size());
                     assert(api->read(ctx, n + u, got.data(), got.size()) == HE_OK);
-                    for (uint64_t k = 0; k < got.size(); ++k) close(got[k], wants[u][k]);
+                    for (uint64_t k = 0; k < got.size(); ++k) close(got[k], wants[u][k], tol);
                 }
             }
         }
@@ -1138,12 +1146,36 @@ void test_fused_norms_and_attention(const HemeApi *api) {
         matmul(add(HE_EXP, ls), v, R, R, C);
         check(0, {});
     };
+    // The mask hides the second half of the keys from every query. A key there with a score of NaN or +inf still
+    // gives NaN, and so does a value that is not finite: 0 * inf is NaN.
+    const auto attention_hidden = [&](uint64_t dtype, float query, float key, float value, uint64_t T) {
+        uint64_t x[3] = {leaf(R * C, 1.0f), leaf(T * C, 1.0f), leaf(T * C, 1.0f)};
+        const uint64_t scale = leaf(1, 0.0f, 0.25f), mask = leaf(R * T, 0.0f);
+        for (uint64_t r = 0; r < R; ++r) std::fill_n(data[mask].begin() + r * T + T / 2, T / 2, -INFINITY);
+        for (uint64_t r = 0; r < T; ++r) {
+            data[x[1]][r * C + 3] = 0.0f;
+            data[x[2]][r * C + 1] = static_cast<float>(r / 32); // no block of keys may be lost
+        }
+        if (query != 0.0f) data[x[0]][9 * C + 3] = query;
+        if (key != 0.0f) data[x[1]][(T - 5) * C + 3] = key;
+        if (value != 0.0f) data[x[2]][(T - 5) * C + 3] = value;
+        const uint64_t first = ops.size();
+        if (dtype != HE_DTYPE_F32) for (uint64_t &slot : x) slot = add(HE_CAST, slot);
+        const uint64_t scores = add(HE_MUL, matmul(x[0], gather(x[1], C, T, 1, C), R, C, T), scale);
+        const uint64_t ls = add(HE_LOG_SOFTMAX, add(HE_ADD, scores, mask));
+        ops[ls].cols = T;
+        matmul(add(HE_EXP, ls), x[2], R, T, C);
+        for (uint64_t i = first; i < ops.size(); ++i) ops[i].dtype = dtype;
+        check(0, {}, 1, dtype == HE_DTYPE_F32 ? 1e-4f : 0.1f);
+    };
     // Attention and its gradient. Keys r and r + R / 2 are equal: with size 8192 only those two count, and dQ is 0.
+    // `hidden` is the first number of a key that the mask hides from every query. If it is infinite, dQ is NaN.
     HemeDeviceInfo info{};
     assert(api->device_info(0, &info) == HE_OK);
     const int repeats = info.kind == HE_KIND_REFERENCE || info.kind == HE_KIND_CPU ? 1 : 12; // a race shows only now and then
-    const auto attention_step = [&](float size, bool causal = false) {
-        const uint64_t q = leaf(R * C, 0.0f), k = leaf(R * C, 0.0f), v = leaf(R * C, 0.0f), dy = leaf(R * C, 0.0f);
+    const auto attention_step = [&](float size, bool causal = false, float hidden = 0.0f, uint64_t dtype = HE_DTYPE_F32, uint64_t T = 0) {
+        T = std::max(T, R); // more keys than queries repeat the first ones
+        uint64_t q = leaf(R * C, 0.0f), k = leaf(T * C, 0.0f), v = leaf(T * C, 0.0f), dy = leaf(R * C, 0.0f);
         const uint64_t scale = leaf(1, 0.0f, 0.17677669f);
         uint32_t x = 1;
         for (uint64_t i = 0; i < R * C; ++i) {
@@ -1153,18 +1185,29 @@ void test_fused_norms_and_attention(const HemeApi *api) {
             data[v][i] = static_cast<float>(i * 7 % 13) - 6.0f;
             data[dy][i] = (static_cast<float>(i * 5 % 11) - 5.0f) / 64.0f;
         }
-        const uint64_t mask = causal ? leaf(R * R, 0.0f) : 0;
-        if (causal) for (uint64_t i = 0; i < R; ++i) std::fill_n(data[mask].begin() + i * R + i + 1, R - i - 1, -INFINITY);
-        uint64_t scores = add(HE_MUL, matmul(q, gather(k, C, R, 1, C), R, C, R), scale);
+        for (uint64_t i = R * C; i < T * C; ++i) { data[k][i] = data[k][i - R * C]; data[v][i] = data[v][i - R * C]; }
+        const uint64_t mask = causal ? leaf(R * T, 0.0f) : 0;
+        if (causal) for (uint64_t i = 0; i < R; ++i) std::fill_n(data[mask].begin() + i * T + i + 1, T - i - 1, -INFINITY);
+        if (hidden != 0.0f) for (uint64_t i = 0; i < R; ++i) {
+            data[q][i * C] = -size;
+            data[mask][i * T + T - 1] = -INFINITY;
+            data[k][(T - 1) * C] = hidden;
+        }
+        const uint64_t first = ops.size();
+        if (dtype != HE_DTYPE_F32) for (uint64_t *slot : {&q, &k, &v, &dy}) *slot = add(HE_CAST, *slot);
+        uint64_t scores = add(HE_MUL, matmul(q, gather(k, C, T, 1, C), R, C, T), scale);
         if (causal) scores = add(HE_ADD, scores, mask);
-        const uint64_t p = add(HE_EXP, add(HE_LOG_SOFTMAX, scores));
-        const uint64_t loss = reduce(HE_SUM, matmul(p, v, R, R, C), 1);
-        const uint64_t dp = matmul(dy, gather(v, C, R, 1, C), R, C, R), dv = matmul(gather(p, R, R, 1, R), dy, R, R, C);
+        const uint64_t ls = add(HE_LOG_SOFTMAX, scores), p = add(HE_EXP, ls);
+        ops[ls].cols = T;
+        const uint64_t loss = reduce(HE_SUM, matmul(p, v, R, T, C), 1);
+        const uint64_t dp = matmul(dy, gather(v, C, T, 1, C), R, C, T), dv = matmul(gather(p, T, R, 1, T), dy, T, R, C);
         const uint64_t d = add(HE_MUL, dp, p), total = reduce(HE_SUM, d, R), part = add(HE_MUL, p, p);
         HemeSpec &s = ops[part]; // one total per row
-        s.b = total; s.rank = 2; s.dims[0] = s.dims[1] = s.left[0] = R; s.left[1] = s.right[0] = 1;
-        const uint64_t ds = add(HE_MUL, add(HE_SUB, d, part), scale), dq = matmul(ds, k, R, R, C);
-        check(loss, {dv, dq, gather(matmul(gather(q, C, R, 1, C), ds, C, R, R), R, C, 1, R)}, causal ? repeats : 1);
+        s.b = total; s.rank = 2; s.dims[0] = R; s.dims[1] = s.left[0] = T; s.left[1] = s.right[0] = 1;
+        const uint64_t ds = add(HE_MUL, add(HE_SUB, d, part), scale), dq = matmul(ds, k, R, T, C);
+        const uint64_t dk = gather(matmul(gather(q, C, R, 1, C), ds, C, R, T), T, C, 1, T);
+        for (uint64_t i = first; i < ops.size(); ++i) if (i != loss) ops[i].dtype = dtype;
+        check(loss, {dv, dq, dk}, causal ? repeats : 1, dtype == HE_DTYPE_F32 ? 1e-4f : 0.02f);
     };
     for (uint64_t odd = 0; odd <= 8; ++odd) layer_norm(HE_SUB, odd, false); // 8: all F32
     for (uint64_t odd = 0; odd <= 5; ++odd) rms_norm(odd, false);           // 5: all F32
@@ -1188,6 +1231,29 @@ void test_fused_norms_and_attention(const HemeApi *api) {
         for (const uint64_t rows : {80, 40}) {
             R = rows;
             for (const float size : {0.5f, 8192.0f}) attention_step(size);
+        }
+    }
+    for (const uint64_t columns : {32, 64, 128, 256}) {
+        C = columns;
+        R = 16;
+        constexpr uint64_t many = heme::kAttnSkipMinKeysMetal + 64; // enough keys for every backend to skip some
+        for (const float bad : {NAN, INFINITY}) {
+            for (const uint64_t keys : {uint64_t{96}, many}) {
+                attention_hidden(HE_DTYPE_F32, 0.0f, bad, 0.0f, keys);
+                attention_hidden(HE_DTYPE_F32, 0.0f, 0.0f, bad, keys);
+            }
+            attention_hidden(HE_DTYPE_F16, 0.0f, bad, 0.0f, many);
+            attention_hidden(HE_DTYPE_BF16, 0.0f, 0.0f, bad, many);
+        }
+        attention_hidden(HE_DTYPE_F32, 1e20f, 1e20f, 0.0f, many);  // a product too large for F32
+        attention_hidden(HE_DTYPE_F32, 3e37f, 100.0f, 0.0f, many); // also, but only the query is large
+        for (const uint64_t dtype : {HE_DTYPE_F32, HE_DTYPE_F16}) attention_hidden(dtype, 0.0f, 0.0f, 0.0f, many); // keys are skipped
+        attention_hidden(HE_DTYPE_F32, 0.0f, 0.0f, NAN, 1024);     // the check takes longer than the start of the attention
+        R = heme::kAttnSkipMinKeys + 32;
+        attention_step(0.5f, true, INFINITY);
+        R = 64;
+        for (const uint64_t keys : {heme::kAttnSkipMinKeys + 32, heme::kAttnSkipMinKeysTensor + 32}) {
+            for (const float hidden : {0.0f, INFINITY}) attention_step(0.5f, true, hidden, HE_DTYPE_F16, keys);
         }
     }
     R = 512; // enough masked blocks of keys for threads that skip them to get out of step

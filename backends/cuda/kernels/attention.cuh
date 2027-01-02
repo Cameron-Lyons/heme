@@ -136,6 +136,53 @@ __device__ HEME_FORCEINLINE float fa_load_mask(const void *mask, uint64_t idx, u
     return f16_to_f32(static_cast<const uint16_t *>(mask)[idx]);
 }
 
+// --- Check before FlashAttention with a mask ---
+
+// Up to three operands of an attention step, all of one dtype, and how many numbers each holds.
+struct AttnOperands {
+    const void *x[3];
+    uint64_t count[3];
+    uint32_t dtype;
+};
+
+// Each block sets its word to 1 if its share of the operands holds a number that is not finite, or so large that a score
+// could overflow. Only without one does a tile of keys that the mask hides add 0: 0 * NaN and inf - inf are NaN.
+__global__ void attn_check_kernel(AttnOperands in, const float * __restrict__ scale_ptr, uint32_t * __restrict__ check) {
+#ifndef __CUDACC__
+    __shared__ int host_iscratch[256];
+#else
+    int *host_iscratch = nullptr;
+#endif
+    const float limit = 1e18f / fmaxf(1.0f, fabsf(*scale_ptr));
+    const uint64_t step = uint64_t(gridDim.x) * blockDim.x;
+    bool bad = false;
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+    for (int k = 0; k < 3; ++k) {
+        for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < in.count[k] / 4; i += step) {
+#ifdef __CUDACC__
+#pragma unroll
+#endif
+            for (uint32_t j = 0; j < 4; ++j) {
+                if (!(fabsf(load_scalar_as_f32(in.x[k], in.dtype, i * 4 + j)) <= limit)) bad = true;
+            }
+        }
+    }
+    bad = block_any(bad, host_iscratch);
+    if (threadIdx.x == 0) check[blockIdx.x] = bad;
+}
+
+// Whether a kernel may skip the tiles that the mask hides: attn_check_kernel ran, which needs a mask, and found nothing.
+__device__ inline bool attn_may_skip(const uint32_t *check, int *host_scratch) {
+    if (!check) return false;
+    bool bad = false;
+    for (uint32_t i = threadIdx.y * blockDim.x + threadIdx.x; i < kAttnChecks; i += blockDim.x * blockDim.y) {
+        if (check[i] != 0) bad = true;
+    }
+    return !block_any(bad, host_scratch);
+}
+
 // --- FlashAttention Forward (FP32, Dh = 32, 64, 128, 256, float4 vectorized) ---
 
 // Register-tiled FlashAttention forward kernel supporting MHA and GQA (`Hq % Hkv == 0`).
@@ -151,7 +198,7 @@ __global__ void flash_attn_fwd_kernel(
     const float * __restrict__ scale_ptr, const float * __restrict__ mask, uint32_t mask_rows,
     float * __restrict__ O, float * __restrict__ LSE = nullptr,
     int32_t window_size = 0, bool causal = false,
-    float dropout_p = 0.0f, uint64_t dropout_seed = 0) {
+    float dropout_p = 0.0f, uint64_t dropout_seed = 0, const uint32_t * __restrict__ check = nullptr) {
     static constexpr uint32_t R = (Dh == 256) ? 1 : ((Dh == 128) ? 2 : 4);
     static constexpr uint32_t Warps = 4;
     static constexpr uint32_t Br = R * Warps;
@@ -188,6 +235,7 @@ __global__ void flash_attn_fwd_kernel(
     const bool k_vec4 = aligned16(K);
     const bool v_vec4 = aligned16(V);
     const bool simple_mask = (mask != nullptr) && (mask_rows == Tq);
+    const bool may_skip = attn_may_skip(check, host_iscratch);
 
     for (uint32_t b = blockIdx.z; b < B; b += gridDim.z) {
         for (uint32_t h = blockIdx.y; h < Hq; h += gridDim.y) {
@@ -285,7 +333,7 @@ __global__ void flash_attn_fwd_kernel(
                                 }
                             }
                         }
-                        if (!block_any(any_w, host_iscratch)) continue;
+                        if (may_skip && !block_any(any_w, host_iscratch)) continue;
                     }
 
                     // 1) Compute S = Q @ K^T in Dtile sub-tiles reusing sKV.
@@ -515,7 +563,8 @@ __global__ void flash_attn_bwd_dq_kernel(
     const float * __restrict__ O, const float * __restrict__ dO,
     const float * __restrict__ scale_ptr, const float * __restrict__ mask, uint32_t mask_rows,
     const float * __restrict__ lse_in,
-    float * __restrict__ dQ, float * __restrict__ lse_out, float * __restrict__ D_out) {
+    float * __restrict__ dQ, float * __restrict__ lse_out, float * __restrict__ D_out,
+    const uint32_t * __restrict__ check = nullptr) {
     static constexpr uint32_t R = (Dh == 256) ? 1 : ((Dh == 128) ? 2 : 4);
     static constexpr uint32_t Warps = 4;
     static constexpr uint32_t Br = R * Warps;
@@ -552,6 +601,7 @@ __global__ void flash_attn_bwd_dq_kernel(
     const bool k_vec4 = aligned16(K);
     const bool v_vec4 = aligned16(V);
     const bool simple_mask = (mask != nullptr) && (mask_rows == Tq);
+    const bool may_skip = attn_may_skip(check, host_iscratch);
 
     for (uint32_t b = blockIdx.z; b < B; b += gridDim.z) {
         for (uint32_t h = blockIdx.y; h < Hq; h += gridDim.y) {
@@ -716,7 +766,7 @@ __global__ void flash_attn_bwd_dq_kernel(
                                 }
                             }
                         }
-                        if (!block_any(any_w, host_iscratch)) continue;
+                        if (may_skip && !block_any(any_w, host_iscratch)) continue;
                     }
 
                     float s[R];
@@ -1599,23 +1649,7 @@ struct FlashAttnHalfRunner<Dh, IsBf16, Interleaved, Warps, true, IoT> {
                             continue;
                         }
 
-                        if (mask) {
-                            bool any_w = false;
-                            for (uint32_t nt = 0; nt < SNTiles; ++nt) {
-                                const uint32_t kc0 = k0 + nt * 8u + tid_in_grp * 2u;
-                                const uint32_t kc1 = kc0 + 1u;
-                                if (qr0 < Tq) {
-                                    if (kc0 < Tk && fa_load_mask(mask, uint64_t(mr0) * Tk + kc0, mask_dtype) != -CUDART_INF_F) any_w = true;
-                                    if (kc1 < Tk && fa_load_mask(mask, uint64_t(mr0) * Tk + kc1, mask_dtype) != -CUDART_INF_F) any_w = true;
-                                }
-                                if (qr1 < Tq) {
-                                    if (kc0 < Tk && fa_load_mask(mask, uint64_t(mr1) * Tk + kc0, mask_dtype) != -CUDART_INF_F) any_w = true;
-                                    if (kc1 < Tk && fa_load_mask(mask, uint64_t(mr1) * Tk + kc1, mask_dtype) != -CUDART_INF_F) any_w = true;
-                                }
-                            }
-                            if (!block_any(any_w, nullptr)) continue;
-                        }
-
+                        // Skipping a tile that the mask hides would take longer than the tensor cores take for it.
                         if constexpr (!IsF32Io) {
                             constexpr uint32_t dh_vec8 = Dh >> 3;
                             if (k_vec) {
@@ -3033,7 +3067,7 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
         const float * __restrict__ scale_ptr, const void * __restrict__ mask, uint32_t mask_rows,
         const float * __restrict__ lse_in,
         uint16_t * __restrict__ dQ, float * __restrict__ lse_out, float * __restrict__ D_out,
-        uint32_t mask_dtype) {
+        uint32_t mask_dtype, const uint32_t * __restrict__ check) {
         static constexpr uint32_t Br = 16 * Warps;
         static constexpr uint32_t Bc = (Dh >= 128) ? 16 : 32;
         static constexpr uint32_t SmemStride = Dh + 8;
@@ -3064,6 +3098,7 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
         const uint64_t q_row_stride = Interleaved ? q_hd : Dh;
         const uint64_t kv_row_stride = Interleaved ? kv_hd : Dh;
         const bool simple_mask = (mask != nullptr) && (mask_rows == Tq);
+        const bool may_skip = attn_may_skip(check, nullptr);
         const bool dq_align4 = aligned4(dQ);
 
         auto load_tile_16 = [&](uint16_t dst_tile[][SmemStride], uint32_t rows_tile,
@@ -3236,7 +3271,7 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, true> {
                     }
 
                     for (uint32_t k0 = 0; k0 < Tk; k0 += Bc) {
-                        if (mask) {
+                        if (may_skip) {
                             bool any_w = nan_row;
                             for (uint32_t nt = 0; nt < SNTiles; ++nt) {
                                 const uint32_t kc0 = k0 + nt * 8u + tid_in_grp * 2u;
@@ -3726,7 +3761,7 @@ struct FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, false> {
         const float * __restrict__ scale_ptr, const void * __restrict__ mask, uint32_t mask_rows,
         const float * __restrict__ lse_in,
         uint16_t * __restrict__ dQ, float * __restrict__ lse_out, float * __restrict__ D_out,
-        uint32_t mask_dtype) {
+        uint32_t mask_dtype, const uint32_t *) {
         const uint32_t tx = threadIdx.x;
         const uint32_t ty = threadIdx.y;
         const uint32_t Br = 16u * Warps;
@@ -3939,7 +3974,7 @@ __global__ void flash_attn_wmma_bwd_dq_kernel(
     const float * __restrict__ scale_ptr, const void * __restrict__ mask, uint32_t mask_rows,
     const float * __restrict__ lse_in,
     uint16_t * __restrict__ dQ, float * __restrict__ lse_out, float * __restrict__ D_out,
-    uint32_t mask_dtype = HE_DTYPE_F32) {
+    uint32_t mask_dtype = HE_DTYPE_F32, const uint32_t * __restrict__ check = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool UsePtxMma = true;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
@@ -3949,7 +3984,7 @@ __global__ void flash_attn_wmma_bwd_dq_kernel(
 #endif
     FlashAttnHalfBwdDqRunner<Dh, IsBf16, Interleaved, Warps, UsePtxMma>::run(
         B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-        lse_in, dQ, lse_out, D_out, mask_dtype);
+        lse_in, dQ, lse_out, D_out, mask_dtype, check);
 }
 
 template <unsigned Dh, bool IsBf16, bool Interleaved, unsigned Warps = 2>

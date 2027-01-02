@@ -1588,6 +1588,7 @@ struct Metal {
     id<MTLComputePipelineState> pso_grouped_gemm_sg = nil;
     id<MTLComputePipelineState> pso_paged_attn = nil;
     id<MTLComputePipelineState> pso_paged_attn_gqa = nil;
+    id<MTLComputePipelineState> pso_flash_check = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d32 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d64 = nil;
     id<MTLComputePipelineState> pso_flash_fwd_d128 = nil;
@@ -1935,6 +1936,7 @@ struct Metal {
                 {&pso_grouped_gemm,              @"grouped_gemm_kernel"},
                 {&pso_paged_attn,                @"paged_attn_kernel"},
                 {&pso_paged_attn_gqa,            @"paged_attn_gqa_kernel"},
+                {&pso_flash_check,               @"flash_attn_check_kernel"},
                 {&pso_flash_fwd_d32,             @"flash_attn_fwd_d32_kernel"},
                 {&pso_flash_fwd_d64,             @"flash_attn_fwd_d64_kernel"},
                 {&pso_flash_fwd_d128,            @"flash_attn_fwd_d128_kernel"},
@@ -3823,23 +3825,30 @@ struct Metal {
         const uint64_t sids[6] = {
             fm.q_in, fm.k_in, fm.v_in, fm.scale_slot,
             fm.has_mask ? fm.mask_slot : fm.q_in, fm.out_slot};
-        BufBinding bs[6];
+        BufBinding bs[7];
         if (!resolve_slot_bindings(st.slots, sids, 6, bs)) return false;
+        bs[6] = {reduce_scratch_buf, 0, 6};
 
         for (uint64_t e : fm.elided) st.elided_slots[e] = 1;
 
         const bool qkv_al16 =
             is_aligned16(bs[0].offset) && is_aligned16(bs[1].offset) && is_aligned16(bs[2].offset);
         const bool out_al16 = is_aligned16(bs[5].offset);
+        const bool check = fm.has_mask && fm.Tk >= heme::kAttnSkipMinKeysMetal;
         const uint32_t flags = (fm.has_mask ? 1u : 0u) | (fm.interleaved ? 2u : 0u) |
                                (qkv_al16 ? 4u : 0u) |
-                               (out_al16 ? 8u : 0u);
+                               (out_al16 ? 8u : 0u) | (check ? 16u : 0u);
         FlashAttnParams fp{
             fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.mask_rows, flags,
             st.slots[fm.q_in].dtype,
             fm.has_mask ? st.slots[fm.mask_slot].dtype : static_cast<uint32_t>(HE_DTYPE_F32),
             st.slots[fm.out_slot].dtype, 0u};
-        add_compute_grid(plan, pso, bs, 6, &fp, sizeof(fp), 6,
+        if (check) {
+            const BufBinding in[5] = {bs[0], bs[1], bs[2], bs[3], {reduce_scratch_buf, 0, 4}};
+            add_compute_grid(plan, pso_flash_check, in, 5, &fp, sizeof(fp), 5,
+                             MTLSizeMake(heme::kAttnChecks, 1, 1), MTLSizeMake(32, 4, 1));
+        }
+        add_compute_grid(plan, pso, bs, 7, &fp, sizeof(fp), 7,
                          MTLSizeMake(cap_grid((static_cast<uint64_t>(fm.Tq) + Br - 1ULL) / Br),
                                      cap_grid(fm.Hq), cap_grid(fm.B)),
                          MTLSizeMake(32, 4, 1));

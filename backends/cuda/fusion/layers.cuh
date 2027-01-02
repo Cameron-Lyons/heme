@@ -839,9 +839,14 @@ inline bool try_fuse_flash_attn_fwd(ScheduleState &st, uint64_t &i) {
                 return status(cudaGetLastError());
             };
         } else {
+            const uint64_t q_count = uint64_t(B) * Hq * Tq * Dh, kv_count = uint64_t(B) * Hkv * Tk * Dh;
+            const AttnOperands operands{{pq, pk, pv}, {q_count, kv_count, kv_count}, HE_DTYPE_F32};
+            double *scratch = st.reduce_scratch;
+            task.stream0_only = fm.has_mask; // for the scratch
             task.run = [=](cudaStream_t stream, unsigned) {
+                const uint32_t *check = launch_attn_check(stream, pm, Tk, operands, psc, scratch);
                 launch_flash_attn_fwd(stream, B, Hq, Hkv, Tq, Tk, Dh, interleaved,
-                                      pq, pk, pv, psc, pm, mask_rows, po, plse);
+                                      pq, pk, pv, psc, pm, mask_rows, check, po, plse);
                 return status(cudaGetLastError());
             };
         }
@@ -876,6 +881,13 @@ inline bool try_fuse_flash_attn_bwd(ScheduleState &st, uint64_t &i) {
     const float *psc = st.slots[bm.scale_slot].data;
     const float *plse = st.slots[bm.lse_slot].data;
     float *pd_scratch = st.slots[bm.d_scratch_slot].data;
+    const void *pm = bm.has_mask ? st.slots[bm.mask_slot].raw() : nullptr;
+    // dQ is NaN for a hidden key that is infinite, even if its score is -inf, or whose dO * V is.
+    const uint64_t kv_count = uint64_t(B) * Hkv * Tk * Dh;
+    const AttnOperands operands{{st.slots[bm.do_slot].raw(), st.slots[bm.k_in].raw(), st.slots[bm.v_in].raw()},
+                                {uint64_t(B) * Hq * Tq * Dh, kv_count, kv_count}, q_dt};
+    double *scratch = st.reduce_scratch;
+    task.stream0_only = bm.has_mask; // for the scratch
     if (q_dt == HE_DTYPE_F16 || q_dt == HE_DTYPE_BF16) {
         const bool is_bf16 = (q_dt == HE_DTYPE_BF16);
         const auto *pq16 = static_cast<const uint16_t *>(st.slots[bm.q_in].raw());
@@ -883,13 +895,13 @@ inline bool try_fuse_flash_attn_bwd(ScheduleState &st, uint64_t &i) {
         const auto *pv16 = static_cast<const uint16_t *>(st.slots[bm.v_in].raw());
         const auto *po16 = static_cast<const uint16_t *>(st.slots[bm.o_slot].raw());
         const auto *pdo16 = static_cast<const uint16_t *>(st.slots[bm.do_slot].raw());
-        const void *pm_raw = bm.has_mask ? st.slots[bm.mask_slot].raw() : nullptr;
         auto *pdq16 = static_cast<uint16_t *>(st.slots[bm.dq_slot].raw());
         auto *pdk16 = static_cast<uint16_t *>(st.slots[bm.dk_slot].raw());
         auto *pdv16 = static_cast<uint16_t *>(st.slots[bm.dv_slot].raw());
         task.run = [=](cudaStream_t stream, unsigned) {
+            const uint32_t *check = launch_attn_check(stream, pm, Tk, operands, psc, scratch, kAttnSkipMinKeysTensor);
             launch_flash_attn_wmma_bwd(stream, B, Hq, Hkv, Tq, Tk, Dh, is_bf16, false,
-                                       pq16, pk16, pv16, po16, pdo16, psc, pm_raw, mask_rows,
+                                       pq16, pk16, pv16, po16, pdo16, psc, pm, mask_rows, check,
                                        plse, nullptr, pd_scratch, pdq16, pdk16, pdv16, mask_dt);
             return status(cudaGetLastError());
         };
@@ -899,13 +911,13 @@ inline bool try_fuse_flash_attn_bwd(ScheduleState &st, uint64_t &i) {
         const float *pv = st.slots[bm.v_in].data;
         const float *po = st.slots[bm.o_slot].data;
         const float *pdo = st.slots[bm.do_slot].data;
-        const float *pm = bm.has_mask ? st.slots[bm.mask_slot].data : nullptr;
         float *pdq = st.slots[bm.dq_slot].data;
         float *pdk = st.slots[bm.dk_slot].data;
         float *pdv = st.slots[bm.dv_slot].data;
         task.run = [=](cudaStream_t stream, unsigned) {
+            const uint32_t *check = launch_attn_check(stream, pm, Tk, operands, psc, scratch);
             launch_flash_attn_bwd(stream, B, Hq, Hkv, Tq, Tk, Dh, false,
-                                  pq, pk, pv, po, pdo, psc, pm, mask_rows,
+                                  pq, pk, pv, po, pdo, psc, static_cast<const float *>(pm), mask_rows, check,
                                   plse, nullptr, pd_scratch, pdq, pdk, pdv);
             return status(cudaGetLastError());
         };

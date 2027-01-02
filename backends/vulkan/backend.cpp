@@ -3448,8 +3448,17 @@ struct Vulkan : HostCommAdapter<0x48454D45564B3034ULL, Vulkan, VkCommOps> {
         for (int b = 0; b < 6; ++b) sp.dims[b] = vk_u64(refs[b].sub_off);
 
         const uint64_t Br = (fm.Dh <= 64u) ? 32u : ((fm.Dh <= 128u) ? 16u : 8u);
-        const uint32_t rmask = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 4u) |
-                               (fm.has_mask ? (1u << 3u) : 0u);
+        uint32_t rmask = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 4u);
+        if (fm.has_mask && fm.Tk >= kAttnSkipMinKeys) {
+            refs[6] = make_raw_ref(reduce_scratch_buf, 0u, kAttnChecks * sizeof(uint32_t));
+            VkOpSpec check = sp;
+            check.aux |= 4u;
+            err = record_fused_dispatch(rc, pipe_attention, refs, check, kAttnChecks, 1u, 1u, rmask, 1u << 6u);
+            if (err != HE_OK) return true;
+            sp.aux |= 16u;
+            rmask |= 1u << 6u;
+        }
+        if (fm.has_mask) rmask |= 1u << 3u;
         err = record_fused_dispatch(rc, pipe_attention, refs, sp,
                                     clamp_x((uint64_t(fm.Tq) + Br - 1u) / Br),
                                     clamp_y(fm.Hq), clamp_z(fm.B),

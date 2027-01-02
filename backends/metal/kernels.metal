@@ -6564,6 +6564,7 @@ inline void flash_attn_fwd_sg_impl(
     device const float *scale_ptr,
     device const uchar *mask,
     device uchar *O,
+    device const uint *check,
     constant FlashAttnParams &p,
     uint3 tgid,
     uint3 tid,
@@ -6602,6 +6603,7 @@ inline void flash_attn_fwd_sg_impl(
     threadgroup float *sAlpha = sDiag + 256u;
     threadgroup uint *sAny = (threadgroup uint *)(sAlpha + 32u);
     threadgroup uint *sVBad = sAny + 4u;
+    bool may_skip = (p.flags & 16u) != 0u && !tg_any_sgs(lid < 64u && check[lid] != 0u, tx, sg_id, 4u, sAny);
     threadgroup float *sDiag_sg = sDiag + sg_id * 64u;
     threadgroup float *sAlpha_sg = sAlpha + sg_id * 8u;
 
@@ -6644,7 +6646,7 @@ inline void flash_attn_fwd_sg_impl(
                 bool o_nonfinite = false;
 
                 for (uint k0 = 0u; k0 < p.Tk; k0 += Bc) {
-                    if (has_mask) {
+                    if (may_skip) {
                         uint k_col = k0 + tx;
                         bool any_w = false;
                         if (k_col < p.Tk) {
@@ -6824,36 +6826,36 @@ kernel void flash_attn_fwd_sg_d32_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup float smem[2624];
-    flash_attn_fwd_sg_impl<32u, 32u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, smem);
+    flash_attn_fwd_sg_impl<32u, 32u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, smem);
 }
 
 kernel void flash_attn_fwd_sg_d64_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup float smem[3648];
-    flash_attn_fwd_sg_impl<64u, 64u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, smem);
+    flash_attn_fwd_sg_impl<64u, 64u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, smem);
 }
 
 kernel void flash_attn_fwd_sg_d128_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup float smem[3648];
-    flash_attn_fwd_sg_impl<128u, 64u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, smem);
+    flash_attn_fwd_sg_impl<128u, 64u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, smem);
 }
 
 // Helpers for native FP16 simdgroup_half8x8 -> FP32 FlashAttention-2 Forward (2x M4 matrix throughput!).
@@ -6948,6 +6950,7 @@ inline void flash_attn_fwd_sg_f16_impl(
     device const float *scale_ptr,
     device const uchar *mask,
     device uchar *O,
+    device const uint *check,
     constant FlashAttnParams &p,
     uint3 tgid,
     uint3 tid,
@@ -6988,6 +6991,7 @@ inline void flash_attn_fwd_sg_f16_impl(
     threadgroup float *sAlpha = sDiag + 256u; // 32 floats
     threadgroup uint *sAny = (threadgroup uint *)(sAlpha + 32u);
     threadgroup uint *sVBad = sAny + 4u;
+    bool may_skip = (p.flags & 16u) != 0u && !tg_any_sgs(lid < 64u && check[lid] != 0u, tx, sg_id, 4u, sAny);
     threadgroup float *sDiag_sg = sDiag + sg_id * 64u;
     threadgroup float *sAlpha_sg = sAlpha + sg_id * 8u;
 
@@ -7030,7 +7034,7 @@ inline void flash_attn_fwd_sg_f16_impl(
                 bool o_nonfinite = false;
 
                 for (uint k0 = 0u; k0 < p.Tk; k0 += Bc) {
-                    if (has_mask) {
+                    if (may_skip) {
                         uint k_col = k0 + tx;
                         bool any_w = false;
                         if (k_col < p.Tk) {
@@ -7204,52 +7208,89 @@ kernel void flash_attn_fwd_sg_f16_d32_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup half sKV[32 * 40];
     threadgroup half sPh[32 * 40];
     threadgroup float sFloat[1456];
-    flash_attn_fwd_sg_f16_impl<32u, 32u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sKV, sPh, sFloat);
+    flash_attn_fwd_sg_f16_impl<32u, 32u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, sKV, sPh, sFloat);
 }
 
 kernel void flash_attn_fwd_sg_f16_d64_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup half sKV[32 * 72];
     threadgroup half sPh[32 * 40];
     threadgroup float sFloat[1456];
-    flash_attn_fwd_sg_f16_impl<64u, 64u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sKV, sPh, sFloat);
+    flash_attn_fwd_sg_f16_impl<64u, 64u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, sKV, sPh, sFloat);
 }
 
 kernel void flash_attn_fwd_sg_f16_d128_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup half sKV[32 * 72];
     threadgroup half sPh[32 * 40];
     threadgroup float sFloat[1456];
-    flash_attn_fwd_sg_f16_impl<128u, 64u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sKV, sPh, sFloat);
+    flash_attn_fwd_sg_f16_impl<128u, 64u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, sKV, sPh, sFloat);
 }
 
 #endif // HEME_HAS_SIMDGROUP_MATRIX
+
+// Whether one of the thread's numbers in x is above `limit`, infinite or NaN. It reads 4 at a time, `step` fours apart.
+inline bool attn_too_large(device const uchar *x, uint dtype, ulong count, ulong first, ulong step, float limit) {
+    bool bad = false;
+    if (dtype == DTYPE_F32) {
+        device const packed_uint4 *v = (device const packed_uint4 *)x;
+        uint most = as_type<uint>(limit);
+        for (ulong i = first; i < count / 4ul; i += step) bad |= any((uint4(v[i]) & 0x7fffffffu) > most);
+    } else { // F16 or BF16
+        device const packed_ushort4 *v = (device const packed_ushort4 *)x;
+        ushort most = dtype == DTYPE_BF16 ? ushort(as_type<uint>(limit) >> 16) : as_type<ushort>(half(min(limit, 65504.0f)));
+        for (ulong i = first; i < count / 4ul; i += step) bad |= any((ushort4(v[i]) & ushort(0x7fff)) > most);
+    }
+    return bad;
+}
+
+// Each of 64 threadgroups sets its word to 1 if its share of Q, K and V holds a number that is not finite, or so large
+// that a score could overflow. Only without one does a tile of keys that the mask hides add 0: 0 * NaN and inf - inf
+// are NaN.
+kernel void flash_attn_check_kernel(
+    device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
+    device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
+    device uint *check [[buffer(4)]], constant FlashAttnParams &p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
+    uint3 ntg [[threadgroups_per_grid]])
+{
+    threadgroup uint sAny[4];
+    float limit = 1e18f / max(1.0f, fabs(scale_ptr[0]));
+    ulong q_count = ulong(p.B) * ulong(p.Hq) * ulong(p.Tq) * ulong(p.Dh);
+    ulong kv_count = ulong(p.B) * ulong(p.Hkv) * ulong(p.Tk) * ulong(p.Dh);
+    ulong first = ulong(tgid.x) * 128ul + ulong(tid.y * 32u + tid.x), step = ulong(ntg.x) * 128ul;
+    bool bad = attn_too_large(Q, p.q_dtype, q_count, first, step, limit);
+    bad |= attn_too_large(K, p.q_dtype, kv_count, first, step, limit);
+    bad |= attn_too_large(V, p.q_dtype, kv_count, first, step, limit);
+    bad = tg_any_sgs(bad, tid.x, tid.y, 4u, sAny);
+    if (tid.x + tid.y == 0u) check[tgid.x] = bad ? 1u : 0u;
+}
 
 // FlashAttention forward without simdgroup matrices (before Apple7).
 template <uint Dh, uint R, uint Dtile>
 inline void flash_attn_fwd_impl(
     device const uchar *Q, device const uchar *K, device const uchar *V,
     device const float *scale_ptr, device const uchar *mask,
-    device uchar *O, constant FlashAttnParams &p,
+    device uchar *O, device const uint *check, constant FlashAttnParams &p,
     uint3 tgid, uint3 tid, uint3 ntg,
     threadgroup float *sQ, threadgroup float *sKV, threadgroup float *sP, threadgroup uint *sAny)
 {
@@ -7259,6 +7300,8 @@ inline void flash_attn_fwd_impl(
     float scale = scale_ptr[0];
     bool has_mask = (p.flags & 1u) != 0u;
     bool interleaved = (p.flags & 2u) != 0u;
+    uint lid = ty * 32u + tx;
+    bool may_skip = (p.flags & 16u) != 0u && !tg_any_sgs(lid < 64u && check[lid] != 0u, tx, ty, 4u, sAny);
     uint group = p.Hq / p.Hkv;
     ulong q_hd = ulong(p.Hq) * ulong(Dh), kv_hd = ulong(p.Hkv) * ulong(Dh);
     ulong q_row_stride = interleaved ? q_hd : ulong(Dh);
@@ -7296,7 +7339,7 @@ inline void flash_attn_fwd_impl(
                 }
 
                 for (uint k0 = 0u; k0 < p.Tk; k0 += Bc) {
-                    if (has_mask) {
+                    if (may_skip) {
                         uint k_col = k0 + tx;
                         bool any_w = false;
                         if (k_col < p.Tk) {
@@ -7408,39 +7451,39 @@ kernel void flash_attn_fwd_d32_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup float sQ[16 * 33], sKV[32 * 33], sP[16 * 33];
     threadgroup uint sAny[4];
-    flash_attn_fwd_impl<32u, 4u, 32u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sQ, sKV, sP, sAny);
+    flash_attn_fwd_impl<32u, 4u, 32u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, sQ, sKV, sP, sAny);
 }
 
 kernel void flash_attn_fwd_d64_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup float sQ[16 * 65], sKV[64 * 33], sP[16 * 33];
     threadgroup uint sAny[4];
-    flash_attn_fwd_impl<64u, 4u, 64u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sQ, sKV, sP, sAny);
+    flash_attn_fwd_impl<64u, 4u, 64u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, sQ, sKV, sP, sAny);
 }
 
 kernel void flash_attn_fwd_d128_kernel(
     device const uchar *Q [[buffer(0)]], device const uchar *K [[buffer(1)]],
     device const uchar *V [[buffer(2)]], device const float *scale_ptr [[buffer(3)]],
     device const uchar *mask [[buffer(4)]], device uchar *O [[buffer(5)]],
-    constant FlashAttnParams &p [[buffer(6)]],
+    device const uint *check [[buffer(6)]], constant FlashAttnParams &p [[buffer(7)]],
     uint3 tgid [[threadgroup_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
     uint3 ntg [[threadgroups_per_grid]])
 {
     threadgroup float sQ[8 * 129], sKV[64 * 33], sP[8 * 33];
     threadgroup uint sAny[4];
-    flash_attn_fwd_impl<128u, 2u, 64u>(Q, K, V, scale_ptr, mask, O, p, tgid, tid, ntg, sQ, sKV, sP, sAny);
+    flash_attn_fwd_impl<128u, 2u, 64u>(Q, K, V, scale_ptr, mask, O, check, p, tgid, tid, ntg, sQ, sKV, sP, sAny);
 }
 
 // --- Single-Pass Register-Cached LayerNorm, RMSNorm & Softmax (F32 / F16 / BF16) ---

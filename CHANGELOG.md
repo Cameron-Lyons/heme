@@ -211,6 +211,11 @@ releases may introduce breaking changes).
   attention with 256 values per head, which was slower.
   `F16` training with a mask no longer hangs the GPU on CUDA, and with a causal mask the
   gradients there are no longer wrong now and then, which could also crash.
+- Masked attention on Metal, CUDA, ROCm and Vulkan gives NaN, like the separate
+  operations, for a NaN or infinite key or value that the mask hides. It went unnoticed
+  if the mask hid all 32 keys of its block, because the kernels skip such blocks. They
+  now check the numbers first. `F16` attention on CUDA cards no longer skips blocks
+  outside of training, which is faster.
 - Paged and varlen attention leave out a key whose score is negative infinity on every
   backend, instead of losing other keys or returning NaN.
 - OpenCL and WebGPU eager operations use the input each operand names. They took

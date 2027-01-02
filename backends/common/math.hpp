@@ -16,6 +16,13 @@
 
 namespace heme {
 
+// Attention skips blocks of keys that the mask hides, if a check before it found Q, K and V finite. Each group of the
+// check has one word of scratch memory. With fewer keys the check costs more than it saves, so nothing is skipped.
+constexpr uint32_t kAttnChecks = 64;
+constexpr uint32_t kAttnSkipMinKeys = 128;
+constexpr uint32_t kAttnSkipMinKeysMetal = 256;  // measured on an M4
+constexpr uint32_t kAttnSkipMinKeysTensor = 768; // for the tensor cores on CUDA, measured on a T4
+
 // --- Op classification helpers ---
 
 HE_INLINE bool is_basic_unary_op(uint64_t op) {

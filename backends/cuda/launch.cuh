@@ -392,10 +392,20 @@ inline void launch_rmsnorm_bwd_dx_vec4(
         });
 }
 
+// Checks the operands of an attention step with a mask. Returns the words of the check, or nullptr to skip no keys.
+inline const uint32_t *launch_attn_check(
+    cudaStream_t stream, const void *mask, uint32_t Tk, const AttnOperands &in, const float *scale_ptr, double *scratch,
+    uint32_t min_keys = kAttnSkipMinKeys) {
+    if (!mask || Tk < min_keys) return nullptr;
+    auto *check = reinterpret_cast<uint32_t *>(scratch);
+    attn_check_kernel<<<kAttnChecks, 256, 0, stream>>>(in, scale_ptr, check);
+    return check;
+}
+
 inline void launch_flash_attn_fwd(
     cudaStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     uint32_t Dh, bool interleaved, const float *Q, const float *K, const float *V,
-    const float *scale_ptr, const float *mask, uint32_t mask_rows,
+    const float *scale_ptr, const float *mask, uint32_t mask_rows, const uint32_t *check,
     float *O, float *LSE = nullptr,
     int32_t window_size = 0, bool causal = false,
     float dropout_p = 0.0f, uint64_t dropout_seed = 0) {
@@ -406,7 +416,7 @@ inline void launch_flash_attn_fwd(
         flash_attn_fwd_kernel<decltype(dh_tag)::value, decltype(il_tag)::value>
             <<<grid, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, LSE,
-                window_size, causal, dropout_p, dropout_seed);
+                window_size, causal, dropout_p, dropout_seed, check);
     });
 }
 
@@ -523,7 +533,7 @@ inline void launch_flash_attn_bwd(
     cudaStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     uint32_t Dh, bool interleaved,
     const float *Q, const float *K, const float *V, const float *O, const float *dO,
-    const float *scale_ptr, const float *mask, uint32_t mask_rows,
+    const float *scale_ptr, const float *mask, uint32_t mask_rows, const uint32_t *check,
     const float *lse_in, float *lse_scratch, float *D_scratch,
     float *dQ, float *dK, float *dV) {
     const dim3 block(32, 4);
@@ -537,7 +547,7 @@ inline void launch_flash_attn_bwd(
         constexpr bool IL = decltype(il_tag)::value;
         flash_attn_bwd_dq_kernel<D, IL><<<grid_dq, block, 0, stream>>>(
             B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-            lse_in, dQ, lse_scratch, D_scratch);
+            lse_in, dQ, lse_scratch, D_scratch, check);
         flash_attn_bwd_dkv_kernel<D, IL><<<grid_dkv, block, 0, stream>>>(
             B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
             scale_ptr, mask, mask_rows, dK, dV);
@@ -549,7 +559,7 @@ inline void launch_flash_attn_wmma_bwd(
     uint32_t Dh, bool is_bf16, bool interleaved,
     const uint16_t *Q, const uint16_t *K, const uint16_t *V,
     const uint16_t *O, const uint16_t *dO,
-    const float *scale_ptr, const void *mask, uint32_t mask_rows,
+    const float *scale_ptr, const void *mask, uint32_t mask_rows, const uint32_t *check,
     const float *lse_in, float *lse_scratch, float *D_scratch,
     uint16_t *dQ, uint16_t *dK, uint16_t *dV,
     uint32_t mask_dtype = HE_DTYPE_F32) {
@@ -565,14 +575,14 @@ inline void launch_flash_attn_wmma_bwd(
         if (is_bf16) {
             flash_attn_wmma_bwd_dq_kernel<D, true, IL, W><<<grid_dq, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch, mask_dtype);
+                lse_in, dQ, lse_scratch, D_scratch, mask_dtype, check);
             flash_attn_wmma_bwd_dkv_kernel<D, true, IL, W><<<grid_dkv, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
                 scale_ptr, mask, mask_rows, dK, dV, mask_dtype);
         } else {
             flash_attn_wmma_bwd_dq_kernel<D, false, IL, W><<<grid_dq, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                lse_in, dQ, lse_scratch, D_scratch, mask_dtype);
+                lse_in, dQ, lse_scratch, D_scratch, mask_dtype, check);
             flash_attn_wmma_bwd_dkv_kernel<D, false, IL, W><<<grid_dkv, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, dO, lse_for_dkv, D_scratch,
                 scale_ptr, mask, mask_rows, dK, dV, mask_dtype);

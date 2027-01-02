@@ -1206,17 +1206,22 @@ void check_flash_attn_fwd_bwd(uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq
     const float fsc = 1.0f / std::sqrt(float(Dh));
     const uint32_t br = (Dh == 128) ? 8u : 16u;
     const uint32_t bc = (Dh == 128) ? 8u : 16u;
+    std::vector<uint32_t> words(heme::kAttnChecks, 0u);
+    const heme::AttnOperands operands{{Q.data(), K.data(), V.data()}, {q_n, kv_n, kv_n}, HE_DTYPE_F32};
+    launch({1, 1, 1}, {256, 1, 1}, [&] { heme::attn_check_kernel(operands, &fsc, words.data()); });
+    assert(words[0] == 0);
+    const uint32_t *check = causal ? words.data() : nullptr;
 
     launch({(Tq + br - 1) / br, Hq, B}, {32, 4, 1}, [&] {
         heme::flash_attn_fwd_kernel<Dh, Interleaved>(
             B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), &fsc, mask_ptr, mask_rows,
-            O.data(), pass_saved_lse ? LSE.data() : nullptr);
+            O.data(), pass_saved_lse ? LSE.data() : nullptr, 0, false, 0.0f, 0, check);
     });
     launch({(Tq + br - 1) / br, Hq, B}, {32, 4, 1}, [&] {
         heme::flash_attn_bwd_dq_kernel<Dh, Interleaved>(
             B, Hq, Hkv, Tq, Tk, Q.data(), K.data(), V.data(), O.data(), dO.data(),
             &fsc, mask_ptr, mask_rows, pass_saved_lse ? LSE.data() : nullptr,
-            dQ.data(), pass_saved_lse ? nullptr : LSE_tmp.data(), D_tmp.data());
+            dQ.data(), pass_saved_lse ? nullptr : LSE_tmp.data(), D_tmp.data(), check);
     });
     const float *lse_ref_ptr = pass_saved_lse ? LSE.data() : LSE_tmp.data();
     launch({(Tk + bc - 1) / bc, Hkv, B}, {32, 4, 1}, [&] {
@@ -1287,6 +1292,36 @@ void check_flash_attn_fwd_bwd(uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq
     for (size_t i = 0; i < kv_n; ++i) {
         close(dK[i], static_cast<float>(ref_dK[i]), 1e-4f);
         close(dV[i], static_cast<float>(ref_dV[i]), 1e-4f);
+    }
+}
+
+// The mask hides keys 32 to 63 from every query, and one of them has a value or key that is not finite.
+void exercise_hidden_attention_keys() {
+    constexpr uint32_t Tq = 3, Tk = 64, Dh = 32, bad = 40 * Dh + 5;
+    const float inf = std::numeric_limits<float>::infinity(), scale = 0.25f;
+    std::vector<float> Q(Tq * Dh, -0.5f), K(Tk * Dh, 0.5f), V(Tk * Dh, 2.0f), dO(Tq * Dh, 1.0f), mask(Tk, 0.0f);
+    std::fill_n(mask.begin() + 32, 32, -inf);
+    for (const bool value : {true, false}) {
+        (value ? V : K)[bad] = value ? std::nanf("") : inf;
+        std::vector<float> O(Tq * Dh), dQ(Tq * Dh), lse(2 * Tq), D(Tq);
+        std::vector<uint32_t> words(heme::kAttnChecks, 0u);
+        const heme::AttnOperands operands{{Q.data(), K.data(), V.data()}, {Q.size(), K.size(), V.size()}, HE_DTYPE_F32};
+        launch({2, 1, 1}, {256, 1, 1}, [&] { heme::attn_check_kernel(operands, &scale, words.data()); });
+        assert(words[bad / 1024 % 2] == 1 && words[1 - bad / 1024 % 2] == 0);
+        launch({1, 1, 1}, {32, 4, 1}, [&] {
+            heme::flash_attn_fwd_kernel<Dh, false>(1, 1, 1, Tq, Tk, Q.data(), K.data(), V.data(), &scale, mask.data(), 1,
+                                                   O.data(), lse.data(), 0, false, 0.0f, 0, words.data());
+        });
+        launch({1, 1, 1}, {32, 4, 1}, [&] {
+            heme::flash_attn_bwd_dq_kernel<Dh, false>(1, 1, 1, Tq, Tk, Q.data(), K.data(), V.data(), O.data(), dO.data(), &scale,
+                                                      mask.data(), 1, lse.data(), dQ.data(), nullptr, D.data(), words.data());
+        });
+        for (uint32_t i = 0; i < Tq * Dh; ++i) {
+            if (value && i % Dh == 5) assert(std::isnan(O[i])); // 0 * NaN
+            else close(O[i], 2.0f);
+            assert(std::isnan(dQ[i]) == (value || i % Dh == 5)); // 0 * inf
+        }
+        (value ? V : K)[bad] = 1.0f;
     }
 }
 
@@ -2443,6 +2478,7 @@ int main() {
     exercise_indexing_and_structural();
     exercise_buffer_pool();
     exercise_flash_attn_upgrades();
+    exercise_hidden_attention_keys();
     exercise_implicit_gemm_conv2d();
     exercise_rmsnorm_and_bias_act();
     exercise_new_optimizers();

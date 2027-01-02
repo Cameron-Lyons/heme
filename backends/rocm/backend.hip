@@ -2678,6 +2678,37 @@ __global__ void implicit_gemm_conv2d_kernel(
     }
 }
 
+// Each block sets its word to 1 if its share of Q, K and V holds a number that is not finite, or so large that a score
+// could overflow. Only without one does a tile of keys that the mask hides add 0: 0 * NaN and inf - inf are NaN.
+__global__ void attn_check_kernel(
+    const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V,
+    uint64_t q_count, uint64_t kv_count, const float * __restrict__ scale_ptr, uint32_t * __restrict__ check) {
+    const float limit = 1e18f / fmaxf(1.0f, fabsf(*scale_ptr));
+    const uint64_t first = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x, step = uint64_t(gridDim.x) * blockDim.x;
+    int bad = 0;
+    const auto check4 = [&](const float *x, uint64_t count) { // four adjacent numbers at a time
+        for (uint64_t i = first; i < count / 4u; i += step) {
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                if (!(fabsf(x[i * 4u + j]) <= limit)) bad = 1;
+            }
+        }
+    };
+    check4(Q, q_count);
+    check4(K, kv_count);
+    check4(V, kv_count);
+    bad = __syncthreads_or(bad);
+    if (threadIdx.x == 0u) check[blockIdx.x] = bad != 0;
+}
+
+// Whether a kernel of 128 threads may skip the tiles that the mask hides: attn_check_kernel ran, which needs a mask, and
+// found nothing.
+__device__ inline bool attn_may_skip(const uint32_t *check) {
+    if (!check) return false;
+    const uint32_t tid = threadIdx.y * 32u + threadIdx.x;
+    return __syncthreads_or(tid < kAttnChecks && check[tid] != 0u) == 0;
+}
+
 // Tiled FlashAttention forward (Dh=32/64/128/256, zero-barrier shuffle softmax, float4 Q/K/V/O, <= 16 KB LDS).
 // M_L gets each row's maximum score m and 1 / sum(exp(score - m)). The backward kernels compute the same scores again,
 // with the same operations in the same order, because a large score may not differ from m in its last bit.
@@ -2686,7 +2717,7 @@ __global__ void flash_attn_fwd_kernel(
     uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V,
     const float * __restrict__ scale_ptr, const float * __restrict__ mask, uint32_t mask_rows,
-    float * __restrict__ O, float * __restrict__ M_L,
+    const uint32_t * __restrict__ check, float * __restrict__ O, float * __restrict__ M_L,
     int32_t window_size, bool causal) {
     constexpr uint32_t R = (Dh == 256u) ? 1u : ((Dh == 128u) ? 2u : 4u);
     constexpr uint32_t Groups = 4u;
@@ -2719,6 +2750,7 @@ __global__ void flash_attn_fwd_kernel(
     const bool k_vec4 = aligned16(K);
     const bool v_vec4 = aligned16(V);
     const bool o_vec4 = aligned16(O);
+    const bool may_skip = attn_may_skip(check);
 
     for (uint32_t b = blockIdx.z; b < B; b += gridDim.z) {
         for (uint32_t h = blockIdx.y; h < Hq; h += gridDim.y) {
@@ -2782,7 +2814,7 @@ __global__ void flash_attn_fwd_kernel(
                         (q_min_pos - (k0 + Bc - 1u)) >= static_cast<uint32_t>(window_size)) {
                         continue;
                     }
-                    if (mask) {
+                    if (may_skip) {
                         const uint32_t k_col = k0 + tx;
                         int any_w = 0;
                         if (k_col < Tk) {
@@ -2999,7 +3031,7 @@ __global__ void flash_attn_bwd_dq_kernel(
     const float * __restrict__ Q, const float * __restrict__ K, const float * __restrict__ V,
     const float * __restrict__ O, const float * __restrict__ dO,
     const float * __restrict__ scale_ptr, const float * __restrict__ mask, uint32_t mask_rows,
-    const float * __restrict__ M_L,
+    const uint32_t * __restrict__ check, const float * __restrict__ M_L,
     float * __restrict__ dQ, float * __restrict__ D_out) {
     constexpr uint32_t R = (Dh == 256u) ? 1u : ((Dh == 128u) ? 2u : 4u);
     constexpr uint32_t Groups = 4u;
@@ -3032,6 +3064,7 @@ __global__ void flash_attn_bwd_dq_kernel(
     const bool k_vec4 = aligned16(K);
     const bool v_vec4 = aligned16(V);
     const bool dq_vec4 = aligned16(dQ);
+    const bool may_skip = attn_may_skip(check);
 
     for (uint32_t b = blockIdx.z; b < B; b += gridDim.z) {
         for (uint32_t h = blockIdx.y; h < Hq; h += gridDim.y) {
@@ -3102,7 +3135,7 @@ __global__ void flash_attn_bwd_dq_kernel(
                 }
 
                 for (uint32_t k0 = 0; k0 < Tk; k0 += Bc) {
-                    if (mask) {
+                    if (may_skip) {
                         const uint32_t k_col = k0 + tx;
                         int any_w = 0;
                         if (k_col < Tk) {
@@ -5397,11 +5430,23 @@ inline int launch_flash_attn_fwd_typed(
     return hip_status(hipGetLastError());
 }
 
+// Checks the operands of an attention step with a mask. Returns the words of the check, or nullptr to skip no keys.
+inline const uint32_t *launch_attn_check(
+    hipStream_t stream, const float *mask, uint32_t Tk, const float *Q, uint64_t q_count,
+    const float *K, const float *V, uint64_t kv_count, const float *scale_ptr, double *scratch) {
+    if (!mask || Tk < kAttnSkipMinKeys) return nullptr;
+    auto *check = reinterpret_cast<uint32_t *>(scratch);
+    attn_check_kernel<<<kAttnChecks, 256, 0, stream>>>(Q, K, V, q_count, kv_count, scale_ptr, check);
+    return check;
+}
+
 inline int launch_flash_attn_fwd(
     hipStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     uint32_t Dh, bool interleaved, const float *Q, const float *K, const float *V,
-    const float *scale_ptr, const float *mask, uint32_t mask_rows,
+    const float *scale_ptr, const float *mask, uint32_t mask_rows, double *scratch,
     float *O, float *M_L = nullptr, int32_t window_size = 0, bool causal = false) {
+    const uint32_t *check = launch_attn_check(stream, mask, Tk, Q, uint64_t(B) * Hq * Tq * Dh,
+                                              K, V, uint64_t(B) * Hkv * Tk * Dh, scale_ptr, scratch);
     const dim3 block(32u, 4u);
     const uint32_t br = (Dh == 256u) ? 4u : ((Dh == 128u) ? 8u : 16u);
     const dim3 grid(grid_size((Tq + br - 1u) / br), grid_size(Hq), grid_size(B));
@@ -5409,10 +5454,10 @@ inline int launch_flash_attn_fwd(
         constexpr unsigned D = decltype(dh_tag)::value;
         if (interleaved) {
             flash_attn_fwd_kernel<D, true><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, M_L, window_size, causal);
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, check, O, M_L, window_size, causal);
         } else {
             flash_attn_fwd_kernel<D, false><<<grid, block, 0, stream>>>(
-                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, O, M_L, window_size, causal);
+                B, Hq, Hkv, Tq, Tk, Q, K, V, scale_ptr, mask, mask_rows, check, O, M_L, window_size, causal);
         }
     };
     if (Dh == 32u) run(std::integral_constant<unsigned, 32u>{});
@@ -5463,9 +5508,12 @@ inline int launch_flash_attn_bwd(
     hipStream_t stream, uint32_t B, uint32_t Hq, uint32_t Hkv, uint32_t Tq, uint32_t Tk,
     uint32_t Dh, bool interleaved,
     const float *Q, const float *K, const float *V, const float *O, const float *dO,
-    const float *scale_ptr, const float *mask, uint32_t mask_rows,
+    const float *scale_ptr, const float *mask, uint32_t mask_rows, double *scratch,
     const float *M_L, float *D_scratch,
     float *dQ, float *dK, float *dV) {
+    // dQ is NaN for a hidden key that is infinite, even if its score is -inf, or whose dO * V is.
+    const uint32_t *check = launch_attn_check(stream, mask, Tk, dO, uint64_t(B) * Hq * Tq * Dh,
+                                              K, V, uint64_t(B) * Hkv * Tk * Dh, scale_ptr, scratch);
     const dim3 block(32u, 4u);
     const uint32_t br = (Dh == 256u) ? 4u : ((Dh == 128u) ? 8u : 16u);
     const uint32_t bc = br;
@@ -5476,14 +5524,14 @@ inline int launch_flash_attn_bwd(
         if (interleaved) {
             flash_attn_bwd_dq_kernel<D, true><<<grid_dq, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                M_L, dQ, D_scratch);
+                check, M_L, dQ, D_scratch);
             flash_attn_bwd_dkv_kernel<D, true><<<grid_dkv, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, dO, M_L, D_scratch,
                 scale_ptr, mask, mask_rows, dK, dV);
         } else {
             flash_attn_bwd_dq_kernel<D, false><<<grid_dq, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, O, dO, scale_ptr, mask, mask_rows,
-                M_L, dQ, D_scratch);
+                check, M_L, dQ, D_scratch);
             flash_attn_bwd_dkv_kernel<D, false><<<grid_dkv, block, 0, stream>>>(
                 B, Hq, Hkv, Tq, Tk, Q, K, V, dO, M_L, D_scratch,
                 scale_ptr, mask, mask_rows, dK, dV);
@@ -6552,7 +6600,7 @@ inline bool try_fuse_flash_attn_fwd(RocmScheduleState &st, uint64_t &i) {
             st.stream, fm.B, fm.Hq, fm.Hkv, fm.Tq, fm.Tk, fm.Dh, fm.interleaved,
             st.slots[fm.q_in].data, st.slots[fm.k_in].data, st.slots[fm.v_in].data,
             st.slots[fm.scale_slot].data,
-            fm.has_mask ? st.slots[fm.mask_slot].data : nullptr, fm.mask_rows,
+            fm.has_mask ? st.slots[fm.mask_slot].data : nullptr, fm.mask_rows, st.reduce_scratch,
             st.slots[fm.out_slot].data,
             fm.save_lse ? st.slots[fm.lse_slot].data : nullptr);
     }
@@ -6582,7 +6630,7 @@ inline bool try_fuse_flash_attn_bwd(RocmScheduleState &st, uint64_t &i) {
             st.slots[bm.q_in].data, st.slots[bm.k_in].data, st.slots[bm.v_in].data,
             st.slots[bm.o_slot].data, st.slots[bm.do_slot].data,
             st.slots[bm.scale_slot].data,
-            bm.has_mask ? st.slots[bm.mask_slot].data : nullptr, bm.mask_rows,
+            bm.has_mask ? st.slots[bm.mask_slot].data : nullptr, bm.mask_rows, st.reduce_scratch,
             st.slots[bm.lse_slot].data, st.slots[bm.d_scratch_slot].data,
             st.slots[bm.dq_slot].data, st.slots[bm.dk_slot].data, st.slots[bm.dv_slot].data);
     }
